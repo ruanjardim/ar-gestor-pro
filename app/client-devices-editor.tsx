@@ -259,6 +259,7 @@ const appNames = [
   'ENZO PLAYER',
   'EPIC PLAY',
   'EVO PLAYER',
+  'FACILITA',
   'FAMILY PLAYER',
   'FAST PLAYER',
   'FLIX IPTV',
@@ -270,6 +271,8 @@ const appNames = [
   'FUN PLAY',
   'FUN PLAY PRO',
   'GALAXY TV',
+  'Gerencia Max',
+  'GPC PRO ANDROID',
   'GRAVITY PLAYER',
   'GREEN PLAYER',
   'GTV PLAYER',
@@ -284,10 +287,12 @@ const appNames = [
   'IBO PLAYER',
   'IBO PREMIUM',
   'IBO PRO',
+  'IBO REVENDA',
   'IBO SMARTERS',
   'IBO SMARTERS PLAYER',
   'IBO STB',
   'IBO VPN PLAYER',
+  'IBONEW',
   'IBOSOL PLAYER',
   'IBOSS PLAYER',
   'IBOXX PLAYER',
@@ -345,6 +350,9 @@ const appNames = [
   'OTT PLAYER',
   'OTT PLUS',
   'PLAY IBO',
+  'PLAYNX- Android',
+  'PLAYNX-TV LG',
+  'PLAYNX-TV Samsung',
   'PLAYSIM',
   'POP PLAYER',
   'POWER PLAY',
@@ -395,10 +403,12 @@ const appNames = [
   'TIVI PLAYER',
   'TIVIMATE',
   'TURBO MEDIA PLAYER',
+  'TV ROKU -GPC PRO',
   'TVIP PLAYER',
   'TVOYATV',
   'UK IPTV 4K',
   'ULTRA PLAYER',
+  'UNI REVENDA',
   'UN TV PLAYER',
   'UNI STREAM TV',
   'VIP',
@@ -406,6 +416,7 @@ const appNames = [
   'VIVO PLAYER',
   'VIZZION PLAY',
   'VU PLAYER PRO',
+  'VU REVENDA',
   'VUX PLAYER',
   'WORLD VISION IPTV',
   'X PLAYER',
@@ -420,20 +431,44 @@ const appNames = [
   'YOU TV',
   'YTV 4K PLAYER',
   'ZEBRA PLAYER',
+  'ZONE X',
 ] as const;
 
 const appDescriptions: Partial<Record<(typeof appNames)[number], string>> = {
+  FACILITA: 'Aplicativo de gestão',
   'FUN PLAY PRO': 'Versão Pro do Fun Play',
+  'Gerencia Max': 'Aplicativo de gestão',
+  'GPC PRO ANDROID': 'Aplicativo GPC Pro para Android',
   'IBO PLAYER': 'Versão tradicional do IBO',
   'IBO PREMIUM': 'Versão Premium do IBO',
   'IBO PRO': 'Versão Pro do IBO',
+  'IBO REVENDA': 'Aplicativo de revenda IBO',
+  IBONEW: 'Aplicativo IBO',
+  'PLAYNX- Android': 'Aplicativo PLAYNX para Android',
+  'PLAYNX-TV LG': 'Aplicativo PLAYNX para TV LG',
+  'PLAYNX-TV Samsung': 'Aplicativo PLAYNX para TV Samsung',
+  'TV ROKU -GPC PRO': 'Aplicativo GPC Pro para Roku TV',
+  'UNI REVENDA': 'Aplicativo de revenda UNI',
+  'VU REVENDA': 'Aplicativo de revenda VU',
+  'ZONE X': 'Aplicativo Zone X',
 };
 
 const appAliases: Partial<Record<(typeof appNames)[number], string[]>> = {
   CLOUDDY: ['Cloudy'],
+  'Gerencia Max': ['GERÊNCIA MAX', 'GERENCIAMAX'],
+  'GPC PRO ANDROID': ['GPC ANDROID', 'GPC PRO'],
   'IBO PRO': ['IBO Player Pro'],
+  'IBO REVENDA': ['IBO RESELLER'],
+  IBONEW: ['IBO NEW'],
+  'PLAYNX- Android': ['PLAYNX ANDROID'],
+  'PLAYNX-TV LG': ['PLAYNX LG', 'PLAYNX TV LG'],
+  'PLAYNX-TV Samsung': ['PLAYNX SAMSUNG', 'PLAYNX TV SAMSUNG'],
   'RIEN TV STAR': ['Reni TV Star'],
   RIVOLUT: ['Rvolution'],
+  'TV ROKU -GPC PRO': ['GPC PRO ROKU', 'TV ROKU GPC PRO'],
+  'UNI REVENDA': ['UNI RESELLER'],
+  'VU REVENDA': ['VU RESELLER'],
+  'ZONE X': ['ZONEX'],
 };
 
 const appsWithoutReferenceLogo = new Set<(typeof appNames)[number]>([
@@ -454,9 +489,7 @@ const appsWithoutReferenceLogo = new Set<(typeof appNames)[number]>([
   'YOU TV',
 ]);
 
-const appLogoOverrides: Partial<
-  Record<(typeof appNames)[number], string>
-> = {
+const appLogoOverrides: Partial<Record<(typeof appNames)[number], string>> = {
   '9XTREAM 4K': '9xtream.webp',
   'ASSIST PLUS': 'assist.png',
   'BAY TV': 'bayiptv.webp',
@@ -465,15 +498,20 @@ const appLogoOverrides: Partial<
   'BRASIL IPTV': 'brasil.webp',
   'CR PLAYER': 'cr7.webp',
   'FAST PLAYER': 'fastplayer.png',
+  FACILITA: 'facilita.png',
   'FLIXTRA PLAYER': 'flixtra.webp',
   'FOCO X PLAY': 'focox.webp',
   'FUN PLAY PRO': 'funplay.webp',
+  'Gerencia Max': 'gerencia-max.png',
+  'GPC PRO ANDROID': 'gpc-pro-android.png',
   'GRAVITY PLAYER': 'gravity-player.webp',
   'HOME IPTV': 'home.webp',
   'HOT PLAYER': 'hot.webp',
   'HQ PLAYER': 'hqplayer-v2.webp',
   'HUSH PLAY': 'hush.webp',
+  'IBO REVENDA': 'ibo-revenda.png',
   'IBO VPN PLAYER': 'iptviboplayer.png',
+  IBONEW: 'ibonew.png',
   'IBOSOL PLAYER': 'ibosol.webp',
   'IBOSS PLAYER': 'iboss.webp',
   'IBOXX PLAYER': 'iboxx.webp',
@@ -499,6 +537,9 @@ const appLogoOverrides: Partial<
   'NINJA PLAYER': 'ninja.webp',
   'ORA PLAYERS.COM': 'oraplayercom.webp',
   'ORA PRO': 'ora-pro.webp',
+  'PLAYNX- Android': 'playnx-android.png',
+  'PLAYNX-TV LG': 'playnx-tv-lg.png',
+  'PLAYNX-TV Samsung': 'playnx-tv-samsung.png',
   PLAYSIM: 'playsim.png',
   'POWER PLAY': 'powerplay.png',
   'PRO SMARTONE': 'smartonepro.webp',
@@ -510,8 +551,12 @@ const appLogoOverrides: Partial<
   'SMARTONE IPTV': 'smartone.webp',
   'STAR IPTV': 'star.webp',
   'STREAM MEDIA PLAYER': 'streammedia.webp',
+  'TV ROKU -GPC PRO': 'tv-roku-gpc-pro.png',
+  'UNI REVENDA': 'uni-revenda.png',
   'UNI STREAM TV': 'unistream.webp',
   'VIZZION PLAY': 'vizzon.png',
+  'VU REVENDA': 'vu-revenda.png',
+  'ZONE X': 'zone-x.png',
 };
 
 function getAppLogo(name: (typeof appNames)[number]) {
@@ -626,13 +671,7 @@ function AppCatalogIcon({ item }: { item: CatalogItem }) {
   if (item.logo) {
     return (
       <span className="catalog-app-logo" aria-hidden="true">
-        <Image
-          src={item.logo}
-          alt=""
-          width={36}
-          height={36}
-          unoptimized
-        />
+        <Image src={item.logo} alt="" width={36} height={36} unoptimized />
       </span>
     );
   }
@@ -977,7 +1016,8 @@ export default function ClientDevicesEditor({
         : devices.filter((_, itemIndex) => itemIndex !== index),
     );
   const filledCount = devices.filter(
-    (item) => item.tv || item.app || item.macAddress || item.device || item.location,
+    (item) =>
+      item.tv || item.app || item.macAddress || item.device || item.location,
   ).length;
 
   return (
