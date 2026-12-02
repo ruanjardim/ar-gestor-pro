@@ -11,7 +11,11 @@ export function emptyClientPhone(label = ''): ClientPhoneInput {
   return { label, phone: '' };
 }
 
-export function parseClientPhones(value: unknown, fallbackPhone = ''): ClientPhoneInput[] {
+export function parseClientPhones(
+  value: unknown,
+  fallbackPhone = '',
+  options: { required?: boolean } = {},
+): ClientPhoneInput[] {
   const rawItems = Array.isArray(value)
     ? value
     : fallbackPhone
@@ -44,6 +48,6 @@ export function parseClientPhones(value: unknown, fallbackPhone = ''): ClientPho
     });
   }
 
-  if (!phones.length) throw new Error('Informe ao menos um telefone válido.');
+  if (!phones.length && options.required !== false) throw new Error('Informe ao menos um telefone válido.');
   return phones;
 }
