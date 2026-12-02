@@ -17,6 +17,7 @@ export type BillingClient = {
   id: number;
   name: string;
   phone: string;
+  whatsapp: string;
   telegramChatId: string | null;
   categoryId: number | null;
   categoryName: string | null;

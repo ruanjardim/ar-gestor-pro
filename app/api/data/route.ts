@@ -1,21 +1,55 @@
 import { and, asc, eq, inArray, like, ne } from 'drizzle-orm';
 import {
+  CustomerDuplicateLockTimeoutError,
   ensureClientDevicesSchema,
   ensureClientPhonesSchema,
   ensureFinancialPlanningSchema,
   getDb,
   migrateLegacyClientDevices,
   migrateLegacyClientPhones,
+  withCustomerDuplicateLock,
 } from '@/db';
 import { categories, clientDevices, clientPhones, clients, financialTransactions, notes, settings } from '@/db/schema';
-import { authErrorResponse, ensureSameOrigin, requireUser, writeAudit } from '@/lib/auth';
+import { authErrorResponse, ensureSameOrigin, requireUser, writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { parseClientDevices } from '@/lib/client-device';
 import { parseClientPhones } from '@/lib/client-phone';
 import { isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBlockStatus } from '@/lib/client-status';
+import {
+  validateCustomerDuplicateResolution,
+  type CustomerDuplicateResolution,
+} from '@/lib/customer-duplicate-detection';
+import { CustomerDuplicateDetectionService } from '@/lib/customer-duplicate-detection-service';
+import { formatBrazilianPhone, isValidBrazilianPhone } from '@/lib/phone';
 
 export const dynamic = 'force-dynamic';
 const json = (data: unknown, status = 200) => Response.json(data, { status });
+
+function textValue(value: unknown) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return '';
+}
+
+function parseOptionalWhatsapp(value: unknown) {
+  const whatsapp = typeof value === 'string' ? value.trim() : '';
+  if (!whatsapp) return '';
+  if (!isValidBrazilianPhone(whatsapp)) throw new Error('Revise o WhatsApp. Informe DDD e número.');
+  return formatBrazilianPhone(whatsapp);
+}
+
+function duplicateResolutionFrom(value: unknown): CustomerDuplicateResolution | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const resolution = value as Record<string, unknown>;
+  return {
+    confirmedDistinct: resolution.confirmedDistinct === true,
+    justification: typeof resolution.justification === 'string' ? resolution.justification.slice(0, 500) : '',
+    fingerprint: typeof resolution.fingerprint === 'string' ? resolution.fingerprint : '',
+    conflictIds: Array.isArray(resolution.conflictIds)
+      ? resolution.conflictIds.filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+      : [],
+  };
+}
 
 export async function GET(request: Request) {
   try {
@@ -27,7 +61,7 @@ export async function GET(request: Request) {
     if (phonesReady) await migrateLegacyClientPhones();
     const [clientRows, categoryRows, noteRows, settingRows] = await Promise.all([
       db.select({
-        id: clients.id, name: clients.name, phone: clients.phone,
+        id: clients.id, name: clients.name, phone: clients.phone, whatsapp: clients.whatsapp,
         telegramChatId: clients.telegramChatId, categoryId: clients.categoryId,
         categoryName: categories.name, observation: clients.observation,
         dueDate: clients.dueDate, amount: clients.amount, blockStatus: clients.blockStatus,
@@ -90,7 +124,7 @@ export async function GET(request: Request) {
     return json({
       clients: clientRows.map((client) => ({
         ...client,
-        phones: phonesByClient.get(client.id) ?? [{ id: 0, label: 'Principal', phone: client.phone }],
+        phones: phonesByClient.get(client.id) ?? (client.phone ? [{ id: 0, label: 'Principal', phone: client.phone }] : []),
         devices: devicesByClient.get(client.id) ?? [],
       })),
       categories: categoryRows,
@@ -102,158 +136,147 @@ export async function GET(request: Request) {
   }
 }
 
+async function saveClient(user: SessionUser, body: Record<string, unknown>, updating: boolean) {
+  const clientId = updating ? Number(body.id) : null;
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const requestedDueDate = textValue(body.dueDate).trim();
+  const dueDate = requestedDueDate || (updating ? '' : addDaysToDateKey(saoPauloDateKey(), 30));
+  const amountValue = body.amount;
+  const amount = amountValue == null || (typeof amountValue === 'string' && !amountValue.trim())
+    ? (updating ? 0 : 30)
+    : typeof amountValue === 'number' || typeof amountValue === 'string' ? Number(amountValue) : NaN;
+  const categoryId = body.categoryId ? Number(body.categoryId) : null;
+
+  if (clientId !== null && (!Number.isSafeInteger(clientId) || clientId <= 0)) {
+    return json({ error: 'Cliente inválido.' }, 400);
+  }
+  if (!name || name.length > 191 || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || !Number.isFinite(amount) || amount < 0) {
+    return json({ error: 'Preencha nome (até 191 caracteres), vencimento e valor corretamente.' }, 400);
+  }
+  if (categoryId !== null && (!Number.isSafeInteger(categoryId) || categoryId <= 0)) {
+    return json({ error: 'Categoria inválida para esta empresa.' }, 400);
+  }
+
+  let phones: ReturnType<typeof parseClientPhones>;
+  let devices: ReturnType<typeof parseClientDevices>;
+  let requestedWhatsapp: string | undefined;
+  try {
+    phones = parseClientPhones(body.phones, textValue(body.phone).trim(), { required: false });
+    devices = parseClientDevices(body.devices);
+    requestedWhatsapp = body.whatsapp === undefined ? undefined : parseOptionalWhatsapp(body.whatsapp);
+  } catch (error) {
+    return json({ error: error instanceof Error ? error.message : 'Revise os dados do cliente.' }, 400);
+  }
+
+  const replaceDevices = !updating || body.devices !== undefined;
+  const devicesReady = replaceDevices && (updating || devices.length > 0) ? await ensureClientDevicesSchema() : false;
+  if ((replaceDevices && devices.length && !devicesReady) || !await ensureClientPhonesSchema()) {
+    return json({ error: 'Não foi possível preparar os contatos ou dispositivos. Tente novamente.' }, 503);
+  }
+  const createInitialPayment = !updating && amount > 0;
+  if (createInitialPayment && !await ensureFinancialPlanningSchema()) {
+    return json({ error: 'Não foi possível preparar o lançamento da primeira mensalidade agora. Tente novamente.' }, 503);
+  }
+
+  const { organizationId } = user;
+  return withCustomerDuplicateLock(organizationId, (db) => db.transaction(async (tx) => {
+    const clientScope = and(eq(clients.id, clientId ?? 0), eq(clients.organizationId, organizationId));
+    let whatsapp = requestedWhatsapp ?? '';
+    if (clientId !== null) {
+      const [existing] = await tx.select({ whatsapp: clients.whatsapp }).from(clients)
+        .where(clientScope).limit(1).for('update');
+      if (!existing) return json({ error: 'Cliente não encontrado.' }, 404);
+      whatsapp = requestedWhatsapp ?? existing.whatsapp;
+    }
+    if (categoryId !== null) {
+      const [category] = await tx.select({ id: categories.id }).from(categories)
+        .where(and(eq(categories.id, categoryId), eq(categories.organizationId, organizationId))).limit(1);
+      if (!category) return json({ error: 'Categoria inválida para esta empresa.' }, 400);
+    }
+
+    const service = new CustomerDuplicateDetectionService(organizationId, tx);
+    const detection = await service.detect({ name, phones: phones.map((item) => item.phone), whatsapp, excludeClientId: clientId });
+    const resolution = validateCustomerDuplicateResolution(detection, duplicateResolutionFrom(body.duplicateResolution));
+    if (!resolution.valid) {
+      await service.recordDecision(user, { clientId, decision: 'blocked', detection });
+      return json({ error: resolution.error, code: 'CUSTOMER_DUPLICATE', duplicate: detection }, 409);
+    }
+
+    const macAddresses = devices.map((device) => device.macAddress).filter(Boolean);
+    if (macAddresses.length) {
+      const [conflicting] = await tx.select({ macAddress: clientDevices.macAddress }).from(clientDevices)
+        .where(and(
+          eq(clientDevices.organizationId, organizationId),
+          clientId === null ? undefined : ne(clientDevices.clientId, clientId),
+          inArray(clientDevices.macAddress, macAddresses),
+        )).limit(1);
+      if (conflicting) return json({ error: `O MAC ${conflicting.macAddress} já pertence a outro cliente desta empresa.` }, 409);
+    }
+
+    const createdAt = new Date().toISOString();
+    const clientValues = {
+      name, phone: phones[0]?.phone ?? '', whatsapp, dueDate, amount, categoryId,
+      telegramChatId: textValue(body.telegramChatId).trim() || null,
+      observation: textValue(body.observation).trim(),
+    };
+    let savedId: number;
+    if (clientId === null) {
+      const [created] = await tx.insert(clients).values({
+        ...clientValues, organizationId, createdAt, lastPaidAt: createInitialPayment ? createdAt : null,
+      }).$returningId();
+      savedId = created.id;
+    } else {
+      await tx.update(clients).set(clientValues).where(clientScope);
+      await tx.delete(clientPhones).where(and(
+        eq(clientPhones.organizationId, organizationId), eq(clientPhones.clientId, clientId),
+      ));
+      if (replaceDevices && devicesReady) {
+        await tx.delete(clientDevices).where(and(
+          eq(clientDevices.organizationId, organizationId), eq(clientDevices.clientId, clientId),
+        ));
+      }
+      savedId = clientId;
+    }
+    if (phones.length) {
+      await tx.insert(clientPhones).values(phones.map((item, sortOrder) => ({
+        ...item, organizationId, clientId: savedId, sortOrder, createdAt,
+      })));
+    }
+    if (replaceDevices && devices.length) {
+      await tx.insert(clientDevices).values(devices.map((item, sortOrder) => ({
+        ...item, organizationId, clientId: savedId, macAddress: item.macAddress || null, sortOrder, createdAt,
+      })));
+    }
+    if (createInitialPayment) {
+      const transactionDate = saoPauloDateKey();
+      await tx.insert(financialTransactions).values({
+        organizationId, clientId: savedId, createdBy: user.id,
+        type: 'income', category: 'Mensalidade de cliente', description: `Primeira mensalidade de ${name}`,
+        amount, transactionDate, status: 'realized', settledDate: transactionDate,
+        source: 'client_initial_payment', createdAt,
+      });
+    }
+
+    if (detection.requiresResolution) {
+      await service.recordDecision(user, {
+        clientId: savedId, decision: 'confirmed_distinct', detection, justification: resolution.justification,
+      });
+    }
+    await writeAudit(user, updating ? 'update_client' : 'create_client', 'client', savedId, `${name} · ${phones.length} telefone(s)`, tx);
+    return json({ ok: true, id: savedId });
+  }));
+}
+
 export async function POST(request: Request) {
   try {
     ensureSameOrigin(request);
     const user = await requireUser(request);
     const body = await request.json() as Record<string, unknown>;
     const db = getDb();
-    const action = String(body.action ?? '');
+    const action = textValue(body.action);
 
-    if (action === 'createClient') {
-      const name = String(body.name ?? '').trim();
-      let phones;
-      try { phones = parseClientPhones(body.phones, String(body.phone ?? '').trim()); }
-      catch (error) { return json({ error: error instanceof Error ? error.message : 'Telefones inválidos.' }, 400); }
-      const phone = phones[0].phone;
-      const requestedDueDate = String(body.dueDate ?? '').trim();
-      const dueDate = requestedDueDate || addDaysToDateKey(saoPauloDateKey(), 30);
-      const amountValue = body.amount === undefined || body.amount === null || String(body.amount).trim() === '' ? 30 : body.amount;
-      const amount = Number(amountValue);
-      const categoryId = body.categoryId ? Number(body.categoryId) : null;
-      let devices;
-      try { devices = parseClientDevices(body.devices); }
-      catch (error) { return json({ error: error instanceof Error ? error.message : 'TVs e dispositivos inválidos.' }, 400); }
-      const devicesReady = await ensureClientDevicesSchema();
-      const phonesReady = await ensureClientPhonesSchema();
-      const financialPlanningReady = await ensureFinancialPlanningSchema();
-      if (devices.length && !devicesReady) return json({ error: 'Não foi possível preparar o cadastro de dispositivos agora. Tente novamente.' }, 503);
-      if (!phonesReady) return json({ error: 'Não foi possível preparar os telefones do cliente agora. Tente novamente.' }, 503);
-      if (amount > 0 && !financialPlanningReady) return json({ error: 'Não foi possível preparar o lançamento da primeira mensalidade agora. Tente novamente.' }, 503);
-      if (!name || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || !Number.isFinite(amount) || amount < 0) {
-        return json({ error: 'Preencha nome, telefone, vencimento e valor corretamente.' }, 400);
-      }
-      if (categoryId) {
-        const category = await db.select({ id: categories.id }).from(categories).where(and(eq(categories.id, categoryId), eq(categories.organizationId, user.organizationId))).limit(1);
-        if (!category.length) return json({ error: 'Categoria inválida para esta empresa.' }, 400);
-      }
-      const macAddresses = devices.map((item) => item.macAddress).filter(Boolean);
-      if (devicesReady && macAddresses.length) {
-        const [conflicting] = await db.select({ macAddress: clientDevices.macAddress }).from(clientDevices)
-          .where(and(eq(clientDevices.organizationId, user.organizationId), inArray(clientDevices.macAddress, macAddresses))).limit(1);
-        if (conflicting) return json({ error: `O MAC ${conflicting.macAddress} já pertence a outro cliente desta empresa.` }, 409);
-      }
-      const createdId = await db.transaction(async (tx) => {
-        const createdAt = new Date().toISOString();
-        const transactionDate = saoPauloDateKey();
-        const [created] = await tx.insert(clients).values({
-          organizationId: user.organizationId, name, phone, dueDate, amount,
-          telegramChatId: String(body.telegramChatId ?? '').trim() || null,
-          categoryId,
-          observation: String(body.observation ?? '').trim(),
-          lastPaidAt: amount > 0 ? createdAt : null,
-          createdAt,
-        }).$returningId();
-        await tx.insert(clientPhones).values(phones.map((item, sortOrder) => ({
-          organizationId: user.organizationId,
-          clientId: created.id,
-          ...item,
-          sortOrder,
-          createdAt,
-        })));
-        if (devicesReady && devices.length) {
-          await tx.insert(clientDevices).values(devices.map((item, sortOrder) => ({
-            organizationId: user.organizationId, clientId: created.id, ...item,
-            macAddress: item.macAddress || null, sortOrder, createdAt,
-          })));
-        }
-        if (amount > 0) {
-          await tx.insert(financialTransactions).values({
-            organizationId: user.organizationId,
-            clientId: created.id,
-            createdBy: user.id,
-            type: 'income',
-            category: 'Mensalidade de cliente',
-            description: `Primeira mensalidade de ${name}`,
-            amount,
-            transactionDate,
-            status: 'realized',
-            settledDate: transactionDate,
-            source: 'client_initial_payment',
-            createdAt,
-          });
-        }
-        return created.id;
-      });
-      await writeAudit(user, 'create_client', 'client', createdId, `${name} · ${phones.length} telefone(s) · primeira mensalidade ${amount.toFixed(2)}`);
-    } else if (action === 'updateClient') {
-      const id = Number(body.id);
-      const name = String(body.name ?? '').trim();
-      let phones;
-      try { phones = parseClientPhones(body.phones, String(body.phone ?? '').trim()); }
-      catch (error) { return json({ error: error instanceof Error ? error.message : 'Telefones inválidos.' }, 400); }
-      const phone = phones[0].phone;
-      const dueDate = String(body.dueDate ?? '').trim();
-      const amount = Number(body.amount ?? 0);
-      const categoryId = body.categoryId ? Number(body.categoryId) : null;
-      const devicesProvided = body.devices !== undefined;
-      let devices;
-      try { devices = parseClientDevices(body.devices); }
-      catch (error) { return json({ error: error instanceof Error ? error.message : 'TVs e dispositivos inválidos.' }, 400); }
-      const devicesReady = await ensureClientDevicesSchema();
-      const phonesReady = await ensureClientPhonesSchema();
-      if (devices.length && !devicesReady) return json({ error: 'Não foi possível preparar o cadastro de dispositivos agora. Tente novamente.' }, 503);
-      if (!phonesReady) return json({ error: 'Não foi possível preparar os telefones do cliente agora. Tente novamente.' }, 503);
-      if (!Number.isInteger(id) || !name || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || !Number.isFinite(amount) || amount < 0) {
-        return json({ error: 'Preencha nome, telefone, vencimento e valor corretamente.' }, 400);
-      }
-      if (categoryId) {
-        const category = await db.select({ id: categories.id }).from(categories).where(and(eq(categories.id, categoryId), eq(categories.organizationId, user.organizationId))).limit(1);
-        if (!category.length) return json({ error: 'Categoria inválida para esta empresa.' }, 400);
-      }
-      const [existing] = await db.select({ id: clients.id }).from(clients)
-        .where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId))).limit(1);
-      if (!existing) return json({ error: 'Cliente não encontrado.' }, 404);
-      const macAddresses = devices.map((item) => item.macAddress).filter(Boolean);
-      if (devicesReady && devicesProvided && macAddresses.length) {
-        const [conflicting] = await db.select({ macAddress: clientDevices.macAddress }).from(clientDevices)
-          .where(and(
-            eq(clientDevices.organizationId, user.organizationId), ne(clientDevices.clientId, id),
-            inArray(clientDevices.macAddress, macAddresses),
-          )).limit(1);
-        if (conflicting) return json({ error: `O MAC ${conflicting.macAddress} já pertence a outro cliente desta empresa.` }, 409);
-      }
-      await db.transaction(async (tx) => {
-        await tx.update(clients).set({
-          name, phone, dueDate, amount,
-          telegramChatId: String(body.telegramChatId ?? '').trim() || null,
-          categoryId,
-          observation: String(body.observation ?? '').trim(),
-        }).where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId)));
-        await tx.delete(clientPhones).where(and(
-          eq(clientPhones.clientId, id), eq(clientPhones.organizationId, user.organizationId),
-        ));
-        await tx.insert(clientPhones).values(phones.map((item, sortOrder) => ({
-          organizationId: user.organizationId,
-          clientId: id,
-          ...item,
-          sortOrder,
-          createdAt: new Date().toISOString(),
-        })));
-        if (devicesReady && devicesProvided) {
-          await tx.delete(clientDevices).where(and(
-            eq(clientDevices.clientId, id), eq(clientDevices.organizationId, user.organizationId),
-          ));
-          if (devices.length) {
-            const createdAt = new Date().toISOString();
-            await tx.insert(clientDevices).values(devices.map((item, sortOrder) => ({
-              organizationId: user.organizationId, clientId: id, ...item,
-              macAddress: item.macAddress || null, sortOrder, createdAt,
-            })));
-          }
-        }
-      });
-      await writeAudit(user, 'update_client', 'client', id, `${name} · ${phones.length} telefone(s)${devicesProvided ? ` · ${devices.length} dispositivo(s)` : ''}`);
+    if (action === 'createClient' || action === 'updateClient') {
+      return await saveClient(user, body, action === 'updateClient');
     } else if (action === 'deleteClient') {
       const id = Number(body.id);
       await db.delete(clients).where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId)));
@@ -373,7 +396,7 @@ export async function POST(request: Request) {
         await writeAudit(user, 'set_client_billing_relief', 'client', id, `${existing.name}: ${period} · ${reason}`);
       }
     } else if (action === 'createCategory') {
-      const name = String(body.name ?? '').trim();
+      const name = textValue(body.name).trim();
       if (!name) return json({ error: 'Informe o nome da categoria.' }, 400);
       await db.insert(categories).ignore().values({ organizationId: user.organizationId, name });
       await writeAudit(user, 'create_category', 'category', null, name);
@@ -385,8 +408,8 @@ export async function POST(request: Request) {
       });
       await writeAudit(user, 'delete_category', 'category', id);
     } else if (action === 'createNote') {
-      const title = String(body.title ?? '').trim();
-      const content = String(body.content ?? '').trim();
+      const title = textValue(body.title).trim();
+      const content = textValue(body.content).trim();
       if (!title || !content) return json({ error: 'Informe título e conteúdo da nota.' }, 400);
       const [created] = await db.insert(notes).values({ organizationId: user.organizationId, title, content, createdAt: new Date().toISOString() }).$returningId();
       await writeAudit(user, 'create_note', 'note', created.id, title);
@@ -402,8 +425,9 @@ export async function POST(request: Request) {
       for (const [key, value] of entries) {
         if (!/^[a-zA-Z][a-zA-Z0-9]{0,49}$/.test(key)) continue;
         const scopedKey = `${user.organizationId}:${key}`;
-        await db.insert(settings).values({ key: scopedKey, value: String(value).slice(0, 5000) })
-          .onDuplicateKeyUpdate({ set: { value: String(value).slice(0, 5000) } });
+        const settingValue = textValue(value).slice(0, 5000);
+        await db.insert(settings).values({ key: scopedKey, value: settingValue })
+          .onDuplicateKeyUpdate({ set: { value: settingValue } });
       }
       await writeAudit(user, 'save_settings', 'settings', null, entries.map(([key]) => key).join(', '));
     } else {
@@ -411,6 +435,7 @@ export async function POST(request: Request) {
     }
     return json({ ok: true });
   } catch (error) {
+    if (error instanceof CustomerDuplicateLockTimeoutError) return json({ error: error.message }, 503);
     return authErrorResponse(error) ?? json({ error: error instanceof Error ? error.message : 'Falha ao salvar.' }, 500);
   }
 }

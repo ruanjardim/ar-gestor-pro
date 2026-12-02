@@ -4,6 +4,7 @@ const clientDevicesMigrationName = '0004_client_devices';
 const deviceLocationMigrationName = '0005_client_device_location';
 const clientPhonesMigrationName = '0006_client_phones';
 const financialPlanningMigrationName = '0007_financial_planning';
+const customerDuplicateMigrationName = '0008_customer_duplicate_detection';
 const lockName = 'ar_gestor_pro_schema_migrations';
 
 function databaseConfig() {
@@ -200,6 +201,57 @@ async function run() {
       console.log(`[migrations] ${financialPlanningMigrationName} aplicada com sucesso.`);
     } else {
       console.log(`[migrations] ${financialPlanningMigrationName} já estava aplicada.`);
+    }
+
+    const [customerDuplicateMigrationRows] = await connection.query(
+      'SELECT name FROM app_schema_migrations WHERE name = ? LIMIT 1',
+      [customerDuplicateMigrationName],
+    );
+
+    if (!customerDuplicateMigrationRows.length) {
+      const [whatsappColumns] = await connection.query(`
+        SELECT 1
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'clients'
+          AND COLUMN_NAME = 'whatsapp'
+        LIMIT 1
+      `);
+      if (!whatsappColumns.length) {
+        await connection.query(`
+          ALTER TABLE clients
+          ADD COLUMN whatsapp varchar(40) NOT NULL DEFAULT '' AFTER phone
+        `);
+      }
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS client_duplicate_decisions (
+          id int AUTO_INCREMENT NOT NULL,
+          organization_id int NOT NULL,
+          user_id int,
+          client_id int,
+          decision varchar(40) NOT NULL,
+          risk varchar(16) NOT NULL,
+          conflict_client_ids text NOT NULL,
+          reasons text NOT NULL,
+          justification varchar(500) NOT NULL DEFAULT '',
+          created_at varchar(35) NOT NULL,
+          CONSTRAINT client_duplicate_decisions_id PRIMARY KEY (id),
+          CONSTRAINT client_duplicate_decisions_user_id_users_id_fk
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL ON UPDATE NO ACTION,
+          CONSTRAINT client_duplicate_decisions_client_id_clients_id_fk
+            FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL ON UPDATE NO ACTION,
+          INDEX idx_client_duplicate_decisions_org (organization_id),
+          INDEX idx_client_duplicate_decisions_client (client_id),
+          INDEX idx_client_duplicate_decisions_created (created_at)
+        )
+      `);
+      await connection.query(
+        'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+        [customerDuplicateMigrationName, new Date().toISOString()],
+      );
+      console.log(`[migrations] ${customerDuplicateMigrationName} aplicada com sucesso.`);
+    } else {
+      console.log(`[migrations] ${customerDuplicateMigrationName} já estava aplicada.`);
     }
   } finally {
     if (lockAcquired) await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
