@@ -1,5 +1,5 @@
-import { and, desc, eq, like } from 'drizzle-orm';
-import { getDb } from '@/db';
+import { and, desc, eq, getTableColumns, like } from 'drizzle-orm';
+import { clientWhatsappSelection, getDb } from '@/db';
 import { clients, messageLogs, organizations, settings, whatsappConnections } from '@/db/schema';
 import { isBillingReliefActive } from '@/lib/client-status';
 import { decryptCredentials, encryptCredentials } from '@/lib/credentials';
@@ -150,8 +150,10 @@ async function insertLog(values: typeof messageLogs.$inferInsert) {
 
 export async function sendClientBillingMessage(organizationId: number, clientId: number, kind: Exclude<MessageKind, 'test'>, scheduledFor?: string) {
   const db = getDb();
+  const whatsapp = await clientWhatsappSelection();
   const [clientRows, orgRows, connectionRows] = await Promise.all([
-    db.select().from(clients).where(and(eq(clients.id, clientId), eq(clients.organizationId, organizationId))).limit(1),
+    db.select({ ...getTableColumns(clients), whatsapp }).from(clients)
+      .where(and(eq(clients.id, clientId), eq(clients.organizationId, organizationId))).limit(1),
     db.select().from(organizations).where(eq(organizations.id, organizationId)).limit(1),
     db.select().from(whatsappConnections).where(eq(whatsappConnections.organizationId, organizationId)).limit(1),
   ]);
@@ -160,7 +162,7 @@ export async function sendClientBillingMessage(organizationId: number, clientId:
   const connection = connectionRows[0];
   if (!client || !organization) throw new Error('Cliente ou empresa não encontrado.');
   if (isBillingReliefActive(client)) throw new Error('Cliente com cortesia ou isenção ativa não deve receber cobrança.');
-  const phone = normalizePhone(client.phone);
+  const phone = normalizePhone(client.whatsapp || client.phone);
   const values = await getOrganizationSettings(organizationId);
   const message = renderBillingMessage(kind, client, organization.name, values);
   const now = new Date().toISOString();

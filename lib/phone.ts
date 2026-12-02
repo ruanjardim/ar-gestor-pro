@@ -1,7 +1,8 @@
 export function brazilianPhoneDigits(value: string) {
   const digits = value.replace(/\D/g, '');
+  if (/^0055\d{10,11}$/.test(digits)) return digits.slice(4);
 
-  return digits.startsWith('55') && digits.length > 11
+  return /^55\d{10,11}$/.test(digits)
     ? digits.slice(2)
     : digits;
 }

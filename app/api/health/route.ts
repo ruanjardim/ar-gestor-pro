@@ -1,21 +1,23 @@
-import { ensureClientDevicesSchema, ensureClientPhonesSchema, ensureFinancialPlanningSchema } from '@/db';
+import { ensureClientDevicesSchema, ensureClientPhonesSchema, ensureCustomerDuplicateSchema, ensureFinancialPlanningSchema } from '@/db';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  const [clientDevicesReady, clientPhonesReady, financialPlanningReady] = await Promise.all([
+  const [clientDevicesReady, clientPhonesReady, financialPlanningReady, customerDuplicatesReady] = await Promise.all([
     ensureClientDevicesSchema(),
     ensureClientPhonesSchema(),
     ensureFinancialPlanningSchema(),
+    ensureCustomerDuplicateSchema(),
   ]);
-  const ready = clientDevicesReady && clientPhonesReady && financialPlanningReady;
+  const ready = clientDevicesReady && clientPhonesReady && financialPlanningReady && customerDuplicatesReady;
   return Response.json({
     status: ready ? 'ok' : 'degraded',
-    release: 'multi-phone-financial-planning',
+    release: 'customer-duplicate-detection',
     checks: {
       clientDevices: clientDevicesReady,
       clientPhones: clientPhonesReady,
       financialPlanning: financialPlanningReady,
+      customerDuplicates: customerDuplicatesReady,
     },
   }, { status: ready ? 200 : 503 });
 }

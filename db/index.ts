@@ -1,7 +1,12 @@
-import { drizzle } from 'drizzle-orm/mysql2';
+import { sql } from 'drizzle-orm';
+import { drizzle, type MySql2Database } from 'drizzle-orm/mysql2';
 import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import { parseLegacyClientDevices } from '@/lib/client-device';
+import { runWithCustomerDuplicateLock } from '@/lib/customer-duplicate-lock';
+import { applyCustomerDuplicateSchema, readCustomerDuplicateSchema, schemaMigrationsLock } from '../scripts/customer-duplicate-schema.mjs';
 import * as schema from './schema';
+
+export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
 
 const globalDatabase = globalThis as unknown as {
   arGestorMySqlPool?: Pool;
@@ -10,6 +15,8 @@ const globalDatabase = globalThis as unknown as {
   arGestorClientPhonesSchema?: Promise<boolean>;
   arGestorLegacyPhonesMigration?: Promise<number>;
   arGestorFinancialPlanningSchema?: Promise<boolean>;
+  arGestorCustomerDuplicateSchema?: Promise<boolean>;
+  arGestorClientWhatsappAvailable?: boolean;
 };
 
 const clientDevicesSchemaSql = `
@@ -77,8 +84,60 @@ function getPool() {
   return globalDatabase.arGestorMySqlPool;
 }
 
-export function getDb() {
+export type Database = MySql2Database<typeof schema>;
+
+export function getDb(): Database {
   return drizzle(getPool(), { schema, mode: 'default' });
+}
+
+export async function clientWhatsappSelection() {
+  if (!globalDatabase.arGestorClientWhatsappAvailable) {
+    try {
+      const state = await readCustomerDuplicateSchema(getPool());
+      globalDatabase.arGestorClientWhatsappAvailable = state.whatsapp;
+    } catch {
+      return sql<string>`''`;
+    }
+  }
+  return globalDatabase.arGestorClientWhatsappAvailable ? schema.clients.whatsapp : sql<string>`''`;
+}
+
+async function prepareCustomerDuplicateSchema() {
+  const pool = getPool();
+  const state = await readCustomerDuplicateSchema(pool);
+  globalDatabase.arGestorClientWhatsappAvailable = state.whatsapp;
+  if (state.whatsapp && state.decisions) return true;
+
+  // Next.js can start directly on hosting providers without running the package start script.
+  const connection = await pool.getConnection();
+  try {
+    const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 5) AS acquired', [schemaMigrationsLock]);
+    if (Number(rows[0]?.acquired) !== 1) return false;
+    try {
+      await applyCustomerDuplicateSchema(connection);
+      globalDatabase.arGestorClientWhatsappAvailable = true;
+      return true;
+    } finally {
+      await connection.query('SELECT RELEASE_LOCK(?)', [schemaMigrationsLock]);
+    }
+  } finally {
+    // Closing the connection also releases an advisory lock after a partial failure.
+    connection.destroy();
+  }
+}
+
+export async function ensureCustomerDuplicateSchema() {
+  globalDatabase.arGestorCustomerDuplicateSchema ??= prepareCustomerDuplicateSchema()
+    .catch((error: unknown) => {
+      const code = error && typeof error === 'object' && 'code' in error ? error.code : null;
+      console.error('[database] Não foi possível preparar a detecção de duplicidades.', code ?? '');
+      return false;
+    })
+    .then((ready) => {
+      if (!ready) globalDatabase.arGestorCustomerDuplicateSchema = undefined;
+      return ready;
+    });
+  return globalDatabase.arGestorCustomerDuplicateSchema;
 }
 
 export async function ensureClientDevicesSchema() {
@@ -179,6 +238,35 @@ export async function ensureFinancialPlanningSchema() {
     })();
   }
   return globalDatabase.arGestorFinancialPlanningSchema;
+}
+
+export async function withCustomerDuplicateLock<T>(
+  organizationId: number,
+  callback: (db: Database) => Promise<T>,
+) {
+  const connection = await getPool().getConnection();
+  let reusable = true;
+  try {
+    return await runWithCustomerDuplicateLock({
+      organizationId,
+      acquire: async (lockName) => {
+        const [lockRows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 10) AS acquired', [lockName]);
+        return Number(lockRows[0]?.acquired) === 1;
+      },
+      release: async (lockName) => {
+        try {
+          const [rows] = await connection.query<LockRow[]>('SELECT RELEASE_LOCK(?) AS acquired', [lockName]);
+          if (Number(rows[0]?.acquired) !== 1) reusable = false;
+        } catch {
+          reusable = false;
+        }
+      },
+      callback: () => callback(drizzle(connection, { schema, mode: 'default' })),
+    });
+  } finally {
+    if (reusable) connection.release();
+    else connection.destroy();
+  }
 }
 
 type LegacyClientRow = RowDataPacket & {

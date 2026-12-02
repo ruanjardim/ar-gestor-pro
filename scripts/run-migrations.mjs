@@ -1,10 +1,11 @@
 import mysql from 'mysql2/promise';
+import { applyCustomerDuplicateSchema, schemaMigrationsLock as lockName } from './customer-duplicate-schema.mjs';
 
 const clientDevicesMigrationName = '0004_client_devices';
 const deviceLocationMigrationName = '0005_client_device_location';
 const clientPhonesMigrationName = '0006_client_phones';
 const financialPlanningMigrationName = '0007_financial_planning';
-const lockName = 'ar_gestor_pro_schema_migrations';
+const customerDuplicateMigrationName = '0008_customer_duplicate_detection';
 
 function databaseConfig() {
   const databaseUrl = process.env.DATABASE_URL;
@@ -200,6 +201,22 @@ async function run() {
       console.log(`[migrations] ${financialPlanningMigrationName} aplicada com sucesso.`);
     } else {
       console.log(`[migrations] ${financialPlanningMigrationName} já estava aplicada.`);
+    }
+
+    const [customerDuplicateMigrationRows] = await connection.query(
+      'SELECT name FROM app_schema_migrations WHERE name = ? LIMIT 1',
+      [customerDuplicateMigrationName],
+    );
+
+    if (!customerDuplicateMigrationRows.length) {
+      await applyCustomerDuplicateSchema(connection);
+      await connection.query(
+        'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+        [customerDuplicateMigrationName, new Date().toISOString()],
+      );
+      console.log(`[migrations] ${customerDuplicateMigrationName} aplicada com sucesso.`);
+    } else {
+      console.log(`[migrations] ${customerDuplicateMigrationName} já estava aplicada.`);
     }
   } finally {
     if (lockAcquired) await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
