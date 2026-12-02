@@ -1,6 +1,6 @@
 import { and, asc, eq } from 'drizzle-orm';
 
-import { getDb, type Database } from '@/db';
+import { clientWhatsappSelection, getDb, type Database } from '@/db';
 import { clientDuplicateDecisions, clientPhones, clients } from '@/db/schema';
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import {
@@ -26,12 +26,13 @@ export class CustomerDuplicateDetectionService {
   ) {}
 
   private async listCandidates() {
+    const whatsapp = await clientWhatsappSelection();
     const rows = await this.db
       .select({
         id: clients.id,
         name: clients.name,
         phone: clients.phone,
-        whatsapp: clients.whatsapp,
+        whatsapp,
         additionalPhone: clientPhones.phone,
       })
       .from(clients)

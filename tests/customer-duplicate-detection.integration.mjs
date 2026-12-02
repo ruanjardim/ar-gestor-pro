@@ -116,17 +116,7 @@ void test('migração, relatório, concorrência e auditoria nas rotas com Maria
     const before = await legacySnapshot(conn);
     const env = { ...process.env, DATABASE_URL: url.href, NEXT_TELEMETRY_DISABLED: '1' };
 
-    for (const _ of [1, 2]) {
-      const migration = spawnSync(process.execPath, ['scripts/run-migrations.mjs'], { cwd: root, env, encoding: 'utf8', timeout: 30_000 });
-      assert.equal(migration.status, 0, migration.stdout + migration.stderr);
-    }
-    assert.deepEqual(await legacySnapshot(conn), before);
-    const [migrated] = await conn.query('SELECT whatsapp FROM clients ORDER BY id');
-    assert.ok(migrated.every((row) => row.whatsapp === ''));
-    const [migrationRows] = await conn.query("SELECT name FROM app_schema_migrations WHERE name = '0008_customer_duplicate_detection'");
-    assert.equal(migrationRows.length, 1);
-    t.diagnostic('Migração aplicada duas vezes, com telefones, dispositivos, categorias e lançamentos preservados.');
-
+    // Start the same way a managed Next.js host can, without the npm start hook.
     app = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], {
       cwd: root, env, windowsHide: true,
     });
@@ -145,6 +135,17 @@ void test('migração, relatório, concorrência e auditoria nas rotas com Maria
     assert.ok(ready, log);
 
     const [orgA, orgB] = await Promise.all([logIn(11), logIn(12)]);
+    const [legacyListA, legacyListB] = await Promise.all([
+      request('/api/data', { cookie: orgA }),
+      request('/api/data', { cookie: orgB }),
+    ]);
+    assert.equal(legacyListA.status, 200, JSON.stringify(legacyListA.body));
+    assert.equal(legacyListB.status, 200, JSON.stringify(legacyListB.body));
+    assert.deepEqual(legacyListA.body.clients.map((client) => client.id).sort(), [101, 102]);
+    assert.deepEqual(legacyListB.body.clients.map((client) => client.id), [201]);
+    assert.ok(legacyListA.body.clients.every((client) => client.whatsapp === ''));
+    t.diagnostic('Next.js iniciado sem npm start e listagem autenticada preservada no banco sem a coluna WhatsApp.');
+
     const duplicatePath = '/api/clients/duplicates';
     assert.equal((await request(duplicatePath)).status, 401);
     const reportA = await request(duplicatePath, { cookie: orgA });
@@ -155,6 +156,22 @@ void test('migração, relatório, concorrência e auditoria nas rotas com Maria
     assert.equal(reportB.body.count, 0);
     assert.deepEqual(await legacySnapshot(conn), before);
     t.diagnostic('Relatório encontrou um par na empresa A e nenhum na empresa B, sem alterar os dados.');
+
+    const [preMigrationColumns] = await conn.query("SHOW COLUMNS FROM clients LIKE 'whatsapp'");
+    assert.equal(preMigrationColumns.length, 0, 'As rotas de leitura não devem executar DDL.');
+    const readyWithMigration = await request('/api/health');
+    assert.equal(readyWithMigration.status, 200, JSON.stringify(readyWithMigration.body));
+    assert.equal(readyWithMigration.body.checks.customerDuplicates, true);
+    const [migrated] = await conn.query('SELECT whatsapp FROM clients ORDER BY id');
+    assert.ok(migrated.every((row) => row.whatsapp === ''));
+    for (const _ of [1, 2]) {
+      const migration = spawnSync(process.execPath, ['scripts/run-migrations.mjs'], { cwd: root, env, encoding: 'utf8', timeout: 30_000 });
+      assert.equal(migration.status, 0, migration.stdout + migration.stderr);
+    }
+    const [migrationRows] = await conn.query("SELECT name FROM app_schema_migrations WHERE name = '0008_customer_duplicate_detection'");
+    assert.equal(migrationRows.length, 1);
+    assert.deepEqual(await legacySnapshot(conn), before);
+    t.diagnostic('Migração executada durante a verificação do servidor e confirmada idempotente no script de inicialização.');
 
     const create = (cookie, draft = primaryDraft) => request('/api/data', { cookie, body: { action: 'createClient', ...draft } });
     const [parallel, otherTenant] = await Promise.all([

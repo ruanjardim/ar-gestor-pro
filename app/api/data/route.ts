@@ -1,8 +1,10 @@
 import { and, asc, eq, inArray, like, ne } from 'drizzle-orm';
 import {
   CustomerDuplicateLockTimeoutError,
+  clientWhatsappSelection,
   ensureClientDevicesSchema,
   ensureClientPhonesSchema,
+  ensureCustomerDuplicateSchema,
   ensureFinancialPlanningSchema,
   getDb,
   migrateLegacyClientDevices,
@@ -55,13 +57,14 @@ export async function GET(request: Request) {
   try {
     const user = await requireUser(request);
     const db = getDb();
+    const whatsapp = await clientWhatsappSelection();
     const devicesReady = await ensureClientDevicesSchema();
     const phonesReady = await ensureClientPhonesSchema();
     if (devicesReady) await migrateLegacyClientDevices();
     if (phonesReady) await migrateLegacyClientPhones();
     const [clientRows, categoryRows, noteRows, settingRows] = await Promise.all([
       db.select({
-        id: clients.id, name: clients.name, phone: clients.phone, whatsapp: clients.whatsapp,
+        id: clients.id, name: clients.name, phone: clients.phone, whatsapp,
         telegramChatId: clients.telegramChatId, categoryId: clients.categoryId,
         categoryName: categories.name, observation: clients.observation,
         dueDate: clients.dueDate, amount: clients.amount, blockStatus: clients.blockStatus,
@@ -176,6 +179,9 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   const createInitialPayment = !updating && amount > 0;
   if (createInitialPayment && !await ensureFinancialPlanningSchema()) {
     return json({ error: 'Não foi possível preparar o lançamento da primeira mensalidade agora. Tente novamente.' }, 503);
+  }
+  if (!await ensureCustomerDuplicateSchema()) {
+    return json({ error: 'A verificação de duplicidades está temporariamente indisponível. Tente salvar novamente em instantes.' }, 503);
   }
 
   const { organizationId } = user;

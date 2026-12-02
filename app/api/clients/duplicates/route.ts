@@ -1,4 +1,4 @@
-import { getDb } from '@/db';
+import { ensureCustomerDuplicateSchema, getDb } from '@/db';
 import { authErrorResponse, ensureSameOrigin, requireUser } from '@/lib/auth';
 import type { CustomerDuplicateDraft } from '@/lib/customer-duplicate-detection';
 import { CustomerDuplicateDetectionService } from '@/lib/customer-duplicate-detection-service';
@@ -54,6 +54,9 @@ export async function POST(request: Request) {
     const decision = decisions.find((option) => option === body.decision);
     if (body.mode !== 'decision' || !decision) {
       return json({ error: 'Operação de duplicidade inválida.' }, 400);
+    }
+    if (!await ensureCustomerDuplicateSchema()) {
+      return json({ error: 'Temporariamente indisponível para registrar a decisão. Tente novamente.' }, 503);
     }
 
     return await getDb().transaction(async (tx) => {

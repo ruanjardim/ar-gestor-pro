@@ -86,6 +86,8 @@ A migração adiciona `clients.whatsapp` com valor padrão vazio e cria `client_
 
 A consulta de possíveis duplicidades usa nome, telefones e WhatsApp da empresa autenticada. O relatório executa apenas leitura. A migração é executada separadamente pelo script de inicialização.
 
+Quando a hospedagem inicia o Next.js diretamente, a listagem e o relatório continuam consultando os registros existentes antes da migração. A rotina de prontidão aplica as duas alterações aditivas sob a trava de esquema. O campo `checks.customerDuplicates` em `/api/health` confirma a disponibilidade da coluna e da tabela de auditoria.
+
 ## Arquivos principais
 
 - `lib/customer-duplicate-detection.ts`: normalização, similaridade, classificação, confirmação e relatório.

@@ -1,5 +1,5 @@
-import { and, eq } from 'drizzle-orm';
-import { getDb } from '@/db';
+import { and, eq, getTableColumns } from 'drizzle-orm';
+import { clientWhatsappSelection, getDb } from '@/db';
 import { clients, messageLogs, organizations, whatsappConnections } from '@/db/schema';
 import { isBillingReliefActive } from '@/lib/client-status';
 import { getOrganizationSettings, sendClientBillingMessage } from '@/lib/whatsapp';
@@ -62,7 +62,8 @@ export async function runOrganizationAutomation(organizationId: number, ignoreTi
   const lateEnabled = values.sendLateMessages === 'true';
   const lateFrequency = Math.max(1, Math.min(30, Number(values.lateFrequencyDays || 3)));
   const scheduledFor = `${current.date}T${slot}`;
-  const rows = await db.select().from(clients).where(eq(clients.organizationId, organizationId));
+  const rows = await db.select({ ...getTableColumns(clients), whatsapp: await clientWhatsappSelection() })
+    .from(clients).where(eq(clients.organizationId, organizationId));
   let sent = 0;
   let failed = 0;
   let skipped = 0;
