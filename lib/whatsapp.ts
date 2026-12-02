@@ -160,7 +160,7 @@ export async function sendClientBillingMessage(organizationId: number, clientId:
   const connection = connectionRows[0];
   if (!client || !organization) throw new Error('Cliente ou empresa não encontrado.');
   if (isBillingReliefActive(client)) throw new Error('Cliente com cortesia ou isenção ativa não deve receber cobrança.');
-  const phone = normalizePhone(client.phone);
+  const phone = normalizePhone(client.whatsapp || client.phone);
   const values = await getOrganizationSettings(organizationId);
   const message = renderBillingMessage(kind, client, organization.name, values);
   const now = new Date().toISOString();
