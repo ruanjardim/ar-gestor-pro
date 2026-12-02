@@ -29,7 +29,7 @@ export default function ClientPhonesEditor({
       <div>
         <span className="client-phones-eyebrow"><Phone/>Contatos</span>
         <h3 id="client-phones-title">Telefones do cliente</h3>
-        <p>Os telefones são opcionais. Se o campo WhatsApp estiver vazio, a cobrança usa o telefone principal.</p>
+        <p>O primeiro telefone é o principal e será usado nas cobranças por WhatsApp.</p>
       </div>
       <strong>{phones.length}/{MAX_CLIENT_PHONES}</strong>
     </div>
@@ -53,6 +53,7 @@ export default function ClientPhonesEditor({
             type="tel"
             inputMode="numeric"
             autoComplete={index === 0 ? 'tel-national' : 'off'}
+            required
             pattern="\([0-9]{2}\) [0-9]{4,5}-[0-9]{4}"
             title="Informe o DDD e o telefone no formato (21) 99163-5584"
             placeholder="(21) 99163-5584"

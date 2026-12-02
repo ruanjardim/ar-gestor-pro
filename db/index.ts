@@ -1,10 +1,7 @@
-import { drizzle, type MySql2Database } from 'drizzle-orm/mysql2';
+import { drizzle } from 'drizzle-orm/mysql2';
 import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import { parseLegacyClientDevices } from '@/lib/client-device';
-import { runWithCustomerDuplicateLock } from '@/lib/customer-duplicate-lock';
 import * as schema from './schema';
-
-export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
 
 const globalDatabase = globalThis as unknown as {
   arGestorMySqlPool?: Pool;
@@ -80,9 +77,7 @@ function getPool() {
   return globalDatabase.arGestorMySqlPool;
 }
 
-export type Database = MySql2Database<typeof schema>;
-
-export function getDb(): Database {
+export function getDb() {
   return drizzle(getPool(), { schema, mode: 'default' });
 }
 
@@ -184,35 +179,6 @@ export async function ensureFinancialPlanningSchema() {
     })();
   }
   return globalDatabase.arGestorFinancialPlanningSchema;
-}
-
-export async function withCustomerDuplicateLock<T>(
-  organizationId: number,
-  callback: (db: Database) => Promise<T>,
-) {
-  const connection = await getPool().getConnection();
-  let reusable = true;
-  try {
-    return await runWithCustomerDuplicateLock({
-      organizationId,
-      acquire: async (lockName) => {
-        const [lockRows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 10) AS acquired', [lockName]);
-        return Number(lockRows[0]?.acquired) === 1;
-      },
-      release: async (lockName) => {
-        try {
-          const [rows] = await connection.query<LockRow[]>('SELECT RELEASE_LOCK(?) AS acquired', [lockName]);
-          if (Number(rows[0]?.acquired) !== 1) reusable = false;
-        } catch {
-          reusable = false;
-        }
-      },
-      callback: () => callback(drizzle(connection, { schema, mode: 'default' })),
-    });
-  } finally {
-    if (reusable) connection.release();
-    else connection.destroy();
-  }
 }
 
 type LegacyClientRow = RowDataPacket & {

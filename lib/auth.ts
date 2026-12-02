@@ -159,9 +159,8 @@ export async function writeAudit(
   entityType: string,
   entityId?: string | number | null,
   details = '',
-  db: Pick<ReturnType<typeof getDb>, 'insert'> = getDb(),
 ) {
-  await db.insert(auditLogs).values({
+  await getDb().insert(auditLogs).values({
     userId: user.id,
     organizationId: user.organizationId,
     action,

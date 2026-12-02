@@ -72,7 +72,7 @@ export async function runOrganizationAutomation(organizationId: number, ignoreTi
     let kind: 'due' | 'late' | null = difference === daysBefore ? 'due' : null;
     if (!kind && lateEnabled && difference < 0 && (Math.abs(difference) - 1) % lateFrequency === 0) kind = 'late';
     if (!kind) continue;
-    if (isBillingReliefActive(client) || !(client.whatsapp || client.phone)) { skipped += 1; continue; }
+    if (isBillingReliefActive(client)) { skipped += 1; continue; }
     const existing = await db.select({ id: messageLogs.id }).from(messageLogs).where(and(
       eq(messageLogs.organizationId, organizationId), eq(messageLogs.clientId, client.id),
       eq(messageLogs.kind, kind), eq(messageLogs.scheduledFor, scheduledFor),

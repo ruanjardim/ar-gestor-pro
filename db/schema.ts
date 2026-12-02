@@ -29,7 +29,6 @@ export const clients = mysqlTable('clients', {
   organizationId: int('organization_id').notNull(),
   name: varchar('name', { length: 191 }).notNull(),
   phone: varchar('phone', { length: 40 }).notNull(),
-  whatsapp: varchar('whatsapp', { length: 40 }).notNull().default(''),
   telegramChatId: varchar('telegram_chat_id', { length: 100 }),
   categoryId: int('category_id').references(() => categories.id, { onDelete: 'set null' }),
   observation: text('observation').notNull(),
@@ -137,23 +136,6 @@ export const auditLogs = mysqlTable('audit_logs', {
   index('idx_audit_logs_user_id').on(table.userId),
   index('idx_audit_logs_created_at').on(table.createdAt),
   index('idx_audit_logs_organization_id').on(table.organizationId),
-]);
-
-export const clientDuplicateDecisions = mysqlTable('client_duplicate_decisions', {
-  id: int('id').autoincrement().primaryKey(),
-  organizationId: int('organization_id').notNull(),
-  userId: int('user_id').references(() => users.id, { onDelete: 'set null' }),
-  clientId: int('client_id').references(() => clients.id, { onDelete: 'set null' }),
-  decision: varchar('decision', { length: 40 }).notNull(),
-  risk: varchar('risk', { length: 16 }).notNull(),
-  conflictClientIds: text('conflict_client_ids').notNull(),
-  reasons: text('reasons').notNull(),
-  justification: varchar('justification', { length: 500 }).notNull().default(''),
-  createdAt: varchar('created_at', { length: 35 }).notNull(),
-}, (table) => [
-  index('idx_client_duplicate_decisions_org').on(table.organizationId),
-  index('idx_client_duplicate_decisions_client').on(table.clientId),
-  index('idx_client_duplicate_decisions_created').on(table.createdAt),
 ]);
 
 export const whatsappConnections = mysqlTable('whatsapp_connections', {

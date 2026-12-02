@@ -1,6 +1,6 @@
 'use client';
 
-import { type SyntheticEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type SyntheticEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlarmClock, BarChart3, Bell, Building2, CalendarDays,
   CreditCard, Download, FileText, FileUp, Gem, Gift, KeyRound, Landmark, LayoutDashboard, LogOut, Menu,
@@ -23,7 +23,6 @@ import WhatsAppPanel, { AutomationSettingsForm, type BillingClient } from '@/app
 import FinancePanel from '@/app/finance-panel';
 import ClientDevicesEditor from '@/app/client-devices-editor';
 import ClientPhonesEditor from '@/app/client-phones-editor';
-import { CustomerDuplicateDialog, CustomerDuplicateReportDialog } from '@/app/customer-duplicate-dialog';
 import { DashboardOverview } from '@/components/dashboard/dashboard-overview';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { useTheme } from '@/components/theme/theme-provider';
@@ -33,12 +32,6 @@ import { emptyClientPhone, type ClientPhoneInput } from '@/lib/client-phone';
 import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
 import { formatBrazilianPhone } from '@/lib/phone';
 import { dashboardBuckets } from '@/lib/dashboard-metrics';
-import type {
-  CustomerDuplicateDetection,
-  CustomerDuplicateMatch,
-  CustomerDuplicateMatchedField,
-  CustomerDuplicateReportItem,
-} from '@/lib/customer-duplicate-detection';
 
 type View = 'dashboard'|'clients'|'categories'|'search'|'due'|'notes'|'reports'|'charts'|'reminders'|'export'|'whatsapp'|'messages'|'pix'|'finance'|'billing'|'team'|'organizations'|'profile';
 export type CurrentUser = { id:number; organizationId:number; organizationName:string; name:string; email:string; role:'master'|'member'; platformAdmin:boolean; financeAccess:boolean };
@@ -56,7 +49,6 @@ type Client = BillingClient & {
 type BillingReliefMode = 'courtesy'|'exempt_until'|'exempt_indefinite';
 type Note = { id:number; title:string; content:string; createdAt:string };
 type DataState = { clients:Client[]; categories:Category[]; notes:Note[]; settings:Record<string,string> };
-type ApprovedDuplicateResolution = { fingerprint:string; justification:string; conflictIds:number[] };
 type Organization = { id:number; name:string; slug:string; status:string; plan:string; createdAt:string; users:number; clients:number };
 type WebMcpTool = {
   name:string;
@@ -96,8 +88,6 @@ const activityLabels:Record<string,string>={
   update_financial_transaction:'Editou lançamento financeiro',delete_financial_transaction:'Excluiu lançamento financeiro',
   settle_financial_transaction:'Baixou lançamento planejado',reconcile_financial_balance:'Conciliou o saldo financeiro',
   create_client:'Cadastrou cliente',update_client:'Editou cliente',delete_client:'Excluiu cliente',renew_client:'Renovou cliente',set_client_block:'Alterou bloqueio do cliente',
-  customer_duplicate_blocked:'Cadastro bloqueado por possível duplicidade',customer_duplicate_confirmed_distinct:'Confirmou cliente distinto',
-  customer_duplicate_use_existing:'Utilizou cliente existente',customer_duplicate_view_existing:'Visualizou cliente semelhante',customer_duplicate_complement_information:'Revisou informações de possível duplicidade',customer_duplicate_cancelled:'Cancelou cadastro com possível duplicidade',
   set_client_billing_relief:'Alterou cortesia ou isenção do cliente',
   create_category:'Criou categoria',delete_category:'Excluiu categoria',create_note:'Criou nota',delete_note:'Excluiu nota',save_settings:'Salvou configurações',
   create_organization:'Criou empresa',set_organization_status:'Alterou status da empresa',set_organization_plan:'Alterou plano da empresa',
@@ -157,26 +147,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const [data,setData]=useState<DataState>(emptyData);
   const [customerOpen,setCustomerOpen]=useState(false);
   const [editingClient,setEditingClient]=useState<Client|null>(null);
-  const [clientName,setClientName]=useState('');
-  const [clientWhatsapp,setClientWhatsapp]=useState('');
   const [clientPhones,setClientPhones]=useState<ClientPhoneInput[]>([emptyClientPhone('Principal')]);
   const [clientDevices,setClientDevices]=useState<ClientDeviceInput[]>([emptyClientDevice()]);
-  const [duplicateDetection,setDuplicateDetection]=useState<CustomerDuplicateDetection|null>(null);
-  const [duplicateOpen,setDuplicateOpen]=useState(false);
-  const [duplicateChecking,setDuplicateChecking]=useState(false);
-  const [duplicateSelectedId,setDuplicateSelectedId]=useState<number|null>(null);
-  const [duplicateJustification,setDuplicateJustification]=useState('');
-  const [duplicateBusy,setDuplicateBusy]=useState(false);
-  const [duplicateViewedClient,setDuplicateViewedClient]=useState<Client|null>(null);
-  const [customerSaving,setCustomerSaving]=useState(false);
-  const [customerFormError,setCustomerFormError]=useState('');
-  const [duplicateHighlights,setDuplicateHighlights]=useState<CustomerDuplicateMatchedField[]>([]);
-  const dismissedDuplicateFingerprint=useRef('');
-  const [approvedDuplicateResolution,setApprovedDuplicateResolution]=useState<ApprovedDuplicateResolution|null>(null);
-  const [duplicateReportOpen,setDuplicateReportOpen]=useState(false);
-  const [duplicateReportLoading,setDuplicateReportLoading]=useState(false);
-  const [duplicateReportGeneratedAt,setDuplicateReportGeneratedAt]=useState('');
-  const [duplicateReport,setDuplicateReport]=useState<CustomerDuplicateReportItem[]>([]);
   const [blockingClient,setBlockingClient]=useState<Client|null>(null);
   const [billingClient,setBillingClient]=useState<Client|null>(null);
   const [billingReliefMode,setBillingReliefMode]=useState<BillingReliefMode>('courtesy');
@@ -186,29 +158,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const [team,setTeam]=useState<TeamData>({users:[],audit:[]});
   const [activityFilter,setActivityFilter]=useState<ActivityFilter>('all');
   const [organizations,setOrganizations]=useState<Organization[]>([]);
-  const resetDuplicateState=()=>{
-    setDuplicateDetection(null);
-    setDuplicateOpen(false);
-    setDuplicateChecking(false);
-    setDuplicateSelectedId(null);
-    setDuplicateJustification('');
-    setDuplicateBusy(false);
-    setDuplicateViewedClient(null);
-    setCustomerFormError('');
-    setDuplicateHighlights([]);
-    dismissedDuplicateFingerprint.current='';
-    setApprovedDuplicateResolution(null);
-  };
-  const clearDuplicatePreview=()=>{
-    setDuplicateDetection(null);
-    setDuplicateChecking(false);
-    setApprovedDuplicateResolution(null);
-    setDuplicateJustification('');
-    setCustomerFormError('');
-  };
-  const resetCustomerForm=()=>{setEditingClient(null);setClientName('');setClientWhatsapp('');setClientPhones([emptyClientPhone('Principal')]);setClientDevices([emptyClientDevice()]);resetDuplicateState()};
-  const openNewClient=()=>{resetCustomerForm();setCustomerOpen(true)};
-  const openEditClient=(client:Client)=>{const devices=clientDisplayDevices(client);resetDuplicateState();setEditingClient(client);setClientName(client.name);setClientWhatsapp(client.whatsapp||'');setClientPhones(client.phones?.length?client.phones.map(({label,phone})=>({label,phone})):[{label:'Principal',phone:client.phone}]);setClientDevices(devices.length?devices.map(({tv,app,macAddress,device,location})=>({tv,app,macAddress,device,location})):[emptyClientDevice()]);setCustomerOpen(true)};
+  const openNewClient=()=>{setEditingClient(null);setClientPhones([emptyClientPhone('Principal')]);setClientDevices([emptyClientDevice()]);setCustomerOpen(true)};
+  const openEditClient=(client:Client)=>{const devices=clientDisplayDevices(client);setEditingClient(client);setClientPhones(client.phones?.length?client.phones.map(({label,phone})=>({label,phone})):[{label:'Principal',phone:client.phone}]);setClientDevices(devices.length?devices.map(({tv,app,macAddress,device,location})=>({tv,app,macAddress,device,location})):[emptyClientDevice()]);setCustomerOpen(true)};
   const openBillingRelief=(client:Client)=>{
     const active=isBillingReliefActive(client);
     setBillingReliefMode(active&&client.billingStatus==='exempt'?(client.billingEndsAt?'exempt_until':'exempt_indefinite'):'courtesy');
@@ -220,138 +171,15 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       const response=await fetch('/api/data',{cache:'no-store'});
       if(response.status===401){onLogout();return}
       if(!response.ok) throw new Error();
-      const nextData=await response.json() as DataState;
-      setData(nextData);
-      return nextData;
+      setData(await response.json() as DataState);
     } catch { setNotice('Não foi possível carregar os dados agora.'); }
   };
   useEffect(()=>{void load()},[]);
-  useEffect(()=>{
-    if(!customerOpen) return;
-    const hasName=clientName.trim().length>=3;
-    const hasContact=[...clientPhones.map(item=>item.phone),clientWhatsapp].some(value=>value.replace(/\D/g,'').length>=10);
-    if(!hasName&&!hasContact)return;
-    const controller=new AbortController();
-    const timeout=window.setTimeout(async()=>{
-      setDuplicateChecking(true);
-      try {
-        const response=await fetch('/api/clients/duplicates',{method:'POST',headers:{'content-type':'application/json'},signal:controller.signal,body:JSON.stringify({mode:'detect',draft:{name:clientName,phones:clientPhones.map(item=>item.phone),whatsapp:clientWhatsapp,excludeClientId:editingClient?.id}})});
-        const result=await response.json() as CustomerDuplicateDetection&{error?:string};
-        if(controller.signal.aborted)return;
-        if(!response.ok) throw new Error(result.error||'Não foi possível verificar possíveis duplicidades.');
-        setDuplicateDetection(result);
-        setApprovedDuplicateResolution(current=>current?.fingerprint===result.fingerprint?current:null);
-        const firstActionable=result.matches.find(match=>match.risk!=='low');
-        setDuplicateSelectedId(current=>result.matches.some(match=>match.id===current&&match.risk!=='low')?current:firstActionable?.id??null);
-        if(result.requiresResolution&&result.fingerprint!==dismissedDuplicateFingerprint.current)setDuplicateOpen(true);
-        if(!result.requiresResolution)setDuplicateOpen(false);
-      } catch(error) {
-        if(!controller.signal.aborted)setCustomerFormError('A consulta prévia está indisponível. A verificação será repetida ao salvar.');
-      } finally {
-        if(!controller.signal.aborted)setDuplicateChecking(false);
-      }
-    },550);
-    return()=>{window.clearTimeout(timeout);controller.abort()};
-  },[customerOpen,clientName,clientPhones,clientWhatsapp,editingClient?.id]);
   const mutate=async(action:string,payload:Record<string,unknown>)=>{
     const response=await fetch('/api/data',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,...payload})});
     const result=await response.json() as {error?:string};
     if(!response.ok) throw new Error(result.error||'Não foi possível salvar.');
     await load();
-  };
-  const currentDuplicateDraft=()=>({name:clientName,phones:clientPhones.map(item=>item.phone),whatsapp:clientWhatsapp,excludeClientId:editingClient?.id});
-  const recordDuplicateDecision=async(decision:'use_existing'|'view_existing'|'complement_information'|'cancelled',targetClientId?:number)=>{
-    const response=await fetch('/api/clients/duplicates',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:'decision',decision,targetClientId,draft:currentDuplicateDraft()})});
-    const result=await response.json() as {error?:string};
-    if(!response.ok) throw new Error(result.error||'Não foi possível registrar a decisão.');
-  };
-  const saveCustomer=async(payload:Record<string,unknown>,duplicateResolution?:ApprovedDuplicateResolution)=>{
-    const response=await fetch('/api/data',{
-      method:'POST',
-      headers:{'content-type':'application/json'},
-      body:JSON.stringify({
-        action:editingClient?'updateClient':'createClient',
-        ...payload,
-        duplicateResolution:duplicateResolution&&{...duplicateResolution,confirmedDistinct:true},
-      }),
-    });
-    const result=await response.json() as {error?:string;code?:string;duplicate?:CustomerDuplicateDetection};
-    if(!response.ok){
-      if(result.code==='CUSTOMER_DUPLICATE'&&result.duplicate){
-        setDuplicateDetection(result.duplicate);
-        setDuplicateSelectedId(result.duplicate.matches.find(match=>match.risk!=='low')?.id??null);
-        setApprovedDuplicateResolution(null);
-        setDuplicateJustification('');
-        dismissedDuplicateFingerprint.current='';
-        setDuplicateOpen(true);
-        return false;
-      }
-      throw new Error(result.error||'Não foi possível salvar.');
-    }
-    await load();
-    return true;
-  };
-  const loadDuplicateReport=async()=>{
-    setDuplicateReportOpen(true);setDuplicateReportLoading(true);
-    try {
-      const response=await fetch('/api/clients/duplicates',{cache:'no-store'});
-      const result=await response.json() as {error?:string;generatedAt?:string;conflicts?:CustomerDuplicateReportItem[]};
-      if(!response.ok) throw new Error(result.error||'Não foi possível analisar a base.');
-      setDuplicateReport(result.conflicts??[]);setDuplicateReportGeneratedAt(result.generatedAt??'');
-    } catch(error) {setNotice(error instanceof Error?error.message:'Não foi possível analisar a base.');setDuplicateReportOpen(false)}
-    finally {setDuplicateReportLoading(false)}
-  };
-  const duplicateMatch=()=>duplicateDetection?.matches.find(match=>match.id===duplicateSelectedId)??duplicateDetection?.matches.find(match=>match.risk!=='low');
-  const selectExistingDuplicate=async(match:CustomerDuplicateMatch)=>{
-    setDuplicateBusy(true);
-    try {
-      const existing=await findExistingClient(match.id);
-      await recordDuplicateDecision('use_existing',match.id);
-      setView('clients');
-      openEditClient(existing);
-      setNotice(`Cadastro existente ${match.internalCode} selecionado.`);
-    } catch(error) {setCustomerFormError((error as Error).message)}
-    finally {setDuplicateBusy(false)}
-  };
-  const findExistingClient=async(id:number)=>{
-    const client=data.clients.find(item=>item.id===id)??(await load())?.clients.find(item=>item.id===id);
-    if(!client)throw new Error('Não foi possível localizar este cadastro. Atualize a lista de clientes.');
-    return client;
-  };
-  const viewExistingDuplicate=async(match:CustomerDuplicateMatch)=>{
-    setDuplicateBusy(true);
-    try {
-      const existing=await findExistingClient(match.id);
-      await recordDuplicateDecision('view_existing',match.id);
-      setDuplicateViewedClient(existing);
-    } catch(error) {setCustomerFormError((error as Error).message)}
-    finally {setDuplicateBusy(false)}
-  };
-  const complementDuplicate=()=>{
-    const match=duplicateMatch();
-    if(match){
-      const fields=[...match.matchedFields];
-      if(match.crossMatches.phoneToWhatsapp)fields.push('phone');
-      if(match.crossMatches.whatsappToPhone)fields.push('whatsapp');
-      if(!clientWhatsapp&&!clientPhones.some(item=>item.phone))fields.push('phone','whatsapp');
-      setDuplicateHighlights(fields);
-      void recordDuplicateDecision('complement_information',match.id).catch(error=>setNotice((error as Error).message));
-    }
-    if(duplicateDetection)dismissedDuplicateFingerprint.current=duplicateDetection.fingerprint;
-    setDuplicateViewedClient(null);
-    setDuplicateOpen(false);
-  };
-  const confirmDistinctDuplicate=()=>{
-    if(!duplicateDetection||duplicateJustification.trim().length<10)return;
-    setApprovedDuplicateResolution({fingerprint:duplicateDetection.fingerprint,justification:duplicateJustification.trim(),conflictIds:duplicateDetection.matches.filter(match=>match.risk!=='low').map(match=>match.id)});
-    dismissedDuplicateFingerprint.current=duplicateDetection.fingerprint;
-    setCustomerFormError('');
-    setDuplicateOpen(false);
-  };
-  const cancelDuplicate=()=>{
-    const match=duplicateMatch();
-    if(match)void recordDuplicateDecision('cancelled',match.id).catch(error=>setNotice((error as Error).message));
-    setDuplicateOpen(false);setCustomerOpen(false);resetCustomerForm();
   };
   const loadTeam=async()=>{
     if(currentUser.role!=='master') return;
@@ -409,14 +237,13 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
           type:'object',
           properties:{
             name:{type:'string',description:'Nome do cliente'},
-            phone:{type:'string',description:'Telefone principal com DDD (opcional)'},
-            whatsapp:{type:'string',description:'WhatsApp com DDD (opcional)'},
+            phone:{type:'string',description:'Telefone principal com DDD'},
             phones:{type:'array',description:'Telefones adicionais com identificação',items:{type:'object',properties:{label:{type:'string'},phone:{type:'string'}},required:['phone'],additionalProperties:false}},
             dueDate:{type:'string',description:'Próximo vencimento no formato AAAA-MM-DD; se omitido, usa 30 dias após o cadastro'},
             amount:{type:'number',description:'Primeira mensalidade e valor recorrente; se omitido, usa R$ 30,00'},
             observation:{type:'string',description:'Observação opcional'},
           },
-          required:['name'],
+          required:['name','phone'],
           additionalProperties:false,
         },
         execute:async input=>{
@@ -438,7 +265,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const filtered=useMemo(()=>data.clients.filter(c=>{
     const deviceText=clientDisplayDevices(c).map(device=>deviceDescription(device)).join(' ');
     const phoneText=(c.phones?.length?c.phones.map(item=>`${item.label} ${item.phone}`).join(' '):c.phone);
-    const text=(c.name+' '+phoneText+' '+c.whatsapp+' '+(c.categoryName||'')+' '+c.observation+' '+c.billingReason+' '+deviceText).toLowerCase();
+    const text=(c.name+' '+phoneText+' '+(c.categoryName||'')+' '+c.observation+' '+c.billingReason+' '+deviceText).toLowerCase();
     return text.includes(query.toLowerCase())&&(filterStatus==='Todos'||clientDisplayStatus(c).label===filterStatus);
   }),[data.clients,query,filterStatus]);
   const filteredAudit=team.audit.filter(entry=>activityFilter==='all'||(activityFilter==='clients'&&entry.entityType==='client')||(activityFilter==='team'&&(entry.entityType==='user'||entry.entityType==='session')));
@@ -462,7 +289,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     return message.split('\n').filter(line=>!/^\s*(PIX|Recebedor|Banco|Conta):\s*$/.test(line)).join('\n').replace(/\n{3,}/g,'\n\n').trim();
   };
   const openAssistedWhatsapp=(client:BillingClient,kind:'due'|'late'|'renew'=diffDays(client.dueDate)<0?'late':'due')=>{
-    let phone=(client.whatsapp||client.phone).replace(/\D/g,'').replace(/^0+/, '');
+    let phone=client.phone.replace(/\D/g,'').replace(/^0+/, '');
     if(phone.length===10||phone.length===11) phone='55'+phone;
     if(phone.length<12||phone.length>15){setNotice(`Revise o telefone de ${client.name}. Informe DDD e número.`);return}
     const url=`https://wa.me/${phone}?text=${encodeURIComponent(renderChargeMessage(client,kind))}`;
@@ -515,11 +342,11 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       const hasBillingRelief=status.key==='courtesy'||status.key==='exempt';
       const displayDevices=clientDisplayDevices(c);
       const phones=c.phones?.length?c.phones:[{id:0,label:'Principal',phone:c.phone}];
-      return <TableRow key={c.id}><TableCell data-label="Nome"><strong>{c.name}</strong>{!displayDevices.length&&c.observation&&<small className="client-observation-preview" title={c.observation}>{c.observation}</small>}{clientActions(c,hasBillingRelief,status)}</TableCell><TableCell className="client-technical-cell" data-label="Cadastro técnico" title={clientDeviceTitle(c)}><ClientTechnicalDetails client={c}/></TableCell><TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}{c.whatsapp&&<span><strong>WhatsApp</strong>{formatBrazilianPhone(c.whatsapp)}</span>}</div></TableCell><TableCell data-label="Categoria">{c.categoryName||'Sem categoria'}</TableCell><TableCell data-label="Vencimento">{new Date(c.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor">{money(c.amount)}</TableCell><TableCell data-label="Status"><span className={'status status-'+status.key} title={status.isAutomaticBlock?'Bloqueio automático após o período de carência':c.billingReason||undefined}>{status.label}</span></TableCell></TableRow>;
+      return <TableRow key={c.id}><TableCell data-label="Nome"><strong>{c.name}</strong>{!displayDevices.length&&c.observation&&<small className="client-observation-preview" title={c.observation}>{c.observation}</small>}{clientActions(c,hasBillingRelief,status)}</TableCell><TableCell className="client-technical-cell" data-label="Cadastro técnico" title={clientDeviceTitle(c)}><ClientTechnicalDetails client={c}/></TableCell><TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}</div></TableCell><TableCell data-label="Categoria">{c.categoryName||'Sem categoria'}</TableCell><TableCell data-label="Vencimento">{new Date(c.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor">{money(c.amount)}</TableCell><TableCell data-label="Status"><span className={'status status-'+status.key} title={status.isAutomaticBlock?'Bloqueio automático após o período de carência':c.billingReason||undefined}>{status.label}</span></TableCell></TableRow>;
     }):<TableRow><TableCell colSpan={7} className="empty-cell">Nenhum cliente cadastrado ainda.</TableCell></TableRow>}</TableBody>
   </Table></Panel>;
 
-  const clients=<><Heading icon={Users} title="Meus Clientes" subtitle="Clientes cadastrados nesta base privada"/><div className="section-toolbar clients-toolbar"><span>{data.clients.length} cliente(s)</span><div className="client-toolbar-actions"><Button variant="outline" onClick={()=>void loadDuplicateReport()}><ShieldCheck/>Verificar duplicidades</Button><Button onClick={openNewClient}><Plus/>Cadastrar Cliente</Button></div></div>{clientTable(data.clients)}</>;
+  const clients=<><Heading icon={Users} title="Meus Clientes" subtitle="Clientes cadastrados nesta base privada"/><div className="section-toolbar"><span>{data.clients.length} cliente(s)</span><Button onClick={openNewClient}><Plus/>Cadastrar Cliente</Button></div>{clientTable(data.clients)}</>;
   const categories=<><Heading icon={Tags} title="Categorias" subtitle="Organize seus clientes por serviço ou grupo"/><Panel><form className="inline-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createCategory',{name:f.get('name')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="name" placeholder="Nome da categoria" required/><Button type="submit"><Plus/>Criar categoria</Button></form><div className="chip-list">{data.categories.length?data.categories.map(c=><span className="category-chip" key={c.id}>{c.name}<button aria-label={'Excluir '+c.name} onClick={()=>void mutate('deleteCategory',{id:c.id})}><X/></button></span>):<p className="empty-copy">Nenhuma categoria criada ainda.</p>}</div></Panel></>;
   const search=<><Heading icon={Search} title="Busca Avançada" subtitle="Encontre clientes rapidamente com filtros"/><Panel><div className="filter-grid"><Field label="Nome, telefone, TV, app, MAC, chave ou observação"><Input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Digite para buscar"/></Field><Field label="Status"><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option>Todos</option><option>Cortesia</option><option>Isento</option><option>Pago</option><option>Carência 1/5</option><option>Carência 2/5</option><option>Carência 3/5</option><option>Carência 4/5</option><option>Carência 5/5</option><option>Bloqueio temporário</option><option>Bloqueio definitivo</option><option>Hoje</option><option>Próximo</option><option>Em dia</option></select></Field></div></Panel>{clientTable(filtered)}</>;
   const due=<><Heading icon={CalendarDays} title="Vencimentos" subtitle="Clientes vencidos, vencendo hoje e nos próximos 7 dias"/>{clientTable([...counts.late,...counts.today,...counts.next])}</>;
@@ -540,7 +367,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   };
   const reminders=<><Heading icon={AlarmClock} title="Dias de Cobrança" subtitle="Escolha os dias e horários das cobranças automáticas"/><AutomationSettingsForm settings={data.settings} onSave={saveSettings} onNotice={setNotice}/></>;
 
-  const exportCsv=()=>{const header=['Nome','Telefones','WhatsApp','Categoria','TVs / aparelhos','Aplicativos','MAC Addresses','Chaves / Device Keys','Observação','Vencimento','Valor','Situação','Motivo do benefício','Benefício até'];const lines=data.clients.map(c=>{const devices=clientDisplayDevices(c);const phones=(c.phones?.length?c.phones:[{id:0,label:'Principal',phone:c.phone}]).map((item,index)=>`${index===0?'Principal':item.label}: ${item.phone}`).join(' | ');return [c.name,phones,c.whatsapp,c.categoryName||'',devices.map(item=>item.tv).filter(Boolean).join(' | '),devices.map(item=>item.app).filter(Boolean).join(' | '),devices.map(item=>item.macAddress).filter(Boolean).join(' | '),devices.map(item=>item.device).filter(Boolean).join(' | '),c.observation,c.dueDate,c.amount.toFixed(2),clientDisplayStatus(c).label,c.billingReason,c.billingEndsAt||''].map(v=>'"'+String(v).replaceAll('"','""')+'"').join(';')});const blob=new Blob(['\uFEFF'+[header.join(';'),...lines].join('\n')],{type:'text/csv;charset=utf-8'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='clientes.csv';a.click();URL.revokeObjectURL(a.href)};
+  const exportCsv=()=>{const header=['Nome','Telefones','Categoria','TVs / aparelhos','Aplicativos','MAC Addresses','Chaves / Device Keys','Observação','Vencimento','Valor','Situação','Motivo do benefício','Benefício até'];const lines=data.clients.map(c=>{const devices=clientDisplayDevices(c);const phones=(c.phones?.length?c.phones:[{id:0,label:'Principal',phone:c.phone}]).map((item,index)=>`${index===0?'Principal':item.label}: ${item.phone}`).join(' | ');return [c.name,phones,c.categoryName||'',devices.map(item=>item.tv).filter(Boolean).join(' | '),devices.map(item=>item.app).filter(Boolean).join(' | '),devices.map(item=>item.macAddress).filter(Boolean).join(' | '),devices.map(item=>item.device).filter(Boolean).join(' | '),c.observation,c.dueDate,c.amount.toFixed(2),clientDisplayStatus(c).label,c.billingReason,c.billingEndsAt||''].map(v=>'"'+String(v).replaceAll('"','""')+'"').join(';')});const blob=new Blob(['\uFEFF'+[header.join(';'),...lines].join('\n')],{type:'text/csv;charset=utf-8'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='clientes.csv';a.click();URL.revokeObjectURL(a.href)};
   const exportView=<><Heading icon={FileUp} title="Exportação de Dados" subtitle="Exporte seus dados sem enviá-los a outro serviço"/><div className="summary-strip"><span><strong>{data.clients.length}</strong>Total de Clientes</span><span><strong>{money(total)}</strong>Valor Total</span></div><Panel><h2>Exportar Dados</h2><p>O arquivo é gerado diretamente a partir desta base.</p><Button onClick={exportCsv}><Download/>Exportar CSV</Button></Panel></>;
   const whatsapp=<WhatsAppPanel organizationName={currentUser.organizationName} isMaster={currentUser.role==='master'} clients={data.clients} settings={data.settings} onSave={saveSettings} onNotice={setNotice} onAssisted={openAssistedWhatsapp} onOpenMessages={()=>setView('messages')} onOpenPix={()=>setView('pix')}/>;
   const messages=<><Heading icon={MessagesSquare} title="Configuração de Mensagens" subtitle="Personalize os textos das cobranças"/>{settingsForm('messages')}</>;
@@ -561,54 +388,32 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     <SidebarInset className="app-shell"><header className="topbar"><SidebarTrigger className="mobile-trigger"><Menu/></SidebarTrigger><div className="topbar-context"><span>Ambiente de gestão</span><strong>{currentUser.organizationName}</strong></div><div className="topbar-actions"><button className="user-chip" onClick={()=>setView('profile')}><span>{currentUser.name.slice(0,1).toUpperCase()}</span><div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div></button><Button aria-label="Notificações" variant="outline" size="icon-lg" onClick={()=>setNotice(counts.late.length?counts.late.length+' cliente(s) vencido(s).':'Nenhum vencimento pendente.')}><Bell/></Button><ThemeToggle/><Button variant="outline" size="lg" onClick={onLogout}><LogOut/>Sair</Button></div></header>
       {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice}<X/></button>}<main className="dashboard-content">{viewContent[view]}</main>
     </SidebarInset>
-    <Dialog open={customerOpen} onOpenChange={open=>{if(customerSaving||duplicateBusy)return;setCustomerOpen(open);if(!open)resetCustomerForm()}}>
+    <Dialog open={customerOpen} onOpenChange={open=>{setCustomerOpen(open);if(!open){setEditingClient(null);setClientPhones([emptyClientPhone('Principal')]);setClientDevices([emptyClientDevice()])}}}>
       <DialogContent className="customer-dialog">
         <DialogHeader><DialogTitle>{editingClient?'Editar Cliente':'Cadastrar Cliente'}</DialogTitle><DialogDescription>{editingClient?'Atualize os dados do cliente e salve as alterações.':'Salve os dados somente na base privada da equipe.'}</DialogDescription></DialogHeader>
         <form key={editingClient?.id??'new'} className="stack-form" onSubmit={async(e:SyntheticEvent<HTMLFormElement>)=>{
           e.preventDefault();
-           if(customerSaving)return;
           const form=e.currentTarget;
           const f=new FormData(form);
           try {
-             const payload={
-               id:editingClient?.id,name:clientName,phone:clientPhones[0]?.phone,phones:clientPhones,whatsapp:clientWhatsapp,telegramChatId:f.get('telegramChatId'),
+            await mutate(editingClient?'updateClient':'createClient',{
+              id:editingClient?.id,name:f.get('name'),phone:clientPhones[0]?.phone,phones:clientPhones,telegramChatId:f.get('telegramChatId'),
               categoryId:f.get('categoryId'),observation:f.get('observation'),dueDate:f.get('dueDate'),amount:f.get('amount'),devices:clientDevices,
-             };
-             const resolution=approvedDuplicateResolution??undefined;
-             if(duplicateDetection?.requiresResolution&&resolution?.fingerprint!==duplicateDetection.fingerprint){
-               setDuplicateSelectedId(duplicateDetection.matches.find(match=>match.risk!=='low')?.id??null);
-               setDuplicateOpen(true);
-               return;
-             }
-             const wasEditing=Boolean(editingClient);
-             setCustomerSaving(true);
-             setCustomerFormError('');
-             if(!await saveCustomer(payload,resolution))return;
+            });
             form.reset();
+            setClientPhones([emptyClientPhone('Principal')]);
+            setClientDevices([emptyClientDevice()]);
             setCustomerOpen(false);
-             resetCustomerForm();
-             setNotice(wasEditing?'Cliente atualizado com sucesso.':'Cliente cadastrado com sucesso.');
-           } catch(error) {
-             setCustomerFormError(error instanceof Error?error.message:'Não foi possível salvar o cliente.');
-           } finally {
-             setCustomerSaving(false);
-           }
+            setEditingClient(null);
+            setNotice(editingClient?'Cliente atualizado com sucesso.':'Cliente cadastrado com sucesso.');
+          } catch(x) { setNotice((x as Error).message); }
         }}>
           <div className="client-form-grid">
-             <Field label="Nome completo"><Input name="name" required maxLength={191} placeholder="Nome do cliente" value={clientName} onChange={event=>{setClientName(event.currentTarget.value);clearDuplicatePreview()}} className={duplicateHighlights.includes('name')?'duplicate-input-highlight':''}/></Field>
-             <Field label="WhatsApp (opcional)"><Input name="whatsapp" type="tel" inputMode="numeric" placeholder="(21) 99163-5584" pattern="\([0-9]{2}\) [0-9]{4,5}-[0-9]{4}" title="Informe o DDD e o WhatsApp no formato (21) 99163-5584" value={clientWhatsapp} onChange={event=>{setClientWhatsapp(formatBrazilianPhone(event.currentTarget.value));clearDuplicatePreview()}} className={duplicateHighlights.includes('whatsapp')?'duplicate-input-highlight':''}/></Field>
+            <Field label="Nome"><Input name="name" required placeholder="Nome do cliente" defaultValue={editingClient?.name??''}/></Field>
             <Field label="Chat ID do Telegram (opcional)"><Input name="telegramChatId" defaultValue={editingClient?.telegramChatId??''}/></Field>
             <Field label="Categoria"><select name="categoryId" defaultValue={editingClient?.categoryId??''}><option value="">Sem categoria</option>{data.categories.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
           </div>
-           <div className={duplicateHighlights.includes('phone')?'duplicate-editor-highlight':''}>
-             <ClientPhonesEditor phones={clientPhones} onChange={phones=>{setClientPhones(phones);clearDuplicatePreview()}}/>
-           </div>
-           {(duplicateChecking||duplicateDetection||approvedDuplicateResolution)&&<div className="duplicate-check-status" aria-live="polite">
-             {approvedDuplicateResolution?'Cliente distinto confirmado. A justificativa será registrada ao salvar.':
-               duplicateChecking?'Verificando nomes e contatos semelhantes…':
-               duplicateDetection?.requiresResolution?<Button type="button" size="sm" variant="outline" onClick={()=>setDuplicateOpen(true)}>Rever possíveis duplicidades</Button>:
-               duplicateDetection?.matches.length?'Há nomes parcialmente semelhantes. Você pode salvar normalmente.':'Nenhum conflito moderado ou alto encontrado.'}
-           </div>}
+          <ClientPhonesEditor phones={clientPhones} onChange={setClientPhones}/>
           <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices}/>
           <Field label="Observações do cliente"><Textarea className="client-notes" name="observation" rows={4} placeholder="Informações gerais sobre atendimento, preferências ou pendências. TVs e dispositivos ficam nos campos acima." defaultValue={editingClient?.observation??''}/></Field>
           <div className="client-form-grid">
@@ -616,46 +421,10 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
             <Field label="Valor (R$)"><Input type="number" name="amount" min="0" step="0.01" required defaultValue={editingClient?.amount??30}/></Field>
           </div>
           {editingClient&&<div className="billing-access-card"><div><span>Cobrança e acesso</span><strong>{clientDisplayStatus(editingClient).label}</strong>{editingClient.billingReason&&<small>{editingClient.billingReason}</small>}</div><Button type="button" variant="outline" onClick={()=>{setCustomerOpen(false);openBillingRelief(editingClient)}}><Gift/>Gerenciar cortesia/isenção</Button></div>}
-           {customerFormError&&!duplicateOpen&&<p className="duplicate-form-error" role="alert">{customerFormError}</p>}
-           <Button type="submit" disabled={customerSaving}><Pencil/>{customerSaving?'Salvando…':editingClient?'Salvar alterações':'Salvar Cliente'}</Button>
+          <Button type="submit"><Pencil/>{editingClient?'Salvar alterações':'Salvar Cliente'}</Button>
         </form>
       </DialogContent>
-    <CustomerDuplicateDialog
-      open={duplicateOpen}
-      detection={duplicateDetection}
-      selectedClientId={duplicateSelectedId}
-      current={{id:editingClient?.id,name:clientName,phones:clientPhones.map(item=>item.phone),whatsapp:clientWhatsapp}}
-      justification={duplicateJustification}
-      busy={duplicateBusy||customerSaving}
-      error={customerFormError}
-      existingDetails={duplicateViewedClient&&<div className="duplicate-existing-details">
-        <h3>#{duplicateViewedClient.id} {duplicateViewedClient.name}</h3>
-        <dl>
-          <dt>Telefones</dt><dd>{duplicateViewedClient.phones.map(item=>item.phone).filter(Boolean).join(' · ')||duplicateViewedClient.phone||'Não informado'}</dd>
-          <dt>WhatsApp</dt><dd>{duplicateViewedClient.whatsapp||'Não informado'}</dd>
-          <dt>Categoria</dt><dd>{duplicateViewedClient.categoryName||'Sem categoria'}</dd>
-          <dt>Vencimento</dt><dd>{new Date(duplicateViewedClient.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}</dd>
-        </dl>
-        <ClientTechnicalDetails client={duplicateViewedClient}/>
-        {duplicateViewedClient.observation&&<p>{duplicateViewedClient.observation}</p>}
-      </div>}
-      onBack={()=>{setDuplicateViewedClient(null);setCustomerFormError('')}}
-      onSelectClient={setDuplicateSelectedId}
-      onJustificationChange={setDuplicateJustification}
-      onUseExisting={match=>void selectExistingDuplicate(match)}
-      onViewExisting={match=>void viewExistingDuplicate(match)}
-      onComplement={complementDuplicate}
-      onConfirmDistinct={confirmDistinctDuplicate}
-      onCancel={cancelDuplicate}
-    />
     </Dialog>
-    <CustomerDuplicateReportDialog
-      open={duplicateReportOpen}
-      loading={duplicateReportLoading}
-      generatedAt={duplicateReportGeneratedAt}
-      conflicts={duplicateReport}
-      onOpenChange={setDuplicateReportOpen}
-    />
     <Dialog open={Boolean(billingClient)} onOpenChange={open=>{if(!open)setBillingClient(null)}}><DialogContent className="relief-dialog"><DialogHeader><DialogTitle>Cortesia e isenção</DialogTitle><DialogDescription>{billingClient?`Defina como ${billingClient.name} ficará fora da cobrança.`:''}</DialogDescription></DialogHeader>{billingClient&&<form key={`${billingClient.id}-${billingReliefMode}-${billingClient.billingStartedAt||'new'}`} className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{await mutate('setClientBillingRelief',{id:billingClient.id,mode:billingReliefMode,reason:f.get('reason'),endsAt:f.get('endsAt')});setBillingClient(null);setNotice(billingReliefMode==='courtesy'?'Cortesia aplicada por uma mensalidade.':billingReliefMode==='exempt_until'?'Isenção aplicada até a data escolhida.':'Isenção sem prazo aplicada.')}catch(error){setNotice((error as Error).message)}}}><div className="block-current"><span className={'status status-'+clientDisplayStatus(billingClient).key}>{clientDisplayStatus(billingClient).label}</span><small>{billingClient.billingReason||'Nenhum benefício ativo.'}</small></div><Field label="Tipo de benefício"><select value={billingReliefMode} onChange={e=>setBillingReliefMode(e.target.value as BillingReliefMode)}><option value="courtesy">Cortesia de uma mensalidade</option><option value="exempt_until">Isento até uma data</option><option value="exempt_indefinite">Isento sem prazo</option></select></Field>{billingReliefMode==='courtesy'&&<p className="relief-help">O vencimento será renovado por um mês sem lançar receita no Financeiro.</p>}{billingReliefMode==='exempt_until'&&<Field label="Isento até"><Input type="date" name="endsAt" min={dateKey()} required defaultValue={billingClient.billingStatus==='exempt'&&billingClient.billingEndsAt?billingClient.billingEndsAt:dateKey()}/></Field>}<Field label="Motivo"><Textarea name="reason" required maxLength={500} rows={4} placeholder="Ex.: cortesia comercial, parceria, familiar, compensação..." defaultValue={billingClient.billingReason}/></Field><Button type="submit"><Gift/>Aplicar benefício</Button>{isBillingReliefActive(billingClient)&&<Button type="button" variant="outline" onClick={()=>void removeBillingRelief(billingClient)}><RefreshCw/>Retomar cobrança normal</Button>}</form>}</DialogContent></Dialog>
     <Dialog open={Boolean(blockingClient)} onOpenChange={open=>{if(!open)setBlockingClient(null)}}><DialogContent className="block-dialog"><DialogHeader><DialogTitle>Gerenciar bloqueio</DialogTitle><DialogDescription>{blockingClient?`Escolha o estado de acesso de ${blockingClient.name}.`:''}</DialogDescription></DialogHeader>{blockingClient&&(()=>{const status=clientDisplayStatus(blockingClient);const canBlockPermanently=overdueDays(blockingClient.dueDate)>PAYMENT_GRACE_DAYS;return <div className="block-options"><div className="block-current"><span className={'status status-'+status.key}>{status.label}</span>{status.isAutomaticBlock&&<small>Aplicado automaticamente porque a carência de 5 dias terminou.</small>}</div><Button variant="outline" disabled={blockingClient.blockStatus==='temporary_blocked'||status.isAutomaticBlock} onClick={()=>void changeClientBlock(blockingClient,'temporary_blocked')}><Lock/>Bloqueio temporário</Button><Button variant="destructive" disabled={!canBlockPermanently||blockingClient.blockStatus==='permanently_blocked'} title={canBlockPermanently?'':'Disponível a partir do 6º dia de atraso'} onClick={()=>void changeClientBlock(blockingClient,'permanently_blocked')}><Lock/>Bloqueio definitivo</Button>{blockingClient.blockStatus!=='active'&&<Button variant="outline" onClick={()=>void changeClientBlock(blockingClient,'active')}><Unlock/>Desbloquear manualmente</Button>}<p>{canBlockPermanently?'O prazo de carência terminou. O bloqueio definitivo está liberado.':`O bloqueio definitivo ficará disponível após ${PAYMENT_GRACE_DAYS} dias de atraso. Durante a carência, a legenda permanece amarela.`}</p>{status.isAutomaticBlock&&<p>Para liberar um bloqueio automático por atraso, use “Receber e renovar”.</p>}</div>})()}</DialogContent></Dialog>
   </SidebarProvider></div>;
