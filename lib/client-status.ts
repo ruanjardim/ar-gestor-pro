@@ -1,3 +1,6 @@
+import { dateKeyDifference, saoPauloDateKey } from './business-date.ts';
+import type { Coverage } from './subscription-billing.ts';
+
 export const PAYMENT_GRACE_DAYS = 5;
 export const PAID_HIGHLIGHT_MS = 72 * 60 * 60 * 1000;
 
@@ -10,26 +13,20 @@ export type ClientStatusInput = {
   lastPaidAt?: string | null;
   billingStatus?: string | null;
   billingEndsAt?: string | null;
+  coverage?: { kind: Coverage['kind'] | null; accessUntil: string | null };
 };
 
 export type ClientDisplayStatus = {
-  key: 'courtesy' | 'exempt' | 'paid' | 'grace' | 'today' | 'next' | 'current' | 'temporary-blocked' | 'permanently-blocked';
+  key: 'courtesy' | 'exempt' | 'paid' | 'covered' | 'grace' | 'today' | 'next' | 'current' | 'temporary-blocked' | 'permanently-blocked';
   label: string;
   overdueDays: number;
   isAutomaticBlock: boolean;
 };
 
-const dateAtNoon = (value: string) => new Date(`${value}T12:00:00`);
-
-export function dateKey(date = new Date()) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+export const dateKey = saoPauloDateKey;
 
 export function daysUntil(date: string, now = new Date()) {
-  return Math.ceil((dateAtNoon(date).getTime() - dateAtNoon(dateKey(now)).getTime()) / 86_400_000);
+  return dateKeyDifference(date, dateKey(now));
 }
 
 export function overdueDays(date: string, now = new Date()) {
@@ -51,6 +48,10 @@ export function isBillingReliefActive(client: ClientStatusInput, now = new Date(
 
 export function clientDisplayStatus(client: ClientStatusInput, now = new Date()): ClientDisplayStatus {
   const overdue = overdueDays(client.dueDate, now);
+  if (client.coverage?.kind && client.coverage.accessUntil && client.coverage.accessUntil >= dateKey(now)) {
+    if (client.coverage.kind !== 'paid') return { key: 'courtesy', label: 'Cortesia', overdueDays: 0, isAutomaticBlock: false };
+    return { key: 'covered', label: 'Cobertura paga', overdueDays: 0, isAutomaticBlock: false };
+  }
 
   if (isBillingReliefActive(client, now)) {
     return client.billingStatus === 'courtesy'

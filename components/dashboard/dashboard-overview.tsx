@@ -22,6 +22,7 @@ type DashboardClient = {
   name: string;
   dueDate: string;
   amount: number;
+  cycleAmount?: number;
 };
 
 type DashboardOverviewProps = {
@@ -95,7 +96,8 @@ export function DashboardOverview({
         {metrics.map(({ label, list, Icon, tone }) => (
           <Card className={`metric-card tone-${tone}`} key={label}><CardContent>
             <div className="metric-icon"><Icon /></div>
-            <div className="metric-copy"><span className="metric-label">{label}</span><strong className="metric-value">{list.length}</strong><span className="metric-amount">{money(sumClientAmounts(list))}</span></div>
+            <div className="metric-copy"><span className="metric-label">{label}</span><strong className="metric-value">{list.length}</strong><span className="metric-amount">{money(list === clients || list === counts.ok || list === counts.relief
+              ? sumClientAmounts(list) : list.reduce((total, client) => total + (client.cycleAmount ?? client.amount), 0))}</span></div>
           </CardContent></Card>
         ))}
       </section>
@@ -120,7 +122,7 @@ export function DashboardOverview({
             {dueAgenda.length ? dueAgenda.map(client => <button type="button" onClick={onOpenDue} key={client.id}>
               <span className={`agenda-dot agenda-${statusOf(client).toLowerCase()}`} />
               <span><strong>{client.name}</strong><small>{statusOf(client)} · {displayDate(client.dueDate)}</small></span>
-              <b>{money(client.amount)}</b>
+              <b>{money(client.cycleAmount ?? client.amount)}</b>
             </button>) : <div className="dashboard-empty"><CheckCircle2 /><strong>Nenhuma pendência próxima</strong><span>Sua agenda está em dia.</span></div>}
           </div>
         </CardContent></Card>

@@ -1,0 +1,112 @@
+import { addDaysToDateKey, addMonthsToDateKey, dateKeyDifference, isDateKey } from './business-date.ts';
+
+export const cycleMonths = { monthly: 1, bimonthly: 2, quarterly: 3, semiannual: 6, annual: 12 } as const;
+export type RegularCycle = keyof typeof cycleMonths;
+export type BillingCycle = RegularCycle | 'custom';
+export const cycleLabels: Record<BillingCycle, string> = {
+  monthly: 'Mensal', bimonthly: 'Bimestral', quarterly: 'Trimestral',
+  semiannual: 'Semestral', annual: 'Anual', custom: 'Personalizada',
+};
+export const creditLabels = {
+  courtesy: 'Cortesia', extension: 'Prorrogação de acesso',
+  downtime: 'Compensação por indisponibilidade', bonus: 'Bonificação comercial',
+} as const;
+export type CreditKind = keyof typeof creditLabels;
+export const paymentMethods = { pix: 'PIX', cash: 'Dinheiro', card: 'Cartão', transfer: 'Transferência', other: 'Outro' } as const;
+export type PaymentMethod = keyof typeof paymentMethods;
+
+export type BillingClientState = {
+  dueDate: string;
+  amount: number;
+  blockStatus?: string | null;
+  lastPaidAt?: string | null;
+  billingStatus?: string | null;
+  billingEndsAt?: string | null;
+};
+
+export type SubscriptionSettings = {
+  planName: string;
+  cycle: BillingCycle;
+  nextRegularCycle: RegularCycle;
+  anchorDay: number;
+  revision: number;
+};
+
+export type Coverage = {
+  startsOn: string;
+  endsBefore: string;
+  kind: 'paid' | CreditKind;
+};
+
+export function legacySubscription(dueDate: string): SubscriptionSettings {
+  return { planName: '', cycle: 'monthly', nextRegularCycle: 'monthly', anchorDay: Number(dueDate.slice(8, 10)), revision: 0 };
+}
+
+export function cycleCharge(monthlyAmount: number, subscription?: Pick<SubscriptionSettings, 'cycle' | 'nextRegularCycle'> | null) {
+  const cycle = subscription?.cycle === 'custom' ? subscription.nextRegularCycle : (subscription?.cycle ?? 'monthly');
+  return Math.round(monthlyAmount * 100) * cycleMonths[cycle] / 100;
+}
+
+export function renewalAfter(dueDate: string, settings: SubscriptionSettings) {
+  const cycle = settings.cycle === 'custom' ? settings.nextRegularCycle : settings.cycle;
+  return { cycle, nextDueDate: addMonthsToDateKey(dueDate, cycleMonths[cycle], settings.anchorDay) };
+}
+
+export function legacyReliefActive(client: BillingClientState, today: string) {
+  return (client.billingStatus === 'exempt' && (!client.billingEndsAt || client.billingEndsAt >= today))
+    || (client.billingStatus === 'courtesy' && !!client.billingEndsAt && client.billingEndsAt >= today);
+}
+
+export function currentCoverage(periods: readonly Coverage[], today: string) {
+  return periods.find(period => period.startsOn <= today && today < period.endsBefore);
+}
+
+export function coverageBoundary(periods: readonly Coverage[], today: string) {
+  return periods.reduce((last, period) => period.endsBefore > last ? period.endsBefore : last, today);
+}
+
+export function coverageSummary(client: BillingClientState, periods: readonly Coverage[], today: string) {
+  const active = currentCoverage(periods, today);
+  const contiguousEnd = [...periods].sort((left, right) => left.startsOn.localeCompare(right.startsOn))
+    .reduce((end, period) => period.startsOn <= end && period.endsBefore > end ? period.endsBefore : end, today);
+  const paidThrough = periods.filter(period => period.kind === 'paid' && period.endsBefore > today)
+    .reduce<string | null>((last, period) => !last || period.endsBefore > last ? period.endsBefore : last, null);
+  const creditDays = periods.filter(period => period.kind !== 'paid' && period.endsBefore > today)
+    .reduce((days, period) => days + dateKeyDifference(period.endsBefore, period.startsOn > today ? period.startsOn : today), 0);
+  return {
+    kind: active?.kind ?? null,
+    accessUntil: contiguousEnd > today ? addDaysToDateKey(contiguousEnd, -1) : null,
+    paidUntil: paidThrough ? addDaysToDateKey(paidThrough, -1) : null,
+    creditDays,
+    legacyAccessUntil: legacyReliefActive(client, today) ? client.billingEndsAt ?? null
+      : (client.dueDate > today && isDateKey(client.dueDate) ? addDaysToDateKey(client.dueDate, -1) : null),
+  };
+}
+
+export function periodConflicts(periods: readonly Coverage[], startsOn: string, endsBefore: string) {
+  return periods.some(period => startsOn < period.endsBefore && period.startsOn < endsBefore);
+}
+
+export function chargeAllowed(client: BillingClientState, periods: readonly Coverage[], today: string) {
+  return isDateKey(client.dueDate) && !legacyReliefActive(client, today)
+    && !(client.dueDate < today && currentCoverage(periods, today))
+    && !periods.some(period => period.startsOn <= client.dueDate && client.dueDate < period.endsBefore);
+}
+
+export function reminderDays(values: { reminderDays?: string; daysBefore?: string }) {
+  const raw = values.reminderDays ?? (values.daysBefore || '1');
+  return [...new Set(raw.split(',').filter(value => /^(?:[0-9]|[12][0-9]|30)$/.test(value)).map(Number))]
+    .sort((left, right) => right - left);
+}
+
+export function scheduledReminder(client: BillingClientState, periods: readonly Coverage[], today: string, values: {
+  reminderDays?: string; daysBefore?: string; sendLateMessages?: string; lateFrequencyDays?: string;
+}) {
+  if (!chargeAllowed(client, periods, today)) return null;
+  const days = dateKeyDifference(client.dueDate, today);
+  if (reminderDays(values).includes(days)) return 'due';
+  const configuredFrequency = Number(values.lateFrequencyDays || 3);
+  const frequency = Number.isFinite(configuredFrequency) ? Math.max(1, Math.min(30, Math.trunc(configuredFrequency))) : 3;
+  if (days < 0 && values.sendLateMessages === 'true' && (Math.abs(days) - 1) % frequency === 0) return 'late';
+  return null;
+}

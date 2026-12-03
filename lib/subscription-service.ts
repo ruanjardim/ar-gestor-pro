@@ -1,0 +1,339 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { and, asc, count, desc, eq, gte, isNotNull, lt } from 'drizzle-orm';
+import { ClientBillingLockTimeoutError, ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb, withClientBillingLock, type Database } from '@/db';
+import { clients, clientSubscriptions, financialTransactions, subscriptionEvents, users } from '@/db/schema';
+import { writeAudit, type SessionUser } from '@/lib/auth';
+import { saoPauloDateKey } from '@/lib/business-date';
+import {
+  coverageSummary, cycleCharge, legacySubscription, type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
+} from '@/lib/subscription-billing';
+import { planBillingOperation, SubscriptionError, type BillingProposal } from '@/lib/subscription-planning';
+
+type BillingReader = Pick<Database, 'select'>;
+type ClientRow = NonNullable<Awaited<ReturnType<typeof selectClient>>>;
+type TransactionRow = typeof financialTransactions.$inferSelect;
+type EventRow = typeof subscriptionEvents.$inferSelect;
+type ChargeResolution = 'keep' | 'cancel' | 'move';
+export const cancelledChargeAction = 'cancel_charge';
+
+export function canManageSubscriptions(user: Pick<SessionUser, 'role' | 'platformAdmin' | 'financeAccess'>) {
+  return user.role === 'master' || user.platformAdmin || user.financeAccess;
+}
+
+export function requireSubscriptionPermission(user: SessionUser) {
+  if (!canManageSubscriptions(user)) throw new SubscriptionError('Você não tem permissão para gerenciar assinaturas.', 403);
+}
+
+export async function requireSubscriptionSchema() {
+  if (!await ensureFinancialPlanningSchema() || !await ensureSubscriptionBillingSchema()) {
+    throw new SubscriptionError('Assinaturas temporariamente indisponíveis. Nenhuma alteração foi registrada.', 503);
+  }
+}
+
+export const subscriptionClientScope = (organizationId: number, clientId: number) =>
+  and(eq(clients.organizationId, organizationId), eq(clients.id, clientId));
+
+export async function selectClient(db: BillingReader, organizationId: number, clientId: number, lock = false) {
+  const query = db.select({
+    id: clients.id, name: clients.name, amount: clients.amount, dueDate: clients.dueDate,
+    blockStatus: clients.blockStatus, blockedAt: clients.blockedAt, lastPaidAt: clients.lastPaidAt,
+    billingStatus: clients.billingStatus, billingReason: clients.billingReason,
+    billingStartedAt: clients.billingStartedAt, billingEndsAt: clients.billingEndsAt,
+  }).from(clients).where(subscriptionClientScope(organizationId, clientId)).limit(1);
+  const [client] = await (lock ? query.for('update') : query);
+  return client ?? null;
+}
+
+function toSettings(value: typeof clientSubscriptions.$inferSelect): SubscriptionSettings {
+  return {
+    planName: value.planName, cycle: value.cycle as BillingCycle, nextRegularCycle: value.nextRegularCycle as RegularCycle,
+    anchorDay: value.anchorDay, revision: value.revision,
+  };
+}
+
+function toCoverage(row: Pick<EventRow, 'startsOn' | 'endsBefore' | 'coverageKind'>): Coverage | null {
+  return row.startsOn && row.endsBefore && row.coverageKind
+    ? { startsOn: row.startsOn, endsBefore: row.endsBefore, kind: row.coverageKind as Coverage['kind'] } : null;
+}
+
+export async function loadOrganizationBilling(organizationId: number, today: string, db: BillingReader = getDb()) {
+  const [subscriptions, coveredPeriods] = await Promise.all([
+    db.select().from(clientSubscriptions).where(eq(clientSubscriptions.organizationId, organizationId)),
+    db.select({ clientId: subscriptionEvents.clientId, startsOn: subscriptionEvents.startsOn,
+      endsBefore: subscriptionEvents.endsBefore, coverageKind: subscriptionEvents.coverageKind }).from(subscriptionEvents)
+      .where(and(eq(subscriptionEvents.organizationId, organizationId), gte(subscriptionEvents.endsBefore, today)))
+      .orderBy(asc(subscriptionEvents.startsOn)),
+  ]);
+  const periods = new Map<number, Coverage[]>();
+  for (const row of coveredPeriods) {
+    const coverage = toCoverage(row);
+    if (!coverage) continue;
+    const list = periods.get(row.clientId) ?? [];
+    list.push(coverage);
+    periods.set(row.clientId, list);
+  }
+  return { settings: new Map(subscriptions.map(row => [row.clientId, toSettings(row)])), periods };
+}
+
+export async function loadClientBilling(db: BillingReader, organizationId: number, clientId: number, fromDate?: string) {
+  const [subscription] = await db.select().from(clientSubscriptions).where(and(
+    eq(clientSubscriptions.organizationId, organizationId), eq(clientSubscriptions.clientId, clientId),
+  )).limit(1);
+  if (!subscription) return { settings: null, periods: [] as Coverage[] };
+  const rows = await db.select({ startsOn: subscriptionEvents.startsOn, endsBefore: subscriptionEvents.endsBefore,
+    coverageKind: subscriptionEvents.coverageKind }).from(subscriptionEvents).where(and(
+    eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId),
+    fromDate ? gte(subscriptionEvents.endsBefore, fromDate) : isNotNull(subscriptionEvents.endsBefore),
+  )).orderBy(asc(subscriptionEvents.startsOn));
+  return {
+    settings: toSettings(subscription),
+    periods: rows.map(toCoverage).filter((coverage): coverage is Coverage => coverage !== null),
+  };
+}
+
+function displayData(client: ClientRow, settings: SubscriptionSettings, periods: Coverage[], today: string) {
+  return {
+    clientId: client.id, name: client.name, dueDate: client.dueDate, monthlyAmount: client.amount,
+    cycleAmount: cycleCharge(client.amount, settings), lastPaidAt: client.lastPaidAt,
+    blockStatus: client.blockStatus, billingStatus: client.billingStatus, billingEndsAt: client.billingEndsAt,
+    ...settings, ...coverageSummary(client, periods, today),
+  };
+}
+
+export async function subscriptionDetails(organizationId: number, clientId: number, limit: number, beforeId?: number, beforeReceiptId?: number) {
+  const db = getDb();
+  const client = await selectClient(db, organizationId, clientId);
+  if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
+  const today = saoPauloDateKey();
+  const { settings, periods } = await loadClientBilling(db, organizationId, clientId, today);
+  const [events, transactions, [credits]] = await Promise.all([
+    db.select({
+      id: subscriptionEvents.id, action: subscriptionEvents.action, reason: subscriptionEvents.reason, actorName: users.name,
+      startsOn: subscriptionEvents.startsOn, endsBefore: subscriptionEvents.endsBefore, coverageKind: subscriptionEvents.coverageKind,
+      beforeState: subscriptionEvents.beforeState, afterState: subscriptionEvents.afterState, createdAt: subscriptionEvents.createdAt,
+      financialTransactionId: subscriptionEvents.financialTransactionId,
+    }).from(subscriptionEvents).leftJoin(users, and(eq(users.id, subscriptionEvents.actorId), eq(users.organizationId, organizationId)))
+      .where(and(eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId),
+        beforeId ? lt(subscriptionEvents.id, beforeId) : undefined))
+      .orderBy(desc(subscriptionEvents.id)).limit(limit + 1),
+    db.select({
+      id: financialTransactions.id, description: financialTransactions.description, amount: financialTransactions.amount,
+      status: financialTransactions.status, transactionDate: financialTransactions.transactionDate, settledDate: financialTransactions.settledDate,
+      cancellation: subscriptionEvents.id,
+    }).from(financialTransactions).leftJoin(subscriptionEvents, and(
+      eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.financialTransactionId, financialTransactions.id),
+      eq(subscriptionEvents.action, cancelledChargeAction),
+    )).where(and(
+      eq(financialTransactions.organizationId, organizationId), eq(financialTransactions.clientId, clientId),
+      eq(financialTransactions.type, 'income'), beforeReceiptId ? lt(financialTransactions.id, beforeReceiptId) : undefined,
+    )).orderBy(desc(financialTransactions.id)).limit(limit + 1),
+    db.select({ total: count() }).from(subscriptionEvents).where(and(
+      eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId), eq(subscriptionEvents.action, 'credit'),
+    )),
+  ]);
+  return {
+    ...displayData(client, settings ?? legacySubscription(client.dueDate), periods, today),
+    grantedCredits: credits.total,
+    events: events.slice(0, limit).map(event => ({
+      ...event, beforeState: JSON.parse(event.beforeState) as unknown, afterState: JSON.parse(event.afterState) as unknown,
+    })),
+    receipts: transactions.slice(0, limit).map(({ cancellation, ...row }) => ({
+      ...row, status: cancellation ? 'cancelled' : row.status,
+    })),
+    nextEvent: events.length > limit ? events[limit - 1].id : null,
+    nextReceipt: transactions.length > limit ? transactions[limit - 1].id : null,
+  };
+}
+
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_key, item: unknown) => {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+  const record = item as Record<string, unknown>;
+  return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
+})).digest('hex');
+
+export type PendingCharge = Pick<TransactionRow, 'id' | 'description' | 'amount' | 'transactionDate'>;
+export type BillingPreview = {
+  token: string;
+  proposal: BillingProposal;
+  current: ReturnType<typeof displayData>;
+  pending: PendingCharge[];
+  matchingReceipts: PendingCharge[];
+  nextCycleAmount: number;
+};
+
+function presentTransaction(row: TransactionRow): PendingCharge {
+  return { id: row.id, amount: row.amount, description: row.description, transactionDate: row.settledDate || row.transactionDate };
+}
+
+function wouldAffect(row: TransactionRow, proposal: BillingProposal) {
+  const { coverage, previousDueDate, nextDueDate } = proposal;
+  return !!(coverage && row.transactionDate >= coverage.startsOn && row.transactionDate < coverage.endsBefore)
+    || (nextDueDate !== previousDueDate && row.transactionDate === previousDueDate);
+}
+
+async function loadPreview(db: BillingReader, organizationId: number, client: ClientRow, body: Record<string, unknown>, today: string, lock: boolean) {
+  const { settings: existing, periods } = await loadClientBilling(db, organizationId, client.id);
+  const settings = existing ?? legacySubscription(client.dueDate);
+  const proposal = planBillingOperation(client, settings, periods, today, body);
+  const query = db.select().from(financialTransactions).where(and(
+    eq(financialTransactions.organizationId, organizationId), eq(financialTransactions.clientId, client.id),
+    eq(financialTransactions.type, 'income'),
+  )).orderBy(asc(financialTransactions.id));
+  const rows = await (lock ? query.for('update') : query);
+  const linked = await db.select({ id: subscriptionEvents.financialTransactionId, action: subscriptionEvents.action }).from(subscriptionEvents)
+    .where(and(eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, client.id),
+      isNotNull(subscriptionEvents.financialTransactionId)));
+  const cancelled = new Set(linked.filter(row => row.action === cancelledChargeAction).map(row => row.id));
+  const transactions = rows.filter(row => !cancelled.has(row.id));
+  const pending = transactions.filter(row => row.status === 'planned' && wouldAffect(row, proposal)).map(presentTransaction);
+  const { receipt } = proposal;
+  let matchingReceipts: PendingCharge[] = [];
+  if (proposal.action === 'advance' && receipt) {
+    const usedIds = new Set(linked.map(row => row.id));
+    matchingReceipts = transactions.filter(row => row.status === 'realized' && !usedIds.has(row.id)
+      && (row.settledDate || row.transactionDate) === receipt.paidOn && row.amount === receipt.amount).map(presentTransaction);
+  }
+  const current = displayData(client, settings, periods, today);
+  const preview: BillingPreview = {
+    token: digest({ organizationId, client, settings, periods, proposal, pending, matchingReceipts, today }),
+    proposal, current, pending, matchingReceipts, nextCycleAmount: cycleCharge(client.amount, proposal.settings),
+  };
+  return { preview, transactions };
+}
+
+export async function previewSubscription(user: SessionUser, clientId: number, body: Record<string, unknown>) {
+  return getDb().transaction(async tx => {
+    const client = await selectClient(tx, user.organizationId, clientId);
+    if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
+    const { preview } = await loadPreview(tx, user.organizationId, client, body, saoPauloDateKey(), false);
+    return preview;
+  });
+}
+
+function chargeDecisions(value: unknown, pending: PendingCharge[]) {
+  if (value == null && !pending.length) return new Map<number, ChargeResolution>();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SubscriptionError('Revise as cobranças pendentes antes de confirmar.', 409);
+  const input = value as Record<string, unknown>;
+  if (Object.keys(input).length !== pending.length) throw new SubscriptionError('Revise todas as cobranças pendentes antes de confirmar.', 409);
+  return new Map(pending.map(row => {
+    const decision = input[row.id];
+    if (decision !== 'keep' && decision !== 'cancel' && decision !== 'move') {
+      throw new SubscriptionError('Escolha o que fazer com cada cobrança pendente.', 409);
+    }
+    return [row.id, decision];
+  }));
+}
+
+const transactionScope = (organizationId: number, clientId: number, transactionId: number) => and(
+  eq(financialTransactions.organizationId, organizationId), eq(financialTransactions.clientId, clientId),
+  eq(financialTransactions.id, transactionId),
+);
+
+export async function commitSubscription(user: SessionUser, clientId: number, body: Record<string, unknown>) {
+  const { organizationId } = user;
+  const requestId = typeof body.requestId === 'string' ? body.requestId : '';
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) {
+    throw new SubscriptionError('Identificador de confirmação inválido. Gere uma nova prévia.');
+  }
+  const requestHash = digest(body);
+  return withClientBillingLock(organizationId, clientId, db => db.transaction(async tx => {
+    const client = await selectClient(tx, organizationId, clientId, true);
+    if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
+    const [alreadyApplied] = await tx.select({ id: subscriptionEvents.id, hash: subscriptionEvents.requestHash }).from(subscriptionEvents)
+      .where(and(eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId),
+        eq(subscriptionEvents.requestId, requestId))).limit(1);
+    if (alreadyApplied) {
+      if (alreadyApplied.hash !== requestHash) throw new SubscriptionError('Esta confirmação já foi utilizada com outros dados.', 409);
+      return { ok: true, eventId: alreadyApplied.id, repeated: true };
+    }
+    const today = saoPauloDateKey();
+    const { preview, transactions } = await loadPreview(tx, organizationId, client, body, today, true);
+    const { pending, proposal } = preview;
+    if (body.previewToken !== preview.token) throw new SubscriptionError('Os dados mudaram. Gere uma nova prévia para confirmar a operação.', 409);
+    const decisions = chargeDecisions(body.chargeDecisions, pending);
+    const movedCount = [...decisions.values()].filter(decision => decision === 'move').length;
+    if (movedCount > 1 || (movedCount && transactions.some(row => row.status === 'planned'
+      && row.transactionDate === proposal.nextDueDate && decisions.get(row.id) !== 'cancel' && decisions.get(row.id) !== 'move'))) {
+      throw new SubscriptionError('Já existe uma cobrança planejada no novo vencimento. Revise a escolha para evitar duplicidade.', 409);
+    }
+    if (movedCount && proposal.nextDueDate === client.dueDate && !proposal.coverage) {
+      throw new SubscriptionError('Escolha um vencimento diferente para reagendar.');
+    }
+    const existingReceiptId = body.existingReceiptId ? Number(body.existingReceiptId) : null;
+    if (existingReceiptId && !preview.matchingReceipts.some(receipt => receipt.id === existingReceiptId)) {
+      throw new SubscriptionError('O recebimento selecionado não está disponível para vínculo.', 409);
+    }
+    if (preview.matchingReceipts.length && !existingReceiptId && body.confirmNewReceipt !== true) {
+      throw new SubscriptionError('Confirme se este pagamento já foi lançado no Financeiro antes de gravar.', 409);
+    }
+
+    const now = new Date().toISOString();
+    let transactionId = existingReceiptId;
+    if (proposal.receipt && !transactionId) {
+      const { amount, paidOn } = proposal.receipt;
+      const [entry] = await tx.insert(financialTransactions).values({
+        organizationId, clientId, createdBy: user.id, type: 'income',
+        category: proposal.action === 'advance' ? 'Assinatura antecipada' : 'Mensalidade de cliente',
+        description: (proposal.action === 'advance' ? `Pagamento antecipado de ${client.name}` : `Recebimento de ${client.name}`).slice(0, 300),
+        amount, transactionDate: paidOn, settledDate: paidOn, status: 'realized',
+        source: proposal.action === 'advance' ? 'subscription_advance' : 'client_payment', createdAt: now,
+      }).$returningId();
+      transactionId = entry.id;
+    }
+    for (const [transaction, decision] of decisions) {
+      if (decision === 'keep') continue;
+      if (decision === 'cancel') {
+        const before = pending.find(row => row.id === transaction);
+        await tx.insert(subscriptionEvents).values({
+          organizationId, clientId, actorId: user.id, action: cancelledChargeAction, reason: proposal.reason,
+          financialTransactionId: transaction, requestId: randomUUID(), requestHash, createdAt: now,
+          beforeState: JSON.stringify({ ...before, status: 'planned' }),
+          afterState: JSON.stringify({ ...before, status: 'cancelled' }),
+        });
+      } else {
+        await tx.update(financialTransactions).set({ transactionDate: proposal.nextDueDate })
+          .where(transactionScope(organizationId, clientId, transaction));
+      }
+    }
+
+    const lastPaidAt = proposal.receipt
+      ? (proposal.receipt.paidOn === today ? now : `${proposal.receipt.paidOn}T15:00:00.000Z`) : null;
+    const { coverage } = proposal;
+    const reactivate = proposal.action === 'renew' || !!(coverage && coverage.startsOn <= today && today < coverage.endsBefore);
+    const clientChanges = {
+      dueDate: proposal.nextDueDate,
+      ...(lastPaidAt && (!client.lastPaidAt || lastPaidAt > client.lastPaidAt) ? { lastPaidAt } : {}),
+      ...(reactivate ? { blockStatus: 'active', blockedAt: null } : {}),
+    };
+    await tx.update(clients).set(clientChanges).where(subscriptionClientScope(organizationId, clientId));
+    await tx.insert(clientSubscriptions).values({ clientId, organizationId, ...proposal.settings })
+      .onDuplicateKeyUpdate({ set: proposal.settings });
+    const [event] = await tx.insert(subscriptionEvents).values({
+      organizationId, clientId, actorId: user.id, action: proposal.action, reason: proposal.reason,
+      startsOn: coverage?.startsOn, endsBefore: coverage?.endsBefore, coverageKind: coverage?.kind,
+      financialTransactionId: transactionId, requestId, requestHash, createdAt: now,
+      beforeState: JSON.stringify({ ...preview.current, pending }),
+      afterState: JSON.stringify({
+        ...proposal.settings, ...clientChanges, lastPaidAt: clientChanges.lastPaidAt ?? client.lastPaidAt,
+        receipt: proposal.receipt, linkedReceipt: Boolean(existingReceiptId),
+        pending: pending.map(row => ({ ...row, decision: decisions.get(row.id),
+          newDate: decisions.get(row.id) === 'move' ? proposal.nextDueDate : row.transactionDate })),
+      }),
+    }).$returningId();
+    await writeAudit(user, `subscription_${proposal.action}`, 'client', clientId,
+      `Vencimento ${client.dueDate} → ${proposal.nextDueDate}. ${proposal.reason}`, tx);
+    return { ok: true, eventId: event.id, repeated: false };
+  }));
+}
+
+export function subscriptionErrorResponse(error: unknown) {
+  if (error instanceof SubscriptionError) return Response.json({ error: error.message }, { status: error.status });
+  if (error instanceof ClientBillingLockTimeoutError) return Response.json({ error: error.message }, { status: 409 });
+  return null;
+}
+
+export function validSubscriptionId(value: unknown) {
+  const id = Number(value);
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2_147_483_647) throw new SubscriptionError('Assinatura inválida.');
+  return id;
+}

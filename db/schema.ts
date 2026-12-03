@@ -213,3 +213,47 @@ export const financialTransactions = mysqlTable('financial_transactions', {
   index('idx_financial_transactions_client').on(table.clientId),
   index('idx_financial_transactions_created_by').on(table.createdBy),
 ]);
+
+export const clientSubscriptions = mysqlTable('client_subscriptions', {
+  clientId: int('client_id').primaryKey().references(() => clients.id, { onDelete: 'cascade' }),
+  organizationId: int('organization_id').notNull(),
+  planName: varchar('plan_name', { length: 191 }).notNull().default(''),
+  cycle: varchar('cycle', { length: 20 }).notNull().default('monthly'),
+  nextRegularCycle: varchar('next_regular_cycle', { length: 20 }).notNull().default('monthly'),
+  anchorDay: int('anchor_day').notNull(),
+  revision: int('revision').notNull().default(0),
+}, (table) => [index('idx_client_subscriptions_org').on(table.organizationId)]);
+
+export const subscriptionEvents = mysqlTable('subscription_events', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  clientId: int('client_id').notNull(),
+  actorId: int('actor_id').references(() => users.id, { onDelete: 'set null' }),
+  action: varchar('action', { length: 32 }).notNull(),
+  reason: text('reason').notNull(),
+  startsOn: varchar('starts_on', { length: 10 }),
+  endsBefore: varchar('ends_before', { length: 10 }),
+  coverageKind: varchar('coverage_kind', { length: 24 }),
+  financialTransactionId: int('financial_transaction_id').references(() => financialTransactions.id),
+  requestId: varchar('request_id', { length: 36 }).notNull(),
+  requestHash: varchar('request_hash', { length: 64 }).notNull(),
+  beforeState: text('before_state').notNull(),
+  afterState: text('after_state').notNull(),
+  createdAt: varchar('created_at', { length: 35 }).notNull(),
+}, (table) => [
+  uniqueIndex('idx_subscription_event_request').on(table.organizationId, table.clientId, table.requestId),
+  uniqueIndex('idx_subscription_event_receipt').on(table.financialTransactionId),
+  index('idx_subscription_events_period').on(table.organizationId, table.clientId, table.endsBefore),
+]);
+
+export const billingNotificationClaims = mysqlTable('billing_notification_claims', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  clientId: int('client_id').notNull(),
+  kind: varchar('kind', { length: 16 }).notNull(),
+  dueDate: varchar('due_date', { length: 10 }).notNull(),
+  sendDate: varchar('send_date', { length: 10 }).notNull(),
+  createdAt: varchar('created_at', { length: 35 }).notNull(),
+}, (table) => [
+  uniqueIndex('idx_billing_notification_once').on(table.organizationId, table.clientId, table.kind, table.dueDate, table.sendDate),
+]);

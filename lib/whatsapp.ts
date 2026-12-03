@@ -1,8 +1,11 @@
 import { and, desc, eq, getTableColumns, like } from 'drizzle-orm';
-import { clientWhatsappSelection, getDb } from '@/db';
-import { clients, messageLogs, organizations, settings, whatsappConnections } from '@/db/schema';
-import { isBillingReliefActive } from '@/lib/client-status';
+import { clientWhatsappSelection, ensureSubscriptionBillingSchema, getDb, withClientBillingLock, type Database } from '@/db';
+import { billingNotificationClaims, clients, messageLogs, organizations, settings, whatsappConnections } from '@/db/schema';
+import { saoPauloDateKey } from '@/lib/business-date';
 import { decryptCredentials, encryptCredentials } from '@/lib/credentials';
+import { chargeAllowed, cycleCharge, scheduledReminder } from '@/lib/subscription-billing';
+import { SubscriptionError } from '@/lib/subscription-planning';
+import { loadClientBilling } from '@/lib/subscription-service';
 
 export type MessageKind = 'due' | 'late' | 'renew' | 'test';
 export type ProviderConfig = {
@@ -46,8 +49,8 @@ function safeBaseUrl(value: string) {
   return url.toString().replace(/\/$/, '');
 }
 
-export async function getOrganizationSettings(organizationId: number) {
-  const rows = await getDb().select().from(settings).where(like(settings.key, `${organizationId}:%`));
+export async function getOrganizationSettings(organizationId: number, db: Pick<Database, 'select'> = getDb()) {
+  const rows = await db.select().from(settings).where(like(settings.key, `${organizationId}:%`));
   return Object.fromEntries(rows.map((row) => [row.key.slice(row.key.indexOf(':') + 1), row.value]));
 }
 
@@ -144,42 +147,87 @@ async function validateMetaConnection(secrets: Record<string, string>) {
   };
 }
 
-async function insertLog(values: typeof messageLogs.$inferInsert) {
-  await getDb().insert(messageLogs).values(values);
+async function insertLog(values: typeof messageLogs.$inferInsert, db: Pick<Database, 'insert'> = getDb()) {
+  await db.insert(messageLogs).values(values);
 }
 
-export async function sendClientBillingMessage(organizationId: number, clientId: number, kind: Exclude<MessageKind, 'test'>, scheduledFor?: string) {
-  const db = getDb();
+export async function prepareClientBillingMessage(organizationId: number, organizationName: string, clientId: number) {
+  if (!await ensureSubscriptionBillingSchema()) throw new SubscriptionError('Não foi possível verificar a assinatura antes do envio.', 503);
   const whatsapp = await clientWhatsappSelection();
-  const [clientRows, orgRows, connectionRows] = await Promise.all([
-    db.select({ ...getTableColumns(clients), whatsapp }).from(clients)
-      .where(and(eq(clients.id, clientId), eq(clients.organizationId, organizationId))).limit(1),
-    db.select().from(organizations).where(eq(organizations.id, organizationId)).limit(1),
-    db.select().from(whatsappConnections).where(eq(whatsappConnections.organizationId, organizationId)).limit(1),
-  ]);
-  const client = clientRows[0];
-  const organization = orgRows[0];
-  const connection = connectionRows[0];
-  if (!client || !organization) throw new Error('Cliente ou empresa não encontrado.');
-  if (isBillingReliefActive(client)) throw new Error('Cliente com cortesia ou isenção ativa não deve receber cobrança.');
-  const phone = normalizePhone(client.whatsapp || client.phone);
-  const values = await getOrganizationSettings(organizationId);
-  const message = renderBillingMessage(kind, client, organization.name, values);
-  const now = new Date().toISOString();
-  if (!connection) {
-    await insertLog({ organizationId, clientId, kind, status: 'failed', recipient: phone, messagePreview: message.slice(0, 500), error: 'WhatsApp não configurado.', scheduledFor, createdAt: now });
-    throw new Error('Configure o WhatsApp antes de enviar cobranças.');
-  }
-  try {
-    const templateValues = [client.name, money(client.amount), dateBr(client.dueDate), values.pixKey || '', values.pixName || ''];
-    const providerMessageId = await providerRequest(connection, phone, message, templateValues);
-    await insertLog({ organizationId, clientId, kind, status: 'sent', recipient: phone, messagePreview: message.slice(0, 500), providerMessageId, scheduledFor, createdAt: now });
-    return { ok: true, message, providerMessageId };
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : 'Falha desconhecida no envio.';
-    await insertLog({ organizationId, clientId, kind, status: 'failed', recipient: phone, messagePreview: message.slice(0, 500), error: detail.slice(0, 500), scheduledFor, createdAt: now });
-    throw error;
-  }
+  return withClientBillingLock(organizationId, clientId, async db => {
+    const [client] = await db.select({ ...getTableColumns(clients), whatsapp }).from(clients)
+      .where(and(eq(clients.id, clientId), eq(clients.organizationId, organizationId))).limit(1);
+    if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
+    const today = saoPauloDateKey();
+    const { settings: subscription, periods } = await loadClientBilling(db, organizationId, clientId, today);
+    const amount = cycleCharge(client.amount, subscription);
+    if (!chargeAllowed(client, periods, today) || !(amount > 0)) throw new SubscriptionError('A assinatura não tem cobrança elegível.', 409);
+    const phone = normalizePhone(client.whatsapp || client.phone);
+    const values = await getOrganizationSettings(organizationId, db);
+    const message = renderBillingMessage(client.dueDate < today ? 'late' : 'due', { ...client, amount }, organizationName, values);
+    return { phone, message };
+  });
+}
+
+export async function sendClientBillingMessage(organizationId: number, clientId: number, kind: Exclude<MessageKind, 'test'>,
+  schedule?: { scheduledFor: string; expectedDue: string }) {
+  if (!await ensureSubscriptionBillingSchema()) throw new SubscriptionError('Não foi possível verificar a assinatura antes do envio.', 503);
+  const whatsapp = await clientWhatsappSelection();
+  return withClientBillingLock(organizationId, clientId, async db => {
+    const [client] = await db.select({ ...getTableColumns(clients), whatsapp }).from(clients)
+      .where(and(eq(clients.id, clientId), eq(clients.organizationId, organizationId))).limit(1);
+    if (!client) {
+      if (schedule) return { ok: false, reason: 'Cliente removido.' } as const;
+      throw new SubscriptionError('Cliente não encontrado.', 404);
+    }
+    const date = new Date();
+    const today = saoPauloDateKey(date);
+    const { settings: subscription, periods } = await loadClientBilling(db, organizationId, clientId, today);
+    const values = await getOrganizationSettings(organizationId, db);
+    if (schedule && (schedule.expectedDue !== client.dueDate || !schedule.scheduledFor.startsWith(today)
+      || values.whatsappEnabled !== 'true' || scheduledReminder(client, periods, today, values) !== kind)) {
+      return { ok: false, reason: 'A elegibilidade de cobrança mudou.' } as const;
+    }
+    if (!chargeAllowed(client, periods, today)) throw new SubscriptionError('A assinatura possui cobertura ou isenção para esta cobrança.', 409);
+    if ((kind === 'late' && client.dueDate >= today) || (kind === 'due' && client.dueDate < today)) {
+      throw new SubscriptionError('O vencimento mudou. Atualize a fila de cobranças.', 409);
+    }
+    const [organization] = await db.select({ name: organizations.name }).from(organizations).where(eq(organizations.id, organizationId)).limit(1);
+    const [connection] = await db.select().from(whatsappConnections).where(eq(whatsappConnections.organizationId, organizationId)).limit(1);
+    if (!organization || !connection || (schedule && connection.status !== 'connected')) throw new SubscriptionError('Configure o WhatsApp antes de enviar cobranças.', 409);
+    const phone = normalizePhone(client.whatsapp || client.phone);
+    const amount = cycleCharge(client.amount, subscription);
+    if (kind !== 'renew' && !(amount > 0)) {
+      if (schedule) return { ok: false, reason: 'Assinatura sem valor a cobrar.' } as const;
+      throw new SubscriptionError('A assinatura não tem valor a cobrar.', 409);
+    }
+    const message = renderBillingMessage(kind, { ...client, amount }, organization.name, values);
+    const createdAt = date.toISOString();
+    const [previousSchedule] = await db.select({ id: messageLogs.id }).from(messageLogs).where(and(
+      eq(messageLogs.organizationId, organizationId), eq(messageLogs.clientId, clientId),
+      eq(messageLogs.kind, kind), like(messageLogs.scheduledFor, `${today}T%`),
+    )).limit(1);
+    if (previousSchedule) return { ok: false, reason: 'Já houve uma tentativa de envio hoje.' } as const;
+
+    // Reserve the attempt before the external call. An unknown provider outcome cannot trigger an automatic replay.
+    const [claim] = await db.insert(billingNotificationClaims).ignore().values({
+      organizationId, clientId, kind, dueDate: client.dueDate, sendDate: today, createdAt,
+    });
+    if (claim.affectedRows !== 1) return { ok: false, reason: 'Já houve uma tentativa de envio para este vencimento hoje.' } as const;
+    const log = { organizationId, clientId, kind, recipient: phone, messagePreview: message.slice(0, 500),
+      scheduledFor: schedule?.scheduledFor, createdAt };
+    let providerMessageId: string;
+    try {
+      const templateValues = [client.name, money(amount), dateBr(client.dueDate), values.pixKey || '', values.pixName || ''];
+      providerMessageId = await providerRequest(connection, phone, message, templateValues);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Falha desconhecida no envio.';
+      await insertLog({ ...log, status: 'failed', error: detail.slice(0, 500) }, db);
+      throw error;
+    }
+    await insertLog({ ...log, status: 'sent', providerMessageId }, db);
+    return { ok: true, message, providerMessageId } as const;
+  });
 }
 
 export async function sendTestMessage(organizationId: number, phoneValue: string, message: string) {

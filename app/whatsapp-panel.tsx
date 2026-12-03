@@ -12,6 +12,7 @@ import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { clientDisplayStatus, daysUntil, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
+import { reminderDays, type BillingCycle, type Coverage } from '@/lib/subscription-billing';
 
 export type BillingClient = {
   id: number;
@@ -30,6 +31,10 @@ export type BillingClient = {
   billingReason?: string;
   billingStartedAt?: string | null;
   billingEndsAt?: string | null;
+  cycle?: BillingCycle;
+  cycleAmount?: number;
+  canSendCharge?: boolean;
+  coverage?: { kind: Coverage['kind'] | null; accessUntil: string | null };
 };
 
 type WhatsAppConnection = {
@@ -106,7 +111,9 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 
 export function AutomationSettingsForm({ settings, onSave, onNotice }: AutomationSettingsProps) {
   const enabledDays = new Set((settings.weekdays || '1,2,3,4,5,6,7').split(',').filter(Boolean));
-  const formKey = [settings.whatsappEnabled, settings.sendCount, settings.sendTime1, settings.sendTime2, settings.sendTime3, settings.weekdays, settings.daysBefore, settings.sendLateMessages, settings.lateFrequencyDays, settings.includePix].join('-');
+  const activeReminders = new Set(reminderDays(settings));
+  const reminderOptions = [...new Set([15, 7, 3, 1, 0, ...activeReminders])].sort((left, right) => right - left);
+  const formKey = [settings.whatsappEnabled, settings.sendCount, settings.sendTime1, settings.sendTime2, settings.sendTime3, settings.weekdays, settings.daysBefore, settings.reminderDays, settings.sendLateMessages, settings.lateFrequencyDays, settings.includePix].join('-');
 
   const submit = async (event: { preventDefault: () => void; currentTarget: HTMLFormElement }) => {
     event.preventDefault();
@@ -125,7 +132,7 @@ export function AutomationSettingsForm({ settings, onSave, onNotice }: Automatio
       sendTime2: formText(form, 'sendTime2', '14:00'),
       sendTime3: formText(form, 'sendTime3', '18:00'),
       weekdays: weekdays.join(','),
-      daysBefore: formText(form, 'daysBefore', '1'),
+      reminderDays: reminderOptions.filter(days => form.get(`lead-${days}`) === 'on').join(','),
       sendLateMessages: form.get('sendLateMessages') === 'on',
       lateFrequencyDays: formText(form, 'lateFrequencyDays', '3'),
       includePix: form.get('includePix') === 'on',
@@ -144,7 +151,9 @@ export function AutomationSettingsForm({ settings, onSave, onNotice }: Automatio
       <div className="card-title-row"><div><h3>Agenda de envios</h3><p>Horário de Brasília, com até três janelas por dia.</p></div><Settings2 /></div>
       <Field label="Quantidade de envios por dia"><select name="sendCount" defaultValue={settings.sendCount || '1'}><option value="1">1 envio</option><option value="2">2 envios</option><option value="3">3 envios</option></select></Field>
       <div className="time-grid"><Field label="1º horário"><Input type="time" name="sendTime1" defaultValue={settings.sendTime1 || settings.sendTime || '10:00'} required /></Field><Field label="2º horário"><Input type="time" name="sendTime2" defaultValue={settings.sendTime2 || '14:00'} /></Field><Field label="3º horário"><Input type="time" name="sendTime3" defaultValue={settings.sendTime3 || '18:00'} /></Field></div>
-      <Field label="Cobrar antes do vencimento"><select name="daysBefore" defaultValue={settings.daysBefore || '1'}><option value="0">No próprio dia</option><option value="1">1 dia antes</option><option value="3">3 dias antes</option><option value="7">7 dias antes</option></select></Field>
+      <fieldset className="weekday-field"><legend>Lembretes de vencimento</legend><div>
+        {reminderOptions.map(days => <label key={days}><input type="checkbox" name={`lead-${days}`} defaultChecked={activeReminders.has(days)} /><span>{days === 0 ? 'No próprio dia' : days === 1 ? '1 dia antes' : `${days} dias antes`}</span></label>)}
+      </div></fieldset>
       <fieldset className="weekday-field"><legend>Dias da semana</legend><div>{weekDays.map(([value, label]) => <label key={value}><input type="checkbox" name={`weekday-${value}`} defaultChecked={enabledDays.has(value)} /><span>{label}</span></label>)}</div></fieldset>
     </Panel>
     <p className="security-note automation-note"><ShieldCheck />Cada cliente recebe no máximo uma mensagem por horário configurado. Falhas ficam registradas para conferência.</p>
@@ -224,10 +233,11 @@ export default function WhatsAppPanel({ organizationName, isMaster, clients, set
 
   const connection = summary.connection;
   const connected = connection?.status === 'connected';
-  const leadDays = Number(settings.daysBefore || '1');
+  const leadDays = Math.max(-1, ...reminderDays(settings));
   const queue = useMemo(() => [...clients].filter(client => {
     const key = clientDisplayStatus(client).key;
-    return diffDays(client.dueDate) <= leadDays && key !== 'paid' && key !== 'courtesy' && key !== 'exempt';
+    return client.canSendCharge !== false && (client.cycleAmount ?? client.amount) > 0
+      && diffDays(client.dueDate) <= leadDays && key !== 'paid';
   }).sort((a, b) => a.dueDate.localeCompare(b.dueDate)), [clients, leadDays]);
   const clientNames = useMemo(() => new Map(clients.map(client => [client.id, client.name])), [clients]);
 
@@ -239,7 +249,7 @@ export default function WhatsAppPanel({ organizationName, isMaster, clients, set
     } catch (error) { onNotice(error instanceof Error ? error.message : 'Não foi possível enviar a cobrança.'); }
   };
 
-  const chargeTable = (rows: BillingClient[]) => <Panel><Table className="responsive-table"><TableHeader><TableRow><TableHead>Cliente</TableHead><TableHead>Vencimento</TableHead><TableHead>Valor</TableHead><TableHead>Situação</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{rows.length ? rows.map(client => {const status=clientDisplayStatus(client);return <TableRow key={client.id}><TableCell data-label="Cliente"><strong>{client.name}</strong><small>{client.categoryName || 'Sem categoria'}</small></TableCell><TableCell data-label="Vencimento">{new Date(`${client.dueDate}T12:00:00`).toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor">{money(client.amount)}</TableCell><TableCell data-label="Situação"><span className={`status status-${status.key}`}>{status.label}</span></TableCell><TableCell data-label="Ações"><div className="row-actions"><Button size="sm" variant="outline" onClick={() => onAssisted(client)}><MessageCircle />Abrir cobrança</Button>{connected && <Button size="sm" disabled={Boolean(busy)} onClick={() => void sendNow(client)}><Send />Enviar agora</Button>}</div></TableCell></TableRow>}) : <TableRow><TableCell colSpan={5} className="empty-cell">Nenhum cliente nesta fila.</TableCell></TableRow>}</TableBody></Table></Panel>;
+  const chargeTable = (rows: BillingClient[]) => <Panel><Table className="responsive-table"><TableHeader><TableRow><TableHead>Cliente</TableHead><TableHead>Vencimento</TableHead><TableHead>Valor</TableHead><TableHead>Situação</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{rows.length ? rows.map(client => {const status=clientDisplayStatus(client);return <TableRow key={client.id}><TableCell data-label="Cliente"><strong>{client.name}</strong><small>{client.categoryName || 'Sem categoria'}</small></TableCell><TableCell data-label="Vencimento">{new Date(`${client.dueDate}T12:00:00`).toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor">{money(client.cycleAmount ?? client.amount)}</TableCell><TableCell data-label="Situação"><span className={`status status-${status.key}`}>{status.label}</span></TableCell><TableCell data-label="Ações"><div className="row-actions"><Button size="sm" variant="outline" onClick={() => onAssisted(client)}><MessageCircle />Abrir cobrança</Button>{connected && <Button size="sm" disabled={Boolean(busy)} onClick={() => void sendNow(client)}><Send />Enviar agora</Button>}</div></TableCell></TableRow>}) : <TableRow><TableCell colSpan={5} className="empty-cell">Nenhum cliente nesta fila.</TableCell></TableRow>}</TableBody></Table></Panel>;
 
   return <>
     <div className="page-heading"><div className="page-icon"><MessageCircle /></div><h1>Cobranças pelo WhatsApp</h1><p>Envio assistido ou automático para os clientes de {organizationName}</p></div>
