@@ -3,7 +3,7 @@ import test from 'node:test';
 import { addMonthsToDateKey, isDateKey } from '../lib/business-date.ts';
 import { clientDisplayStatus } from '../lib/client-status.ts';
 import {
-  advancePaymentDates, chargeAllowed, coverageSummary, cycleCharge, legacySubscription, reminderDays, renewalAfter, scheduledReminder,
+  advancePaymentDates, advancePaymentPrice, chargeAllowed, coverageSummary, cycleCharge, legacySubscription, reminderDays, renewalAfter, scheduledReminder,
   type BillingClientState, type Coverage,
 } from '../lib/subscription-billing.ts';
 import { planBillingOperation } from '../lib/subscription-planning.ts';
@@ -54,6 +54,31 @@ void test('preenche o último dia de acesso e o vencimento do exemplo de cinco m
   });
   assert.equal(planned.coverage?.endsBefore, dates.paidEndsBefore);
   assert.equal(planned.nextDueDate, dates.nextDueDate);
+});
+
+for (let months = 1; months <= 12; months += 1) {
+  void test(`aceita ${months} mês(es) e um valor negociado em uma assinatura anual`, () => {
+    const settings = { ...monthly, cycle: 'annual', nextRegularCycle: 'annual' } as const;
+    const paid = planBillingOperation(client, settings, [], today, { ...advance, months, amount: '27.35' });
+    const nextDueDate = `2027-${String(months).padStart(2, '0')}-02`;
+    assert.equal(paid.coverage?.endsBefore, nextDueDate);
+    assert.equal(paid.nextDueDate, nextDueDate);
+    assert.equal(paid.receipt?.amount, 27.35);
+    assert.equal(paid.receipt?.months, months);
+    assert.equal(paid.settings.cycle, 'annual');
+  });
+}
+
+void test('aceita os valores comerciais do pedido e limita apenas o número inteiro de meses', () => {
+  for (const [months, amount, difference] of [[1, 30, 0], [3, 80, 10], [5, 150, 0], [5, 130, 20], [7, 190, 20], [12, 300, 60]]) {
+    const proposal = planBillingOperation(client, monthly, [], today, { ...advance, months, amount });
+    assert.equal(proposal.receipt?.amount, amount);
+    assert.deepEqual(proposal.advancePrice, { receivedCents: amount * 100, referenceCents: months * 3_000, differenceCents: difference * 100 });
+  }
+  assert.deepEqual(advancePaymentPrice(29.99, 3, '90,01'), { receivedCents: 9_001, referenceCents: 8_997, differenceCents: -4 });
+  for (const months of [0, 2.5, 13]) {
+    assert.throws(() => planBillingOperation(client, monthly, [], today, { ...advance, months }), /entre 1 e 12/);
+  }
 });
 
 void test('calcula o último dia de acesso para meses de 28, 29, 30 e 31 dias', () => {

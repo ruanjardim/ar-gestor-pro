@@ -34,7 +34,7 @@ export type BillingClient = {
   cycle?: BillingCycle;
   cycleAmount?: number;
   canSendCharge?: boolean;
-  coverage?: { kind: Coverage['kind'] | null; accessUntil: string | null };
+  coverage?: { kind: Coverage['kind'] | null; accessUntil: string | null; advancePaid?: boolean };
 };
 
 type WhatsAppConnection = {

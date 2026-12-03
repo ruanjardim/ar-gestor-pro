@@ -14,7 +14,7 @@ export const creditLabels = {
 export type CreditKind = keyof typeof creditLabels;
 export const paymentMethods = { pix: 'PIX', cash: 'Dinheiro', card: 'Cartão', transfer: 'Transferência', other: 'Outro' } as const;
 export type PaymentMethod = keyof typeof paymentMethods;
-export const MAX_ADVANCE_MONTHS = 120;
+export const MAX_ADVANCE_MONTHS = 12;
 
 export type BillingClientState = {
   dueDate: string;
@@ -37,7 +37,22 @@ export type Coverage = {
   startsOn: string;
   endsBefore: string;
   kind: 'paid' | CreditKind;
+  advance?: boolean;
 };
+
+export function advanceReferenceCents(monthlyAmount: number, months: number) {
+  if (!Number.isInteger(months) || months < 1 || months > MAX_ADVANCE_MONTHS) return null;
+  return Math.round(monthlyAmount * 100) * months;
+}
+
+export function advancePaymentPrice(monthlyAmount: number, months: number, value: unknown) {
+  const referenceCents = advanceReferenceCents(monthlyAmount, months);
+  if (referenceCents === null) return null;
+  const normalized = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim().replace(',', '.') : '';
+  if (!/^\d{1,8}(?:\.\d{1,2})?$/.test(normalized) || Number(normalized) <= 0) return null;
+  const receivedCents = Math.round(Number(normalized) * 100);
+  return { receivedCents, referenceCents, differenceCents: referenceCents - receivedCents };
+}
 
 export function legacySubscription(dueDate: string): SubscriptionSettings {
   return { planName: '', cycle: 'monthly', nextRegularCycle: 'monthly', anchorDay: Number(dueDate.slice(8, 10)), revision: 0 };
@@ -121,6 +136,7 @@ export function coverageSummary(client: BillingClientState, periods: readonly Co
     .reduce((days, period) => days + dateKeyDifference(period.endsBefore, period.startsOn > today ? period.startsOn : today), 0);
   return {
     kind: active?.kind ?? null,
+    advancePaid: active?.kind === 'paid' && active.advance === true,
     accessUntil: contiguousEnd > today ? addDaysToDateKey(contiguousEnd, -1) : null,
     paidUntil: paidThrough ? addDaysToDateKey(paidThrough, -1) : null,
     creditDays,

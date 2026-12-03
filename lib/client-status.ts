@@ -13,7 +13,7 @@ export type ClientStatusInput = {
   lastPaidAt?: string | null;
   billingStatus?: string | null;
   billingEndsAt?: string | null;
-  coverage?: { kind: Coverage['kind'] | null; accessUntil: string | null };
+  coverage?: { kind: Coverage['kind'] | null; accessUntil: string | null; advancePaid?: boolean };
 };
 
 export type ClientDisplayStatus = {
@@ -50,7 +50,7 @@ export function clientDisplayStatus(client: ClientStatusInput, now = new Date())
   const overdue = overdueDays(client.dueDate, now);
   if (client.coverage?.kind && client.coverage.accessUntil && client.coverage.accessUntil >= dateKey(now)) {
     if (client.coverage.kind !== 'paid') return { key: 'courtesy', label: 'Cortesia', overdueDays: 0, isAutomaticBlock: false };
-    return { key: 'covered', label: 'Cobertura paga', overdueDays: 0, isAutomaticBlock: false };
+    return { key: 'covered', label: client.coverage.advancePaid ? 'Pago antecipadamente' : 'Cobertura paga', overdueDays: 0, isAutomaticBlock: false };
   }
 
   if (isBillingReliefActive(client, now)) {

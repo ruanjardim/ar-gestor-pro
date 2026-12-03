@@ -1,6 +1,6 @@
 import { addDaysToDateKey, addMonthsToDateKey, isDateKey } from './business-date.ts';
 import {
-  advancePaymentDates, coverageBoundaries, creditLabels, cycleCharge, cycleLabels, cycleMonths, legacyReliefActive, MAX_ADVANCE_MONTHS,
+  advancePaymentDates, advancePaymentPrice, coverageBoundaries, creditLabels, cycleCharge, cycleLabels, cycleMonths, legacyReliefActive, MAX_ADVANCE_MONTHS,
   paymentMethods, periodConflicts, renewalAfter,
   type BillingClientState, type BillingCycle, type Coverage, type CreditKind, type PaymentMethod,
   type RegularCycle, type SubscriptionSettings,
@@ -24,6 +24,7 @@ export type BillingProposal = {
   coverage: Coverage | null;
   accessExtension?: Coverage;
   dateAdjustment?: { calculatedAccessUntil: string; calculatedDueDate: string; accessUntil: string; nextDueDate: string };
+  advancePrice?: NonNullable<ReturnType<typeof advancePaymentPrice>>;
   receipt: { amount: number; paidOn: string; method: PaymentMethod | 'unspecified'; months: number } | null;
   reason: string;
 };
@@ -50,14 +51,6 @@ function regularCycle(value: unknown) {
   return result as RegularCycle;
 }
 
-function monetaryValue(value: unknown) {
-  const normalized = typeof value === 'number' ? String(value) : input(value).replace(',', '.');
-  if (!/^\d{1,8}(?:\.\d{1,2})?$/.test(normalized) || Number(normalized) <= 0) {
-    throw new SubscriptionError('Informe um valor recebido positivo, com até duas casas decimais.');
-  }
-  return Number(normalized);
-}
-
 export function planBillingOperation(client: BillingClientState, settings: SubscriptionSettings, periods: readonly Coverage[],
   today: string, body: Record<string, unknown>): BillingProposal {
   const action = input(body.action);
@@ -74,6 +67,8 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
     const paidOn = date(body.paidOn, 'a data do pagamento');
     if (paidOn > today) throw new SubscriptionError('A data do pagamento não pode estar no futuro.');
     const months = integer(body.months, MAX_ADVANCE_MONTHS, 'a quantidade de meses');
+    const price = advancePaymentPrice(client.amount, months, body.amount);
+    if (!price) throw new SubscriptionError('Informe um valor recebido positivo, com até duas casas decimais.');
     const method = input(body.method);
     if (!Object.hasOwn(paymentMethods, method)) throw new SubscriptionError('Selecione a forma de pagamento.');
     const startsOn = body.startMode === 'append' ? appendAt : date(body.startsOn, 'o início da cobertura');
@@ -99,7 +94,8 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
         accessUntil: dates.accessUntil, nextDueDate: dates.nextDueDate,
       };
     }
-    result.receipt = { amount: monetaryValue(body.amount), paidOn, method: method as PaymentMethod, months };
+    result.advancePrice = price;
+    result.receipt = { amount: price.receivedCents / 100, paidOn, method: method as PaymentMethod, months };
     result.nextDueDate = dates.nextDueDate;
     if (body.resumeCycle && body.resumeCycle !== 'keep') {
       const cycle = regularCycle(body.resumeCycle);

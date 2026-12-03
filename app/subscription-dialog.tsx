@@ -7,7 +7,10 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { clientDisplayStatus } from '@/lib/client-status';
-import { advancePaymentDates, creditLabels, cycleLabels, cycleMonths, MAX_ADVANCE_MONTHS, paymentMethods, type BillingCycle, type CreditKind } from '@/lib/subscription-billing';
+import {
+  advancePaymentDates, advancePaymentPrice, advanceReferenceCents, creditLabels, cycleLabels, cycleMonths, MAX_ADVANCE_MONTHS, paymentMethods,
+  type BillingCycle, type CreditKind,
+} from '@/lib/subscription-billing';
 import type { BillingOperation } from '@/lib/subscription-planning';
 import type { BillingPreview, subscriptionDetails } from '@/lib/subscription-service';
 
@@ -31,6 +34,9 @@ const receiptStatuses: Record<string, string> = { realized: 'Recebido', planned:
 const formatDate = (value: string | null | undefined) =>
   value ? value.slice(0, 10).split('-').reverse().join('/') : '—';
 const formatTimestamp = (value: string) => new Date(value).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+const differenceLabel = (cents: number | undefined) => cents && cents > 0 ? 'Desconto concedido'
+  : cents && cents < 0 ? 'Valor acima da referência' : 'Diferença comercial';
+const formatCents = (cents: number | null | undefined) => cents == null ? '—' : currency.format(cents / 100);
 
 async function request<T>(path: string, init?: RequestInit, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, { ...init, cache: 'no-store', signal });
@@ -55,40 +61,51 @@ function CycleOptions({ custom = false }: { custom?: boolean }) {
 }
 
 function Summary({ details }: { details: Details }) {
+  const advance = details.activeAdvance;
   const status = clientDisplayStatus({
-    ...details, coverage: { kind: details.kind, accessUntil: details.accessUntil },
+    ...details, coverage: { kind: details.kind, accessUntil: details.accessUntil, advancePaid: Boolean(advance) },
   });
   const blocked = status.key === 'temporary-blocked' || status.key === 'permanently-blocked';
   const financial = status.overdueDays > 0 && status.key !== 'courtesy' && status.key !== 'exempt'
     ? 'Em atraso' : status.label;
-  const lastPayment = details.lastPaidAt ? new Date(details.lastPaidAt)
-    .toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '—';
-  return <dl className="subscription-summary">
+  const lastPayment = details.lastPayment ? formatDate(details.lastPayment.paidOn) : details.lastPaidAt
+    ? new Date(details.lastPaidAt).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '—';
+  const indefinite = details.billingStatus === 'exempt' && !details.billingEndsAt;
+  const projectedAccess = !indefinite && !details.accessUntil && !blocked && details.legacyAccessUntil;
+  return <div className="stack-form">
+    {advance && <div>
+      <span className="status status-covered">PAGO ANTECIPADAMENTE</span>
+      {advance.months && <p>{advance.months} {advance.months === 1 ? 'mês pago antecipadamente' : 'meses pagos antecipadamente'}</p>}
+    </div>}
+    <dl className="subscription-summary">
     <div><dt>Plano contratado</dt><dd>{details.planName || 'Sem nome informado'}</dd></div>
     <div><dt>Valor mensal de referência</dt><dd>{currency.format(details.monthlyAmount)}</dd></div>
     <div><dt>Periodicidade</dt><dd>{cycleLabels[details.cycle]}</dd></div>
     <div><dt>Valor do próximo ciclo</dt><dd>{currency.format(details.cycleAmount)}</dd></div>
     <div><dt>Último pagamento</dt><dd>{lastPayment}</dd></div>
-    <div><dt>Próxima cobrança</dt><dd>{details.billingStatus === 'exempt' && !details.billingEndsAt
-      ? 'Isenção sem prazo' : formatDate(details.dueDate)}</dd></div>
-    <div><dt>Acesso válido até</dt><dd>{details.billingStatus === 'exempt' && !details.billingEndsAt
-      ? 'Isenção sem prazo' : details.accessUntil ? formatDate(details.accessUntil) : blocked ? '—'
-        : details.legacyAccessUntil ? `${formatDate(details.legacyAccessUntil)} (previsto)` : '—'}</dd></div>
-    <div><dt>Último dia coberto por pagamento</dt><dd>{formatDate(details.paidUntil)}</dd></div>
+    <div><dt>Valor do último pagamento</dt><dd>{details.lastPayment ? currency.format(details.lastPayment.amount) : '—'}</dd></div>
+    {advance && <div><dt>Pagamento antecipado vigente</dt><dd>{currency.format(advance.amount)} · {formatDate(advance.paidOn)}</dd></div>}
+    {advance && <div><dt>Início da cobertura paga</dt><dd>{formatDate(advance.startsOn)}</dd></div>}
+    <div><dt>Próxima cobrança</dt><dd>{indefinite ? 'Isenção sem prazo' : formatDate(details.dueDate)}</dd></div>
+    <div><dt>{projectedAccess ? 'Acesso previsto pelo vencimento' : 'Acesso válido até'}</dt><dd>{indefinite
+      ? 'Isenção sem prazo' : formatDate(details.accessUntil ?? (projectedAccess || null))}</dd></div>
+    <div><dt>Último dia coberto por pagamento</dt><dd>{details.paidUntil ? formatDate(details.paidUntil) : 'Sem cobertura paga registrada'}</dd></div>
     <div><dt>Créditos de acesso</dt><dd>{details.creditDays} {details.creditDays === 1 ? 'dia' : 'dias'}</dd></div>
     <div><dt>Benefícios concedidos</dt><dd>{details.grantedCredits}</dd></div>
     <div><dt>Situação financeira</dt><dd><span className={`status status-${status.key}`}>{financial}</span></dd></div>
     <div><dt>Situação da assinatura</dt><dd>{blocked ? status.label : 'Ativa'}</dd></div>
-  </dl>;
+    </dl>
+  </div>;
 }
 
 function OperationForm({ action, details, busy, onPreview }: {
   action: BillingOperation; details: Details; busy: boolean; onPreview: (fields: OperationFields) => void;
 }) {
   const [cycle, setCycle] = useState(details.cycle);
-  const [startMode, setStartMode] = useState(details.accessUntil || details.dueDate > saoPauloDateKey() ? 'append' : 'date');
+  const [startMode, setStartMode] = useState(details.accessUntil ? 'append' : 'date');
   const [startDate, setStartDate] = useState(saoPauloDateKey);
   const [months, setMonths] = useState('6');
+  const [received, setReceived] = useState('');
   const [manualDates, setManualDates] = useState(false);
   const [customAccessDate, setCustomAccessDate] = useState<string | null>(null);
   const [customDueDate, setCustomDueDate] = useState<string | null>(null);
@@ -101,6 +118,8 @@ function OperationForm({ action, details, busy, onPreview }: {
     accessUntil: manualDates ? customAccessDate ?? undefined : undefined,
     nextDueDate: manualDates ? customDueDate ?? undefined : undefined,
   }) : null;
+  const reference = action === 'advance' ? advanceReferenceCents(details.monthlyAmount, Number(months)) : null;
+  const price = action === 'advance' ? advancePaymentPrice(details.monthlyAmount, Number(months), received) : null;
   const advanceDatesInvalid = action === 'advance' && (!dates || dates.startError || dates.accessError || dates.dueError);
   const resetCustomDates = () => { setCustomAccessDate(null); setCustomDueDate(null); };
   const submit = (event: SyntheticEvent<HTMLFormElement>) => {
@@ -112,7 +131,8 @@ function OperationForm({ action, details, busy, onPreview }: {
     {action === 'renew' && <p>Confirme o recebimento de {currency.format(details.cycleAmount)} para renovar o ciclo com vencimento em {formatDate(details.dueDate)}.</p>}
     {action === 'advance' && <>
       <div className="client-form-grid">
-        <Field label="Valor recebido (R$)"><Input name="amount" type="number" min="0.01" step="0.01" required /></Field>
+        <Field label="Valor recebido (R$)"><Input name="amount" type="number" min="0.01" step="0.01" value={received}
+          onChange={event => setReceived(event.target.value)} required /></Field>
         <Field label="Data do pagamento"><Input name="paidOn" type="date" max={today} defaultValue={today} required /></Field>
         <Field label="Forma de pagamento"><select name="method" defaultValue="pix">
           {Object.entries(paymentMethods).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -128,6 +148,10 @@ function OperationForm({ action, details, busy, onPreview }: {
           {dates?.startError && <small id="advance-start-error" className="text-destructive" aria-live="polite">{dates.startError}</small>}
         </Field>
       </div>
+      <dl className="subscription-summary" aria-live="polite">
+        <div><dt>Valor total de referência</dt><dd>{formatCents(reference)}</dd></div>
+        <div><dt>{differenceLabel(price?.differenceCents)}</dt><dd>{formatCents(price ? Math.abs(price.differenceCents) : null)}</dd></div>
+      </dl>
       <input name="dateMode" type="hidden" value={dateMode} />
       <label className="toggle-row" htmlFor="advance-manual-dates">
         <input id="advance-manual-dates" type="checkbox" checked={manualDates} onChange={event => { setManualDates(event.target.checked); resetCustomDates(); }} />
@@ -186,7 +210,8 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
   prepared: Prepared; busy: boolean; canConfirm: boolean; decisions: ChargeDecisions; receipt: string;
   onDecision: (id: number, value: string) => void; onReceipt: (value: string) => void; onCancel: () => void; onConfirm: () => void;
 }) {
-  const { proposal, current, pending, matchingReceipts, nextCycleAmount } = prepared.preview;
+  const { proposal, current, pending, matchingReceipts, alreadyRecordedReceipts, nextCycleAmount } = prepared.preview;
+  const selectedReceipt = matchingReceipts.find(row => String(row.id) === receipt);
   const coverageStarts = proposal.coverage?.startsOn;
   const coverageEnds = proposal.accessExtension?.endsBefore ?? proposal.coverage?.endsBefore;
   const lastAccessDay = coverageEnds ? addDaysToDateKey(coverageEnds, -1) : null;
@@ -198,9 +223,13 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
         : current.legacyAccessUntil ? `${formatDate(current.legacyAccessUntil)} (previsto)` : '—'}</dd></div>
       <div><dt>Ciclo da próxima cobrança</dt><dd>{cycleLabels[proposal.settings.cycle]}</dd></div>
       <div><dt>Novo valor do ciclo</dt><dd>{currency.format(nextCycleAmount)}</dd></div>
-      <div><dt>Impacto no caixa</dt><dd>{proposal.receipt && receipt !== 'none' && receipt !== '' && receipt !== 'new'
+      <div><dt>Impacto no caixa</dt><dd>{selectedReceipt
         ? 'Vincular receita já realizada'
         : proposal.receipt ? `Recebimento de ${currency.format(proposal.receipt.amount)} em ${formatDate(proposal.receipt.paidOn)}` : 'Sem lançamento de receita'}</dd></div>
+      {proposal.advancePrice && <>
+        <div><dt>Valor total de referência</dt><dd>{formatCents(proposal.advancePrice.referenceCents)}</dd></div>
+        <div><dt>{differenceLabel(proposal.advancePrice.differenceCents)}</dt><dd>{formatCents(Math.abs(proposal.advancePrice.differenceCents))}</dd></div>
+      </>}
       {coverageStarts && <div><dt>Início da cobertura</dt><dd>{formatDate(coverageStarts)}</dd></div>}
       {lastAccessDay && <div><dt>Último dia da nova cobertura</dt><dd>{formatDate(lastAccessDay)}</dd></div>}
       {proposal.accessExtension && <div><dt>Prorrogação sem cobrança a partir de</dt><dd>{formatDate(proposal.accessExtension.startsOn)}</dd></div>}
@@ -216,16 +245,24 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
         </select>
       </Field>) : <p>Nenhuma cobrança planejada requer revisão.</p>}
     </section>
+    {alreadyRecordedReceipts.length > 0 && <p className="duplicate-form-error" role="alert">
+      O Financeiro já tem pagamento vinculado com este valor em uma data próxima. Para confirmar outro pagamento, selecione um recebimento distinto.
+    </p>}
     {matchingReceipts.length > 0 && <Field label="Recebimento encontrado no Financeiro">
       <select value={receipt} onChange={event => onReceipt(event.target.value)}>
         <option value="">Escolha como lançar</option>
-        {matchingReceipts.map(row => <option key={row.id} value={row.id}>Vincular #{row.id} · {row.description} · {formatDate(row.transactionDate)}</option>)}
-        <option value="new">Registrar outro recebimento</option>
+        {matchingReceipts.map(row => <option key={row.id} value={row.id}>Vincular #{row.id} · {currency.format(row.amount)} · baixa em {formatDate(row.transactionDate)} · {row.description}</option>)}
+        {alreadyRecordedReceipts.length === 0 && <option value="new">É outro pagamento. Criar uma nova receita</option>}
       </select>
     </Field>}
+    {selectedReceipt && selectedReceipt.transactionDate !== proposal.receipt?.paidOn && <p>
+      A baixa do lançamento #{selectedReceipt.id} é de {formatDate(selectedReceipt.transactionDate)}. A data informada para o pagamento da assinatura é {formatDate(proposal.receipt?.paidOn)}. Confira se é o mesmo recebimento.
+    </p>}
     <div className="subscription-actions">
       <Button variant="outline" disabled={busy} onClick={onCancel}>Voltar à edição</Button>
-      <Button disabled={busy || !canConfirm} onClick={onConfirm}>{busy ? 'Confirmando…' : 'Confirmar alteração'}</Button>
+      <Button disabled={busy || !canConfirm} onClick={onConfirm}>{busy ? 'Confirmando…'
+        : selectedReceipt ? 'Vincular recebimento e registrar cobertura'
+          : proposal.action === 'advance' ? 'Confirmar e registrar pagamento' : 'Confirmar alteração'}</Button>
     </div>
   </section>;
 }
@@ -243,7 +280,9 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
       <h3>Coberturas e alterações administrativas</h3>
       {details.events.length ? <ul className="subscription-history">{details.events.map(event => {
         const before = event.beforeState as { dueDate?: string; cycle?: BillingCycle };
-        const after = event.afterState as { dueDate?: string; cycle?: BillingCycle; receipt?: { method: keyof typeof paymentMethods; months: number } };
+        const after = event.afterState as { dueDate?: string; cycle?: BillingCycle; receipt?: {
+          method: keyof typeof paymentMethods; months: number; paidOn?: string; bookedOn?: string;
+        } };
         return <li key={event.id}>
           <strong>{event.coverageKind && event.coverageKind !== 'paid' ? creditLabels[event.coverageKind as CreditKind] : eventLabels[event.action]}</strong>
           <span>{formatTimestamp(event.createdAt)} · {event.actorName || 'Operador removido'}</span>
@@ -251,6 +290,8 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
           {before.dueDate && after.dueDate && before.dueDate !== after.dueDate && <span>Vencimento de {formatDate(before.dueDate)} para {formatDate(after.dueDate)}</span>}
           {before.cycle && after.cycle && before.cycle !== after.cycle && <span>Ciclo de {cycleLabels[before.cycle]} para {cycleLabels[after.cycle]}</span>}
           {after.receipt && <span>{paymentMethods[after.receipt.method] ?? 'Forma não registrada'} · {after.receipt.months} mês(es)</span>}
+          {after.receipt?.bookedOn && after.receipt.paidOn !== after.receipt.bookedOn
+            && <span>Pagamento informado em {formatDate(after.receipt.paidOn)} · baixa no Financeiro em {formatDate(after.receipt.bookedOn)}</span>}
           {event.reason && <span>{event.reason}</span>}
         </li>;
       })}</ul> : <p>Nenhuma operação de assinatura registrada.</p>}
@@ -331,7 +372,8 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
     finally { setBusy(false); }
   };
 
-  const canConfirm = !!prepared && prepared.preview.pending.every(row => Boolean(decisions[row.id])) && Boolean(receipt);
+  const canConfirm = !!prepared && prepared.preview.pending.every(row => Boolean(decisions[row.id])) && Boolean(receipt)
+    && (!prepared.preview.alreadyRecordedReceipts.length || prepared.preview.matchingReceipts.some(row => String(row.id) === receipt));
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
     <DialogContent className="subscription-dialog">
       <DialogHeader>
