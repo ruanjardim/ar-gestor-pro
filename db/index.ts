@@ -1,9 +1,10 @@
 import { sql } from 'drizzle-orm';
 import { drizzle, type MySql2Database } from 'drizzle-orm/mysql2';
-import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
+import mysql, { type Pool, type PoolConnection, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import { parseLegacyClientDevices } from '@/lib/client-device';
 import { runWithCustomerDuplicateLock } from '@/lib/customer-duplicate-lock';
 import { applyCustomerDuplicateSchema, readCustomerDuplicateSchema, schemaMigrationsLock } from '../scripts/customer-duplicate-schema.mjs';
+import { applySubscriptionBillingSchema, hasSubscriptionBillingSchema } from '../scripts/subscription-billing-schema.mjs';
 import * as schema from './schema';
 
 export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
@@ -17,6 +18,7 @@ const globalDatabase = globalThis as unknown as {
   arGestorFinancialPlanningSchema?: Promise<boolean>;
   arGestorCustomerDuplicateSchema?: Promise<boolean>;
   arGestorClientWhatsappAvailable?: boolean;
+  arGestorSubscriptionBillingSchema?: Promise<boolean>;
 };
 
 const clientDevicesSchemaSql = `
@@ -240,9 +242,64 @@ export async function ensureFinancialPlanningSchema() {
   return globalDatabase.arGestorFinancialPlanningSchema;
 }
 
+async function prepareSubscriptionBillingSchema() {
+  const pool = getPool();
+  if (await hasSubscriptionBillingSchema(pool)) return true;
+  const connection = await pool.getConnection();
+  try {
+    const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 5) AS acquired', [schemaMigrationsLock]);
+    if (Number(rows[0]?.acquired) !== 1) return false;
+    await applySubscriptionBillingSchema(connection);
+    return true;
+  } finally {
+    // A disconnected session releases its migration lock even after partial DDL.
+    connection.destroy();
+  }
+}
+
+export function ensureSubscriptionBillingSchema() {
+  globalDatabase.arGestorSubscriptionBillingSchema ??= prepareSubscriptionBillingSchema().catch((error: unknown) => {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : '';
+    console.error('[database] Não foi possível preparar assinaturas.', code);
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorSubscriptionBillingSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorSubscriptionBillingSchema;
+}
+
+export class ClientBillingLockTimeoutError extends Error {
+  constructor() {
+    super('Outra operação desta assinatura está em andamento. Tente novamente.');
+  }
+}
+
+async function lockClientBilling<T>(connection: PoolConnection, organizationId: number, clientId: number, callback: () => Promise<T>) {
+  const name = `ar_gestor_billing_${organizationId}_${clientId}`;
+  const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 8) AS acquired', [name]);
+  if (Number(rows[0]?.acquired) !== 1) throw new ClientBillingLockTimeoutError();
+  try {
+    return await callback();
+  } finally {
+    const [released] = await connection.query<LockRow[]>('SELECT RELEASE_LOCK(?) AS acquired', [name]).catch(() => []);
+    if (Number(released?.[0]?.acquired) !== 1) connection.destroy();
+  }
+}
+
+export async function withClientBillingLock<T>(organizationId: number, clientId: number, callback: (db: Database) => Promise<T>) {
+  const connection = await getPool().getConnection();
+  try {
+    return await lockClientBilling(connection, organizationId, clientId, () => callback(drizzle(connection, { schema, mode: 'default' })));
+  } finally {
+    connection.release();
+  }
+}
+
 export async function withCustomerDuplicateLock<T>(
   organizationId: number,
   callback: (db: Database) => Promise<T>,
+  clientId?: number | null,
 ) {
   const connection = await getPool().getConnection();
   let reusable = true;
@@ -261,7 +318,10 @@ export async function withCustomerDuplicateLock<T>(
           reusable = false;
         }
       },
-      callback: () => callback(drizzle(connection, { schema, mode: 'default' })),
+      callback: () => {
+        const run = () => callback(drizzle(connection, { schema, mode: 'default' }));
+        return clientId == null ? run() : lockClientBilling(connection, organizationId, clientId, run);
+      },
     });
   } finally {
     if (reusable) connection.release();

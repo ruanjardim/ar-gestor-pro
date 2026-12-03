@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/sidebar';
 import WhatsAppPanel, { AutomationSettingsForm, type BillingClient } from '@/app/whatsapp-panel';
 import FinancePanel from '@/app/finance-panel';
+import SubscriptionDialog, { type SubscriptionView } from '@/app/subscription-dialog';
 import ClientDevicesEditor from '@/app/client-devices-editor';
 import ClientPhonesEditor from '@/app/client-phones-editor';
 import { CustomerDuplicateDialog, CustomerDuplicateReportDialog } from '@/app/customer-duplicate-dialog';
@@ -53,7 +54,7 @@ type Client = BillingClient & {
   phones:Array<ClientPhoneInput&{id:number}>;
   devices:Array<ClientDeviceInput&{id:number}>;
 };
-type BillingReliefMode = 'courtesy'|'exempt_until'|'exempt_indefinite';
+type BillingReliefMode = 'exempt_until'|'exempt_indefinite';
 type Note = { id:number; title:string; content:string; createdAt:string };
 type DataState = { clients:Client[]; categories:Category[]; notes:Note[]; settings:Record<string,string> };
 type ApprovedDuplicateResolution = { fingerprint:string; justification:string; conflictIds:number[] };
@@ -88,6 +89,8 @@ const defaults={
 };
 const money=(value:number)=>new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(value);
 const diffDays=daysUntil;
+const hasAccessBenefit=(client:Client)=>isBillingReliefActive(client)
+  || Boolean(client.coverage?.kind&&client.coverage.kind!=='paid'&&client.coverage.accessUntil&&client.coverage.accessUntil>=saoPauloDateKey());
 const activityLabels:Record<string,string>={
   login:'Entrou no sistema',logout:'Saiu do sistema',change_password:'Alterou a própria senha',
   create_user:'Cadastrou colaborador',set_user_status:'Alterou o status do colaborador',
@@ -99,6 +102,9 @@ const activityLabels:Record<string,string>={
   customer_duplicate_blocked:'Cadastro bloqueado por possível duplicidade',customer_duplicate_confirmed_distinct:'Confirmou cliente distinto',
   customer_duplicate_use_existing:'Utilizou cliente existente',customer_duplicate_view_existing:'Visualizou cliente semelhante',customer_duplicate_complement_information:'Revisou informações de possível duplicidade',customer_duplicate_cancelled:'Cancelou cadastro com possível duplicidade',
   set_client_billing_relief:'Alterou cortesia ou isenção do cliente',
+  subscription_advance:'Registrou pagamento antecipado',subscription_credit:'Concedeu crédito de acesso',
+  subscription_cycle:'Alterou periodicidade da assinatura',subscription_due:'Alterou vencimento da assinatura',
+  subscription_renew:'Registrou recebimento e renovou a assinatura',subscription_price:'Alterou valor mensal da assinatura',
   create_category:'Criou categoria',delete_category:'Excluiu categoria',create_note:'Criou nota',delete_note:'Excluiu nota',save_settings:'Salvou configurações',
   create_organization:'Criou empresa',set_organization_status:'Alterou status da empresa',set_organization_plan:'Alterou plano da empresa',
   save_whatsapp_connection:'Configurou WhatsApp',test_whatsapp_connection:'Testou conexão do WhatsApp',remove_whatsapp_connection:'Removeu conexão do WhatsApp',
@@ -179,7 +185,9 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const [duplicateReport,setDuplicateReport]=useState<CustomerDuplicateReportItem[]>([]);
   const [blockingClient,setBlockingClient]=useState<Client|null>(null);
   const [billingClient,setBillingClient]=useState<Client|null>(null);
-  const [billingReliefMode,setBillingReliefMode]=useState<BillingReliefMode>('courtesy');
+  const [billingReliefMode,setBillingReliefMode]=useState<BillingReliefMode>('exempt_until');
+  const [subscription,setSubscription]=useState<{client:Client;view:SubscriptionView}|null>(null);
+  const manageSubscriptions=currentUser.role==='master'||currentUser.platformAdmin||currentUser.financeAccess;
   const [notice,setNotice]=useState('');
   const [query,setQuery]=useState('');
   const [filterStatus,setFilterStatus]=useState('Todos');
@@ -211,7 +219,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const openEditClient=(client:Client)=>{const devices=clientDisplayDevices(client);resetDuplicateState();setEditingClient(client);setClientName(client.name);setClientWhatsapp(client.whatsapp||'');setClientPhones(client.phones?.length?client.phones.map(({label,phone})=>({label,phone})):[{label:'Principal',phone:client.phone}]);setClientDevices(devices.length?devices.map(({tv,app,macAddress,device,location})=>({tv,app,macAddress,device,location})):[emptyClientDevice()]);setCustomerOpen(true)};
   const openBillingRelief=(client:Client)=>{
     const active=isBillingReliefActive(client);
-    setBillingReliefMode(active&&client.billingStatus==='exempt'?(client.billingEndsAt?'exempt_until':'exempt_indefinite'):'courtesy');
+    setBillingReliefMode(active&&client.billingStatus==='exempt'&&!client.billingEndsAt?'exempt_indefinite':'exempt_until');
     setBillingClient(client);
   };
 
@@ -395,10 +403,10 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
           const current=await response.json() as DataState;
           return {
             totalClientes:current.clients.length,
-            vencidos:current.clients.filter(client=>!isBillingReliefActive(client)&&diffDays(client.dueDate)<0).length,
-            vencendoHoje:current.clients.filter(client=>!isBillingReliefActive(client)&&diffDays(client.dueDate)===0).length,
-            vencendoEmSeteDias:current.clients.filter(client=>!isBillingReliefActive(client)&&diffDays(client.dueDate)>0&&diffDays(client.dueDate)<=7).length,
-            cortesiasEIsencoes:current.clients.filter(client=>isBillingReliefActive(client)).length,
+            vencidos:current.clients.filter(client=>!hasAccessBenefit(client)&&diffDays(client.dueDate)<0).length,
+            vencendoHoje:current.clients.filter(client=>!hasAccessBenefit(client)&&diffDays(client.dueDate)===0).length,
+            vencendoEmSeteDias:current.clients.filter(client=>!hasAccessBenefit(client)&&diffDays(client.dueDate)>0&&diffDays(client.dueDate)<=7).length,
+            cortesiasEIsencoes:current.clients.filter(hasAccessBenefit).length,
           };
         },
       },{signal:controller.signal});
@@ -433,7 +441,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const counts=useMemo(()=>dashboardBuckets(
     data.clients,
     client=>diffDays(client.dueDate),
-    client=>isBillingReliefActive(client),
+    hasAccessBenefit,
   ),[data.clients]);
   const filtered=useMemo(()=>data.clients.filter(c=>{
     const deviceText=clientDisplayDevices(c).map(device=>deviceDescription(device)).join(' ');
@@ -443,47 +451,26 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   }),[data.clients,query,filterStatus]);
   const filteredAudit=team.audit.filter(entry=>activityFilter==='all'||(activityFilter==='clients'&&entry.entityType==='client')||(activityFilter==='team'&&(entry.entityType==='user'||entry.entityType==='session')));
   const saveSettings=async(values:Record<string,string|boolean>)=>{try{await mutate('saveSettings',{values});setNotice('Configurações salvas.')}catch(e){setNotice((e as Error).message)}};
-  const renderChargeMessage=(client:BillingClient,kind:'due'|'late'|'renew'=diffDays(client.dueDate)<0?'late':'due')=>{
-    const messageKey=kind==='due'?'dueMessage':kind==='late'?'lateMessage':'renewMessage';
-    const replacements:Record<string,string>={
-      nome:client.name,
-      empresa:currentUser.organizationName,
-      vencimento:new Date(client.dueDate+'T12:00:00').toLocaleDateString('pt-BR'),
-      valor:money(client.amount),
-      pix_chave:data.settings.pixKey||'não informado',
-      pix_tipo:data.settings.pixType||'',
-      pix_recebedor:data.settings.pixName||'não informado',
-      pix_banco:data.settings.pixBank||'',
-      pix_conta:data.settings.pixAccount||'',
-    };
-    let message=data.settings[messageKey]||defaults[messageKey];
-    if(data.settings.includePix==='false') message=message.split('\n').filter(line=>!/\{pix_(chave|tipo|recebedor|banco|conta)\}/.test(line)).join('\n');
-    for(const [key,value] of Object.entries(replacements)) message=message.replaceAll(`{${key}}`,value);
-    return message.split('\n').filter(line=>!/^\s*(PIX|Recebedor|Banco|Conta):\s*$/.test(line)).join('\n').replace(/\n{3,}/g,'\n\n').trim();
-  };
-  const openAssistedWhatsapp=(client:BillingClient,kind:'due'|'late'|'renew'=diffDays(client.dueDate)<0?'late':'due')=>{
-    let phone=(client.whatsapp||client.phone).replace(/\D/g,'').replace(/^0+/, '');
-    if(phone.length===10||phone.length===11) phone='55'+phone;
-    if(phone.length<12||phone.length>15){setNotice(`Revise o telefone de ${client.name}. Informe DDD e número.`);return}
-    const url=`https://wa.me/${phone}?text=${encodeURIComponent(renderChargeMessage(client,kind))}`;
-    const popup=window.open(url,'_blank');
-    if(popup) popup.opener=null; else window.location.assign(url);
-    setNotice(`Cobrança de ${client.name} preparada. Confirme o envio no WhatsApp.`);
+  const openAssistedWhatsapp=async(client:BillingClient)=>{
+    const popup=window.open('about:blank','_blank');
+    if(popup) popup.opener=null;
+    try {
+      const response=await fetch(`/api/whatsapp?action=prepareClient&clientId=${client.id}`,{cache:'no-store'});
+      const body=await response.json() as { phone?:string; message?:string; error?:string };
+      if(!response.ok||!body.phone||!body.message) throw new Error(body.error||'Não foi possível preparar a cobrança.');
+      const url=`https://wa.me/${body.phone}?text=${encodeURIComponent(body.message)}`;
+      if(popup) popup.location.assign(url); else window.location.assign(url);
+      setNotice(`Cobrança de ${client.name} preparada. Confirme o envio no WhatsApp.`);
+    } catch(error) {
+      if(popup) popup.close();
+      setNotice((error as Error).message);
+    }
   };
   const changeClientBlock=async(client:Client,blockStatus:ClientBlockStatus)=>{
     try {
       await mutate('setClientBlock',{id:client.id,blockStatus});
       setBlockingClient(null);
       setNotice(blockStatus==='active'?'Cliente desbloqueado.':blockStatus==='temporary_blocked'?'Bloqueio temporário registrado.':'Bloqueio definitivo registrado.');
-    } catch(error) {
-      setNotice((error as Error).message);
-    }
-  };
-  const removeBillingRelief=async(client:Client)=>{
-    try {
-      await mutate('setClientBillingRelief',{id:client.id,mode:'normal'});
-      setBillingClient(null);
-      setNotice('Cobrança normal retomada para o cliente.');
     } catch(error) {
       setNotice((error as Error).message);
     }
@@ -501,27 +488,31 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const clientActions=(client:Client,hasBillingRelief:boolean,status:ReturnType<typeof clientDisplayStatus>)=><div className="client-name-actions">
     <Button size="sm" variant="outline" onClick={()=>openEditClient(client)}><Pencil/>Editar</Button>
     <DropdownMenu><DropdownMenuTrigger className="client-more-trigger" aria-label={`Mais ações para ${client.name}`}><MoreHorizontal/>Mais</DropdownMenuTrigger><DropdownMenuContent className="client-actions-dropdown" align="start">
-      <DropdownMenuItem onClick={()=>{if(confirm(`Confirmar o recebimento de ${money(client.amount)} de ${client.name} e renovar por mais um mês?`))void mutate('renewClient',{id:client.id,dueDate:client.dueDate}).then(()=>setNotice('Recebimento registrado. O cliente ficará verde como Pago por 3 dias.')).catch(error=>setNotice((error as Error).message))}}><RefreshCw/>Receber e renovar</DropdownMenuItem>
-      <DropdownMenuItem disabled={hasBillingRelief} onClick={()=>openAssistedWhatsapp(client)}><MessageCircle/>Preparar cobrança</DropdownMenuItem>
-      <DropdownMenuItem onClick={()=>openBillingRelief(client)}><Gift/>{hasBillingRelief?'Gerenciar benefício':'Cortesia'}</DropdownMenuItem>
-      <DropdownMenuItem disabled={hasBillingRelief} onClick={()=>setBlockingClient(client)}><Lock/>{client.blockStatus==='active'&&!status.isAutomaticBlock?'Bloqueio':'Gerenciar bloqueio'}</DropdownMenuItem>
+      {manageSubscriptions&&<>
+        <DropdownMenuItem onClick={()=>setSubscription({client,view:'overview'})}><CreditCard/>Gerenciar assinatura</DropdownMenuItem>
+        <DropdownMenuItem onClick={()=>setSubscription({client,view:'advance'})}><WalletCards/>Registrar pagamento antecipado</DropdownMenuItem>
+        <DropdownMenuItem disabled={isBillingReliefActive(client)} onClick={()=>setSubscription({client,view:'renew'})}><RefreshCw/>Receber e renovar</DropdownMenuItem>
+        <DropdownMenuItem onClick={()=>openBillingRelief(client)}><Gift/>Gerenciar isenção</DropdownMenuItem>
+      </>}
+      <DropdownMenuItem disabled={client.canSendCharge===false} onClick={()=>void openAssistedWhatsapp(client)}><MessageCircle/>Preparar cobrança</DropdownMenuItem>
+      <DropdownMenuItem disabled={hasBillingRelief||status.key==='covered'} onClick={()=>setBlockingClient(client)}><Lock/>{client.blockStatus==='active'&&!status.isAutomaticBlock?'Bloqueio':'Gerenciar bloqueio'}</DropdownMenuItem>
       <DropdownMenuSeparator/>
       <DropdownMenuItem variant="destructive" onClick={()=>{if(confirm(`Excluir ${client.name}?`))void mutate('deleteClient',{id:client.id})}}><Trash2/>Excluir cliente</DropdownMenuItem>
     </DropdownMenuContent></DropdownMenu>
   </div>;
-  const clientTable=(rows:Client[])=><Panel><Table className="responsive-table client-table"><colgroup><col className="client-col-name"/><col className="client-col-technical"/><col className="client-col-phone"/><col className="client-col-category"/><col className="client-col-due"/><col className="client-col-value"/><col className="client-col-status"/></colgroup><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Cadastro técnico</TableHead><TableHead>Telefone</TableHead><TableHead>Categoria</TableHead><TableHead>Vencimento</TableHead><TableHead>Valor</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
+  const clientTable=(rows:Client[])=><Panel><Table className="responsive-table client-table"><colgroup><col className="client-col-name"/><col className="client-col-technical"/><col className="client-col-phone"/><col className="client-col-category"/><col className="client-col-due"/><col className="client-col-value"/><col className="client-col-status"/></colgroup><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Cadastro técnico</TableHead><TableHead>Telefone</TableHead><TableHead>Categoria</TableHead><TableHead>Vencimento</TableHead><TableHead>Valor do ciclo</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
     <TableBody>{rows.length?rows.map(c=>{
       const status=clientDisplayStatus(c);
       const hasBillingRelief=status.key==='courtesy'||status.key==='exempt';
       const displayDevices=clientDisplayDevices(c);
       const phones=c.phones?.length?c.phones:[{id:0,label:'Principal',phone:c.phone}];
-      return <TableRow key={c.id}><TableCell data-label="Nome"><strong>{c.name}</strong>{!displayDevices.length&&c.observation&&<small className="client-observation-preview" title={c.observation}>{c.observation}</small>}{clientActions(c,hasBillingRelief,status)}</TableCell><TableCell className="client-technical-cell" data-label="Cadastro técnico" title={clientDeviceTitle(c)}><ClientTechnicalDetails client={c}/></TableCell><TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}{c.whatsapp&&<span><strong>WhatsApp</strong>{formatBrazilianPhone(c.whatsapp)}</span>}</div></TableCell><TableCell data-label="Categoria">{c.categoryName||'Sem categoria'}</TableCell><TableCell data-label="Vencimento">{new Date(c.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor">{money(c.amount)}</TableCell><TableCell data-label="Status"><span className={'status status-'+status.key} title={status.isAutomaticBlock?'Bloqueio automático após o período de carência':c.billingReason||undefined}>{status.label}</span></TableCell></TableRow>;
+      return <TableRow key={c.id}><TableCell data-label="Nome"><strong>{c.name}</strong>{!displayDevices.length&&c.observation&&<small className="client-observation-preview" title={c.observation}>{c.observation}</small>}{clientActions(c,hasBillingRelief,status)}</TableCell><TableCell className="client-technical-cell" data-label="Cadastro técnico" title={clientDeviceTitle(c)}><ClientTechnicalDetails client={c}/></TableCell><TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}{c.whatsapp&&<span><strong>WhatsApp</strong>{formatBrazilianPhone(c.whatsapp)}</span>}</div></TableCell><TableCell data-label="Categoria">{c.categoryName||'Sem categoria'}</TableCell><TableCell data-label="Vencimento">{new Date(c.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor do ciclo">{money(c.cycleAmount??c.amount)}</TableCell><TableCell data-label="Status"><span className={'status status-'+status.key} title={status.isAutomaticBlock?'Bloqueio automático após o período de carência':c.billingReason||undefined}>{status.label}</span></TableCell></TableRow>;
     }):<TableRow><TableCell colSpan={7} className="empty-cell">Nenhum cliente cadastrado ainda.</TableCell></TableRow>}</TableBody>
   </Table></Panel>;
 
   const clients=<><Heading icon={Users} title="Meus Clientes" subtitle="Clientes cadastrados nesta base privada"/><div className="section-toolbar clients-toolbar"><span>{data.clients.length} cliente(s)</span><div className="client-toolbar-actions"><Button variant="outline" onClick={()=>void loadDuplicateReport()}><ShieldCheck/>Verificar duplicidades</Button><Button onClick={openNewClient}><Plus/>Cadastrar Cliente</Button></div></div>{clientTable(data.clients)}</>;
   const categories=<><Heading icon={Tags} title="Categorias" subtitle="Organize seus clientes por serviço ou grupo"/><Panel><form className="inline-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createCategory',{name:f.get('name')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="name" placeholder="Nome da categoria" required/><Button type="submit"><Plus/>Criar categoria</Button></form><div className="chip-list">{data.categories.length?data.categories.map(c=><span className="category-chip" key={c.id}>{c.name}<button aria-label={'Excluir '+c.name} onClick={()=>void mutate('deleteCategory',{id:c.id})}><X/></button></span>):<p className="empty-copy">Nenhuma categoria criada ainda.</p>}</div></Panel></>;
-  const search=<><Heading icon={Search} title="Busca Avançada" subtitle="Encontre clientes rapidamente com filtros"/><Panel><div className="filter-grid"><Field label="Nome, telefone, TV, app, MAC, chave ou observação"><Input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Digite para buscar"/></Field><Field label="Status"><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option>Todos</option><option>Cortesia</option><option>Isento</option><option>Pago</option><option>Carência 1/5</option><option>Carência 2/5</option><option>Carência 3/5</option><option>Carência 4/5</option><option>Carência 5/5</option><option>Bloqueio temporário</option><option>Bloqueio definitivo</option><option>Hoje</option><option>Próximo</option><option>Em dia</option></select></Field></div></Panel>{clientTable(filtered)}</>;
+  const search=<><Heading icon={Search} title="Busca Avançada" subtitle="Encontre clientes rapidamente com filtros"/><Panel><div className="filter-grid"><Field label="Nome, telefone, TV, app, MAC, chave ou observação"><Input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Digite para buscar"/></Field><Field label="Status"><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option>Todos</option><option>Cortesia</option><option>Isento</option><option>Pago</option><option>Cobertura paga</option><option>Carência 1/5</option><option>Carência 2/5</option><option>Carência 3/5</option><option>Carência 4/5</option><option>Carência 5/5</option><option>Bloqueio temporário</option><option>Bloqueio definitivo</option><option>Hoje</option><option>Próximo</option><option>Em dia</option></select></Field></div></Panel>{clientTable(filtered)}</>;
   const due=<><Heading icon={CalendarDays} title="Vencimentos" subtitle="Clientes vencidos, vencendo hoje e nos próximos 7 dias"/>{clientTable([...counts.late,...counts.today,...counts.next])}</>;
 
   const notes=<><Heading icon={StickyNote} title="Bloco de Notas" subtitle="Notas particulares da equipe"/><Panel><form className="stack-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createNote',{title:f.get('title'),content:f.get('content')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="title" placeholder="Nome da nota" required/><Textarea name="content" placeholder="Escreva sua nota" required/><Button type="submit"><Plus/>Criar e salvar nota</Button></form></Panel><div className="note-grid">{data.notes.length?data.notes.map(n=><Panel key={n.id}><div className="card-title-row"><h3>{n.title}</h3><Button size="icon-sm" variant="destructive" onClick={()=>void mutate('deleteNote',{id:n.id})}><Trash2/></Button></div><p className="note-content">{n.content}</p></Panel>):<Panel><p className="empty-copy">Nenhuma nota salva ainda.</p></Panel>}</div></>;
@@ -612,10 +603,10 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
           <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices}/>
           <Field label="Observações do cliente"><Textarea className="client-notes" name="observation" rows={4} placeholder="Informações gerais sobre atendimento, preferências ou pendências. TVs e dispositivos ficam nos campos acima." defaultValue={editingClient?.observation??''}/></Field>
           <div className="client-form-grid">
-            <Field label="Data de vencimento"><Input type="date" name="dueDate" required defaultValue={editingClient?.dueDate??addDaysToDateKey(saoPauloDateKey(),30)}/></Field>
-            <Field label="Valor (R$)"><Input type="number" name="amount" min="0" step="0.01" required defaultValue={editingClient?.amount??30}/></Field>
+            <Field label="Data de vencimento"><Input type="date" name="dueDate" required readOnly={Boolean(editingClient)} defaultValue={editingClient?.dueDate??addDaysToDateKey(saoPauloDateKey(),30)}/>{editingClient&&manageSubscriptions&&<small>Altere em Gerenciar assinatura.</small>}</Field>
+            <Field label="Valor mensal (R$)"><Input type="number" name="amount" min="0" step="0.01" required readOnly={Boolean(editingClient)&&!manageSubscriptions} defaultValue={editingClient?.amount??30}/></Field>
           </div>
-          {editingClient&&<div className="billing-access-card"><div><span>Cobrança e acesso</span><strong>{clientDisplayStatus(editingClient).label}</strong>{editingClient.billingReason&&<small>{editingClient.billingReason}</small>}</div><Button type="button" variant="outline" onClick={()=>{setCustomerOpen(false);openBillingRelief(editingClient)}}><Gift/>Gerenciar cortesia/isenção</Button></div>}
+          {editingClient&&<div className="billing-access-card"><div><span>Cobrança e acesso</span><strong>{clientDisplayStatus(editingClient).label}</strong>{editingClient.billingReason&&<small>{editingClient.billingReason}</small>}</div>{manageSubscriptions&&<Button type="button" variant="outline" onClick={()=>{setCustomerOpen(false);setSubscription({client:editingClient,view:'overview'})}}><CreditCard/>Gerenciar assinatura</Button>}</div>}
            {customerFormError&&!duplicateOpen&&<p className="duplicate-form-error" role="alert">{customerFormError}</p>}
            <Button type="submit" disabled={customerSaving}><Pencil/>{customerSaving?'Salvando…':editingClient?'Salvar alterações':'Salvar Cliente'}</Button>
         </form>
@@ -656,7 +647,34 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       conflicts={duplicateReport}
       onOpenChange={setDuplicateReportOpen}
     />
-    <Dialog open={Boolean(billingClient)} onOpenChange={open=>{if(!open)setBillingClient(null)}}><DialogContent className="relief-dialog"><DialogHeader><DialogTitle>Cortesia e isenção</DialogTitle><DialogDescription>{billingClient?`Defina como ${billingClient.name} ficará fora da cobrança.`:''}</DialogDescription></DialogHeader>{billingClient&&<form key={`${billingClient.id}-${billingReliefMode}-${billingClient.billingStartedAt||'new'}`} className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{await mutate('setClientBillingRelief',{id:billingClient.id,mode:billingReliefMode,reason:f.get('reason'),endsAt:f.get('endsAt')});setBillingClient(null);setNotice(billingReliefMode==='courtesy'?'Cortesia aplicada por uma mensalidade.':billingReliefMode==='exempt_until'?'Isenção aplicada até a data escolhida.':'Isenção sem prazo aplicada.')}catch(error){setNotice((error as Error).message)}}}><div className="block-current"><span className={'status status-'+clientDisplayStatus(billingClient).key}>{clientDisplayStatus(billingClient).label}</span><small>{billingClient.billingReason||'Nenhum benefício ativo.'}</small></div><Field label="Tipo de benefício"><select value={billingReliefMode} onChange={e=>setBillingReliefMode(e.target.value as BillingReliefMode)}><option value="courtesy">Cortesia de uma mensalidade</option><option value="exempt_until">Isento até uma data</option><option value="exempt_indefinite">Isento sem prazo</option></select></Field>{billingReliefMode==='courtesy'&&<p className="relief-help">O vencimento será renovado por um mês sem lançar receita no Financeiro.</p>}{billingReliefMode==='exempt_until'&&<Field label="Isento até"><Input type="date" name="endsAt" min={dateKey()} required defaultValue={billingClient.billingStatus==='exempt'&&billingClient.billingEndsAt?billingClient.billingEndsAt:dateKey()}/></Field>}<Field label="Motivo"><Textarea name="reason" required maxLength={500} rows={4} placeholder="Ex.: cortesia comercial, parceria, familiar, compensação..." defaultValue={billingClient.billingReason}/></Field><Button type="submit"><Gift/>Aplicar benefício</Button>{isBillingReliefActive(billingClient)&&<Button type="button" variant="outline" onClick={()=>void removeBillingRelief(billingClient)}><RefreshCw/>Retomar cobrança normal</Button>}</form>}</DialogContent></Dialog>
+    {subscription&&<SubscriptionDialog key={subscription.client.id} client={subscription.client} initialView={subscription.view}
+      onClose={()=>setSubscription(null)} onSaved={async()=>{await load();setNotice('Assinatura atualizada. Consulte o histórico para ver a operação.')}}/>}
+    <Dialog open={Boolean(billingClient)} onOpenChange={open=>{if(!open)setBillingClient(null)}}>
+      <DialogContent className="relief-dialog">
+        <DialogHeader><DialogTitle>Gerenciar isenção</DialogTitle><DialogDescription>{billingClient?.name}</DialogDescription></DialogHeader>
+        {billingClient&&<form className="stack-form" onSubmit={async event=>{
+          event.preventDefault();
+          const button=(event.nativeEvent as SubmitEvent).submitter;
+          const mode=button?.getAttribute('value')==='normal'?'normal':billingReliefMode;
+          const fields=new FormData(event.currentTarget);
+          try{
+            await mutate('setClientBillingRelief',{id:billingClient.id,mode,reason:fields.get('reason'),endsAt:fields.get('endsAt')});
+            setBillingClient(null);
+            setNotice(mode==='normal'?'Cobrança normal retomada.':'Isenção registrada.');
+          }catch(error){setNotice((error as Error).message)}
+        }}>
+          <Field label="Tipo de isenção"><select value={billingReliefMode} onChange={event=>setBillingReliefMode(event.target.value as BillingReliefMode)}>
+            <option value="exempt_until">Isento até uma data</option><option value="exempt_indefinite">Isento sem prazo</option>
+          </select></Field>
+          {billingReliefMode==='exempt_until'&&<Field label="Isento até"><Input type="date" name="endsAt" min={dateKey()} required defaultValue={billingClient.billingEndsAt&&billingClient.billingEndsAt>=dateKey()?billingClient.billingEndsAt:dateKey()}/></Field>}
+          <Field label="Motivo"><Textarea name="reason" required maxLength={500} rows={3}/></Field>
+          <div className="subscription-actions">
+            <Button type="submit"><Gift/>Aplicar isenção</Button>
+            {isBillingReliefActive(billingClient)&&<Button type="submit" value="normal" variant="outline"><RefreshCw/>Retomar cobrança normal</Button>}
+          </div>
+        </form>}
+      </DialogContent>
+    </Dialog>
     <Dialog open={Boolean(blockingClient)} onOpenChange={open=>{if(!open)setBlockingClient(null)}}><DialogContent className="block-dialog"><DialogHeader><DialogTitle>Gerenciar bloqueio</DialogTitle><DialogDescription>{blockingClient?`Escolha o estado de acesso de ${blockingClient.name}.`:''}</DialogDescription></DialogHeader>{blockingClient&&(()=>{const status=clientDisplayStatus(blockingClient);const canBlockPermanently=overdueDays(blockingClient.dueDate)>PAYMENT_GRACE_DAYS;return <div className="block-options"><div className="block-current"><span className={'status status-'+status.key}>{status.label}</span>{status.isAutomaticBlock&&<small>Aplicado automaticamente porque a carência de 5 dias terminou.</small>}</div><Button variant="outline" disabled={blockingClient.blockStatus==='temporary_blocked'||status.isAutomaticBlock} onClick={()=>void changeClientBlock(blockingClient,'temporary_blocked')}><Lock/>Bloqueio temporário</Button><Button variant="destructive" disabled={!canBlockPermanently||blockingClient.blockStatus==='permanently_blocked'} title={canBlockPermanently?'':'Disponível a partir do 6º dia de atraso'} onClick={()=>void changeClientBlock(blockingClient,'permanently_blocked')}><Lock/>Bloqueio definitivo</Button>{blockingClient.blockStatus!=='active'&&<Button variant="outline" onClick={()=>void changeClientBlock(blockingClient,'active')}><Unlock/>Desbloquear manualmente</Button>}<p>{canBlockPermanently?'O prazo de carência terminou. O bloqueio definitivo está liberado.':`O bloqueio definitivo ficará disponível após ${PAYMENT_GRACE_DAYS} dias de atraso. Durante a carência, a legenda permanece amarela.`}</p>{status.isAutomaticBlock&&<p>Para liberar um bloqueio automático por atraso, use “Receber e renovar”.</p>}</div>})()}</DialogContent></Dialog>
   </SidebarProvider></div>;
 }

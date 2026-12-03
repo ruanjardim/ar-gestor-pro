@@ -1,9 +1,11 @@
-import { and, desc, eq } from 'drizzle-orm';
-import { ensureFinancialPlanningSchema, getDb } from '@/db';
-import { clients, financialTransactions, users } from '@/db/schema';
-import { authErrorResponse, ensureSameOrigin, requireFinanceAccess, writeAudit } from '@/lib/auth';
+import { and, desc, eq, isNotNull } from 'drizzle-orm';
+import { ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb, withClientBillingLock, type Database } from '@/db';
+import { clients, financialTransactions, subscriptionEvents, users } from '@/db/schema';
+import { authErrorResponse, ensureSameOrigin, requireFinanceAccess, writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '@/lib/business-date';
-import { isBillingReliefActive } from '@/lib/client-status';
+import { chargeAllowed, cycleCharge } from '@/lib/subscription-billing';
+import { cancelledChargeAction, loadOrganizationBilling, subscriptionErrorResponse } from '@/lib/subscription-service';
+import { SubscriptionError } from '@/lib/subscription-planning';
 
 export const dynamic = 'force-dynamic';
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -53,6 +55,34 @@ async function ownedClient(organizationId: number, clientId: number | null) {
   return client ?? null;
 }
 
+type FinanceTx = Parameters<Parameters<Database['transaction']>[0]>[0];
+const transactionScope = (organizationId: number, id: number) => and(
+  eq(financialTransactions.id, id), eq(financialTransactions.organizationId, organizationId),
+);
+
+async function changeTransaction(user: SessionUser, id: number, action: (tx: FinanceTx, entry: typeof financialTransactions.$inferSelect) => Promise<void>) {
+  const ready = await ensureSubscriptionBillingSchema();
+  if (!ready) throw new SubscriptionError('Não foi possível verificar vínculos de assinatura. Tente novamente.', 503);
+  const db = getDb();
+  const scope = transactionScope(user.organizationId, id);
+  const [reference] = await db.select({ clientId: financialTransactions.clientId }).from(financialTransactions).where(scope).limit(1);
+  if (!reference) throw new SubscriptionError('Lançamento não encontrado.', 404);
+  const change = (executor: Database) => executor.transaction(async tx => {
+    const [existing] = await tx.select().from(financialTransactions).where(scope).limit(1).for('update');
+    if (!existing) throw new SubscriptionError('Lançamento não encontrado.', 404);
+    if (existing.clientId !== reference.clientId) throw new SubscriptionError('O vínculo do lançamento mudou. Atualize o Financeiro.', 409);
+    const [link] = await tx.select({ id: subscriptionEvents.id }).from(subscriptionEvents).where(and(
+      eq(subscriptionEvents.organizationId, user.organizationId), eq(subscriptionEvents.financialTransactionId, id),
+    )).limit(1);
+    if (link || existing.status === 'cancelled') {
+      throw new SubscriptionError('Este lançamento faz parte do histórico de uma assinatura e está protegido.', 409);
+    }
+    await action(tx, existing);
+  });
+  if (reference.clientId) await withClientBillingLock(user.organizationId, reference.clientId, change);
+  else await change(db);
+}
+
 export async function GET(request: Request) {
   try {
     const user = await requireFinanceAccess(request);
@@ -60,7 +90,8 @@ export async function GET(request: Request) {
     const bounds = periodBounds(new URL(request.url).searchParams);
     const today = saoPauloDateKey();
     const db = getDb();
-    const [transactionRows, clientRows] = await Promise.all([
+    const subscriptionsReady = await ensureSubscriptionBillingSchema();
+    const [rawTransactions, clientRows, billing, receiptLinks] = await Promise.all([
       db.select({
         id: financialTransactions.id,
         clientId: financialTransactions.clientId,
@@ -88,14 +119,20 @@ export async function GET(request: Request) {
         billingStatus: clients.billingStatus,
         billingEndsAt: clients.billingEndsAt,
       }).from(clients).where(eq(clients.organizationId, user.organizationId)).orderBy(clients.name),
+      subscriptionsReady ? loadOrganizationBilling(user.organizationId, today) : null,
+      subscriptionsReady ? db.select({ id: subscriptionEvents.financialTransactionId, action: subscriptionEvents.action }).from(subscriptionEvents)
+        .where(and(eq(subscriptionEvents.organizationId, user.organizationId), isNotNull(subscriptionEvents.financialTransactionId))) : [],
     ]);
 
+    const lockedReceipts = new Set(receiptLinks.map(link => link.id));
+    const cancelled = new Set(receiptLinks.filter(link => link.action === cancelledChargeAction).map(link => link.id));
+    const transactionRows = rawTransactions.map(row => ({ ...row, status: cancelled.has(row.id) ? 'cancelled' : row.status }));
     const transactions = transactionRows.filter((row) => {
-      const effectiveDate = row.status === 'planned' ? row.transactionDate : (row.settledDate || row.transactionDate);
+      const effectiveDate = row.status === 'realized' ? (row.settledDate || row.transactionDate) : row.transactionDate;
       return isInPeriod(effectiveDate, bounds.start, bounds.next);
-    });
-    const realizedAll = transactionRows.filter((row) => row.status !== 'planned');
-    const realizedPeriod = transactions.filter((row) => row.status !== 'planned');
+    }).map(row => ({ ...row, immutable: row.status === 'cancelled' || lockedReceipts.has(row.id) }));
+    const realizedAll = transactionRows.filter((row) => row.status === 'realized');
+    const realizedPeriod = transactions.filter((row) => row.status === 'realized');
     const plannedPeriod = transactions.filter((row) => row.status === 'planned');
     const ledgerTotals = sumByType(realizedAll);
     const realizedTotals = sumByType(realizedPeriod);
@@ -105,16 +142,16 @@ export async function GET(request: Request) {
       .map((row) => `${row.clientId}:${row.transactionDate}`));
     const clientReceivables = clientRows
       .filter((client) => client.amount > 0
-        && !isBillingReliefActive(client)
+        && chargeAllowed(client, billing?.periods.get(client.id) ?? [], today)
         && !plannedClientDueKeys.has(`${client.id}:${client.dueDate}`))
       .map((client) => ({
         id: `client-${client.id}-${client.dueDate}`,
         source: 'client_due',
         clientId: client.id,
         clientName: client.name,
-        description: `Mensalidade de ${client.name}`,
+        description: `Assinatura de ${client.name}`,
         dueDate: client.dueDate,
-        amount: client.amount,
+        amount: cycleCharge(client.amount, billing?.settings.get(client.id)),
         overdue: client.dueDate < today,
       }));
     const plannedReceivables = transactionRows
@@ -201,35 +238,31 @@ export async function POST(request: Request) {
         settledDate: status === 'realized' ? transactionDate : null,
       };
       if (action === 'createTransaction') {
-        const [created] = await db.insert(financialTransactions).values({
-          organizationId: user.organizationId,
-          createdBy: user.id,
-          ...values,
-          source: 'manual',
-          createdAt: new Date().toISOString(),
-        }).$returningId();
-        await writeAudit(user, 'create_financial_transaction', 'financial_transaction', created.id, `${status}: ${type}: ${description}`);
+        const create = (executor: Database) => executor.transaction(async tx => {
+          const [created] = await tx.insert(financialTransactions).values({
+            organizationId: user.organizationId, createdBy: user.id, ...values,
+            source: 'manual', createdAt: new Date().toISOString(),
+          }).$returningId();
+          await writeAudit(user, 'create_financial_transaction', 'financial_transaction', created.id, `${status}: ${type}: ${description}`, tx);
+        });
+        if (clientId) await withClientBillingLock(user.organizationId, clientId, create);
+        else await create(db);
       } else {
         if (!Number.isInteger(id)) return json({ error: 'Lançamento inválido.' }, 400);
-        const [existing] = await db.select({ id: financialTransactions.id }).from(financialTransactions)
-          .where(and(eq(financialTransactions.id, id), eq(financialTransactions.organizationId, user.organizationId))).limit(1);
-        if (!existing) return json({ error: 'Lançamento não encontrado.' }, 404);
-        await db.update(financialTransactions).set(values)
-          .where(and(eq(financialTransactions.id, id), eq(financialTransactions.organizationId, user.organizationId)));
-        await writeAudit(user, 'update_financial_transaction', 'financial_transaction', id, `${status}: ${type}: ${description}`);
+        await changeTransaction(user, id, async tx => {
+          await tx.update(financialTransactions).set(values).where(transactionScope(user.organizationId, id));
+          await writeAudit(user, 'update_financial_transaction', 'financial_transaction', id, `${status}: ${type}: ${description}`, tx);
+        });
       }
     } else if (action === 'settleTransaction') {
       const id = Number(body.id);
       const settledDate = textValue(body.settledDate) || saoPauloDateKey();
       if (!Number.isInteger(id) || !datePattern.test(settledDate)) return json({ error: 'Lançamento ou data de baixa inválidos.' }, 400);
-      const [existing] = await db.select({ id: financialTransactions.id, status: financialTransactions.status, description: financialTransactions.description })
-        .from(financialTransactions)
-        .where(and(eq(financialTransactions.id, id), eq(financialTransactions.organizationId, user.organizationId))).limit(1);
-      if (!existing) return json({ error: 'Lançamento não encontrado.' }, 404);
-      if (existing.status !== 'planned') return json({ error: 'Este lançamento já está realizado.' }, 409);
-      await db.update(financialTransactions).set({ status: 'realized', settledDate })
-        .where(and(eq(financialTransactions.id, id), eq(financialTransactions.organizationId, user.organizationId)));
-      await writeAudit(user, 'settle_financial_transaction', 'financial_transaction', id, `${settledDate}: ${existing.description}`);
+      await changeTransaction(user, id, async (tx, existing) => {
+        if (existing.status !== 'planned') throw new SubscriptionError('Este lançamento já está realizado.', 409);
+        await tx.update(financialTransactions).set({ status: 'realized', settledDate }).where(transactionScope(user.organizationId, id));
+        await writeAudit(user, 'settle_financial_transaction', 'financial_transaction', id, `${settledDate}: ${existing.description}`, tx);
+      });
     } else if (action === 'reconcileBalance') {
       const targetBalance = Number(body.targetBalance);
       const transactionDate = textValue(body.transactionDate) || saoPauloDateKey();
@@ -260,18 +293,16 @@ export async function POST(request: Request) {
     } else if (action === 'deleteTransaction') {
       const id = Number(body.id);
       if (!Number.isInteger(id)) return json({ error: 'Lançamento inválido.' }, 400);
-      const [existing] = await db.select({ id: financialTransactions.id, source: financialTransactions.source })
-        .from(financialTransactions)
-        .where(and(eq(financialTransactions.id, id), eq(financialTransactions.organizationId, user.organizationId))).limit(1);
-      if (!existing) return json({ error: 'Lançamento não encontrado.' }, 404);
-      await db.delete(financialTransactions)
-        .where(and(eq(financialTransactions.id, id), eq(financialTransactions.organizationId, user.organizationId)));
-      await writeAudit(user, 'delete_financial_transaction', 'financial_transaction', id, existing.source);
+      await changeTransaction(user, id, async (tx, existing) => {
+        await tx.delete(financialTransactions).where(transactionScope(user.organizationId, id));
+        await writeAudit(user, 'delete_financial_transaction', 'financial_transaction', id, existing.source, tx);
+      });
     } else {
       return json({ error: 'Ação desconhecida.' }, 400);
     }
     return json({ ok: true });
   } catch (error) {
-    return authErrorResponse(error) ?? json({ error: error instanceof Error ? error.message : 'Falha ao salvar o lançamento.' }, 500);
+    return authErrorResponse(error) ?? subscriptionErrorResponse(error)
+      ?? json({ error: error instanceof Error ? error.message : 'Falha ao salvar o lançamento.' }, 500);
   }
 }

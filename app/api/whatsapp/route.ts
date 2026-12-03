@@ -2,8 +2,9 @@ import { eq } from 'drizzle-orm';
 import { getDb } from '@/db';
 import { whatsappConnections } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireMaster, requireUser, writeAudit } from '@/lib/auth';
-import { getEvolutionQrCode, getWhatsappSummary, saveConnection, sendClientBillingMessage, sendTestMessage, testConnection } from '@/lib/whatsapp';
+import { getEvolutionQrCode, getWhatsappSummary, prepareClientBillingMessage, saveConnection, sendClientBillingMessage, sendTestMessage, testConnection } from '@/lib/whatsapp';
 import { runOrganizationAutomation } from '@/lib/automation';
+import { subscriptionErrorResponse, validSubscriptionId } from '@/lib/subscription-service';
 
 export const dynamic = 'force-dynamic';
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -12,9 +13,17 @@ const bodyText = (value: unknown, fallback = '') => typeof value === 'string' ? 
 export async function GET(request: Request) {
   try {
     const user = await requireUser(request);
+    const params = new URL(request.url).searchParams;
+    if (params.get('action') === 'prepareClient') {
+      const clientId = validSubscriptionId(params.get('clientId'));
+      return Response.json(await prepareClientBillingMessage(user.organizationId, user.organizationName, clientId), {
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
     return json(await getWhatsappSummary(user.organizationId));
   } catch (error) {
-    return authErrorResponse(error) ?? json({ error: error instanceof Error ? error.message : 'Falha ao carregar o WhatsApp.' }, 500);
+    return authErrorResponse(error) ?? subscriptionErrorResponse(error)
+      ?? json({ error: error instanceof Error ? error.message : 'Falha ao carregar o WhatsApp.' }, 500);
   }
 }
 
@@ -30,6 +39,7 @@ export async function POST(request: Request) {
       const kind = body.kind === 'late' || body.kind === 'renew' ? body.kind : 'due';
       if (!Number.isInteger(clientId)) return json({ error: 'Cliente inválido.' }, 400);
       const result = await sendClientBillingMessage(user.organizationId, clientId, kind);
+      if (!result.ok) return json({ error: result.reason }, 409);
       await writeAudit(user, 'send_whatsapp', 'client', clientId, kind);
       return json(result);
     }
@@ -82,6 +92,7 @@ export async function POST(request: Request) {
     }
     return json({ error: 'Ação desconhecida.' }, 400);
   } catch (error) {
-    return authErrorResponse(error) ?? json({ error: error instanceof Error ? error.message : 'Falha na integração com o WhatsApp.' }, 500);
+    return authErrorResponse(error) ?? subscriptionErrorResponse(error)
+      ?? json({ error: error instanceof Error ? error.message : 'Falha na integração com o WhatsApp.' }, 500);
   }
 }

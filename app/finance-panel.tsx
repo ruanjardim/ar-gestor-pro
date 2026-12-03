@@ -20,7 +20,7 @@ type Client = { id:number; name:string; amount:number; dueDate:string };
 type Transaction = {
   id:number; clientId:number|null; clientName:string|null; createdByName:string|null;
   type:TransactionType; category:string; description:string; amount:number;
-  transactionDate:string; status:TransactionStatus; settledDate:string|null; source:string; createdAt:string;
+  transactionDate:string; status:TransactionStatus|'cancelled'; settledDate:string|null; source:string; createdAt:string; immutable:boolean;
 };
 type Account = {
   id:string; transactionId?:number; source:string; type?:TransactionType; clientId?:number|null;
@@ -45,6 +45,7 @@ const typeLabel:Record<TransactionType,string>={income:'Receita',expense:'Despes
 const sourceLabel:Record<string,string>={
   client_initial_payment:'Primeira mensalidade lançada no cadastro',
   client_payment:'Gerado ao receber e renovar',
+  subscription_advance:'Pagamento antecipado de assinatura',
   balance_adjustment:'Ajuste auditado de conciliação',
   manual:'Lançamento manual',
 };
@@ -116,6 +117,7 @@ export default function FinancePanel({onNotice}:{onNotice:(message:string)=>void
     setEditing(null);setDraftType(type);setDraftStatus(status);setOpen(true);
   };
   const startEdit=(item:Transaction)=>{
+    if(item.immutable||item.status==='cancelled')return;
     setEditing(item);setDraftType(item.type);setDraftStatus(item.status);setOpen(true);
   };
   const post=async(body:Record<string,unknown>)=>{
@@ -189,12 +191,12 @@ export default function FinancePanel({onNotice}:{onNotice:(message:string)=>void
       <Table className="responsive-table"><TableHeader><TableRow><TableHead>Data</TableHead><TableHead>Situação</TableHead><TableHead>Tipo</TableHead><TableHead>Descrição</TableHead><TableHead>Categoria</TableHead><TableHead>Cliente</TableHead><TableHead>Valor</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>
         {data.transactions.length?data.transactions.map(item=><TableRow key={item.id}>
           <TableCell data-label="Data">{displayDate(item.status==='realized'?(item.settledDate||item.transactionDate):item.transactionDate)}</TableCell>
-          <TableCell data-label="Situação"><span className={`finance-transaction-status ${item.status}`}>{item.status==='realized'?'Realizado':'Planejado'}</span></TableCell>
+          <TableCell data-label="Situação"><span className={`finance-transaction-status ${item.status}`}>{item.status==='realized'?'Realizado':item.status==='planned'?'Planejado':'Cancelado'}</span></TableCell>
           <TableCell data-label="Tipo"><span className={`finance-type ${item.type}`}>{typeLabel[item.type]}</span></TableCell>
           <TableCell data-label="Descrição"><strong>{item.description}</strong><small>{sourceLabel[item.source]||`Lançado por ${item.createdByName||'usuário removido'}`}</small></TableCell>
           <TableCell data-label="Categoria">{item.category}</TableCell><TableCell data-label="Cliente">{item.clientName||'—'}</TableCell>
           <TableCell data-label="Valor"><strong className={`finance-value ${item.type}`}>{item.type==='income'?'+':'−'} {money(item.amount)}</strong></TableCell>
-          <TableCell data-label="Ações"><div className="row-actions">{item.status==='planned'?<Button size="icon-sm" variant="outline" aria-label={`Baixar ${item.description}`} onClick={()=>void settle(item)}><CheckCircle2/></Button>:null}<Button size="icon-sm" variant="outline" aria-label={`Editar ${item.description}`} onClick={()=>startEdit(item)}><Pencil/></Button><Button size="icon-sm" variant="destructive" aria-label={`Excluir ${item.description}`} onClick={()=>void remove(item)}><Trash2/></Button></div></TableCell>
+          <TableCell data-label="Ações">{item.immutable ? <span className="text-muted-foreground">Em histórico</span> : <div className="row-actions">{item.status==='planned'?<Button size="icon-sm" variant="outline" aria-label={`Baixar ${item.description}`} onClick={()=>void settle(item)}><CheckCircle2/></Button>:null}<Button size="icon-sm" variant="outline" aria-label={`Editar ${item.description}`} onClick={()=>startEdit(item)}><Pencil/></Button><Button size="icon-sm" variant="destructive" aria-label={`Excluir ${item.description}`} onClick={()=>void remove(item)}><Trash2/></Button></div>}</TableCell>
         </TableRow>):<TableRow><TableCell colSpan={8} className="empty-cell">{loading?'Carregando lançamentos...':'Nenhum lançamento neste período.'}</TableCell></TableRow>}
       </TableBody></Table>
     </CardContent></Card>

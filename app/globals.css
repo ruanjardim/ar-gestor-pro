@@ -222,7 +222,7 @@ select { width:100%; min-height:42px; padding:0 12px; border:1px solid var(--inp
 .status-vencido,.status-permanently-blocked { border-color:#cf4558; background:#a9283e; color:#fff7f8; }
 .status-hoje,.status-grace,.status-today { border-color:#c89228; background:#8d6413; color:#fff8e2; }
 .status-proximo,.status-next { border-color:#826eca; background:#6550aa; color:#faf8ff; }
-.status-em.dia,.status-em-dia,.status-paid,.status-current { border-color:#2d9669; background:#176d49; color:#f5fff9; }
+.status-em.dia,.status-em-dia,.status-paid,.status-covered,.status-current { border-color:#2d9669; background:#176d49; color:#f5fff9; }
 .status-courtesy { border-color:#4c80be; background:#2f629d; color:#f6faff; }
 .status-exempt { border-color:#747d75; background:#535c55; color:#fbfffb; }
 .status-temporary-blocked { border-color:#ca742f; background:#9a4c18; color:#fff8f1; }
@@ -387,6 +387,26 @@ select { width:100%; min-height:42px; padding:0 12px; border:1px solid var(--inp
 .finance-account-status.scheduled,.finance-transaction-status.planned { color:#e7bd3a; background:#e7bd3a1d; }
 .finance-account-status.overdue { color:#ff8098; background:#ff5c7820; }
 .finance-transaction-status.realized { color:#33ce99; background:#21b77f1e; }
+.finance-transaction-status.cancelled { color:var(--muted-foreground); background:var(--muted); }
+
+.subscription-dialog { width:min(720px, calc(100vw - 32px)); max-width:min(720px, calc(100vw - 32px)); max-height:calc(100dvh - 32px); overflow-y:auto; }
+.subscription-summary { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+.subscription-summary > div { border:1px solid var(--border); background:var(--muted); border-radius:10px; padding:10px 12px; min-width:0; }
+.subscription-summary dt { color:var(--muted-foreground); font-size:.78rem; }
+.subscription-summary dd { margin:4px 0 0; font-weight:650; overflow-wrap:anywhere; }
+.subscription-reason { grid-column:1 / -1; }
+.subscription-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.subscription-back { justify-self:start; }
+.subscription-preview h3,.subscription-history strong { font-weight:650; }
+.subscription-preview .field-label { margin-top:10px; }
+.subscription-history { display:grid; gap:8px; margin:8px 0; }
+.subscription-history li { display:grid; gap:3px; padding:10px 12px; border:1px solid var(--border); border-radius:8px; overflow-wrap:anywhere; }
+.subscription-history li span { font-size:.85rem; color:var(--muted-foreground); }
+@media(max-width:560px) {
+  .subscription-summary { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .subscription-summary > div { padding:8px; }
+  .subscription-actions > button { flex:1 1 auto; white-space:normal; height:auto; min-height:36px; }
+}
 .reconcile-current { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:14px; border:1px solid var(--border); border-radius:10px; background:var(--muted); }
 .reconcile-current span { color:var(--muted-foreground); font-size:.8rem; }
 .reconcile-current strong { font-size:1.1rem; }

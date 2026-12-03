@@ -1,7 +1,8 @@
-import { and, eq, getTableColumns } from 'drizzle-orm';
-import { clientWhatsappSelection, getDb } from '@/db';
-import { clients, messageLogs, organizations, whatsappConnections } from '@/db/schema';
-import { isBillingReliefActive } from '@/lib/client-status';
+import { eq, getTableColumns } from 'drizzle-orm';
+import { clientWhatsappSelection, ensureSubscriptionBillingSchema, getDb } from '@/db';
+import { clients, organizations, whatsappConnections } from '@/db/schema';
+import { scheduledReminder } from '@/lib/subscription-billing';
+import { loadOrganizationBilling } from '@/lib/subscription-service';
 import { getOrganizationSettings, sendClientBillingMessage } from '@/lib/whatsapp';
 
 const weekdayNumbers: Record<string, string> = {
@@ -20,9 +21,6 @@ function saoPauloNow(date = new Date()) {
     weekday: weekdayNumbers[parts.weekday] || '1',
   };
 }
-
-const dayDifference = (dueDate: string, today: string) =>
-  Math.round((new Date(`${dueDate}T12:00:00Z`).getTime() - new Date(`${today}T12:00:00Z`).getTime()) / 86_400_000);
 
 const validTime = (value: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 
@@ -58,30 +56,25 @@ export async function runOrganizationAutomation(organizationId: number, ignoreTi
   const slot = activeSlot(values, current, ignoreTime);
   if (!slot) return { sent: 0, failed: 0, skipped: 0, reason: 'Fora dos horários configurados.' };
 
-  const daysBefore = Math.max(0, Math.min(30, Number(values.daysBefore || 1)));
-  const lateEnabled = values.sendLateMessages === 'true';
-  const lateFrequency = Math.max(1, Math.min(30, Number(values.lateFrequencyDays || 3)));
+  if (!await ensureSubscriptionBillingSchema()) return { sent: 0, failed: 0, skipped: 0, reason: 'Assinaturas indisponíveis para verificar a elegibilidade de cobrança.' };
   const scheduledFor = `${current.date}T${slot}`;
-  const rows = await db.select({ ...getTableColumns(clients), whatsapp: await clientWhatsappSelection() })
-    .from(clients).where(eq(clients.organizationId, organizationId));
+  const whatsapp = await clientWhatsappSelection();
+  const [rows, billing] = await Promise.all([
+    db.select({ ...getTableColumns(clients), whatsapp }).from(clients).where(eq(clients.organizationId, organizationId)),
+    loadOrganizationBilling(organizationId, current.date, db),
+  ]);
   let sent = 0;
   let failed = 0;
   let skipped = 0;
 
   for (const client of rows) {
-    const difference = dayDifference(client.dueDate, current.date);
-    let kind: 'due' | 'late' | null = difference === daysBefore ? 'due' : null;
-    if (!kind && lateEnabled && difference < 0 && (Math.abs(difference) - 1) % lateFrequency === 0) kind = 'late';
+    const kind = scheduledReminder(client, billing.periods.get(client.id) ?? [], current.date, values);
     if (!kind) continue;
-    if (isBillingReliefActive(client) || !(client.whatsapp || client.phone)) { skipped += 1; continue; }
-    const existing = await db.select({ id: messageLogs.id }).from(messageLogs).where(and(
-      eq(messageLogs.organizationId, organizationId), eq(messageLogs.clientId, client.id),
-      eq(messageLogs.kind, kind), eq(messageLogs.scheduledFor, scheduledFor),
-    )).limit(1);
-    if (existing.length) { skipped += 1; continue; }
+    if (!(client.whatsapp || client.phone)) { skipped += 1; continue; }
     try {
-      await sendClientBillingMessage(organizationId, client.id, kind, scheduledFor);
-      sent += 1;
+      const result = await sendClientBillingMessage(organizationId, client.id, kind, { scheduledFor, expectedDue: client.dueDate });
+      if (result.ok) sent += 1;
+      else skipped += 1;
     } catch {
       failed += 1;
     }

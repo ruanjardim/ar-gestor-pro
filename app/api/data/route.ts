@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { and, asc, eq, inArray, like, ne } from 'drizzle-orm';
 import {
   CustomerDuplicateLockTimeoutError,
@@ -6,14 +7,16 @@ import {
   ensureClientPhonesSchema,
   ensureCustomerDuplicateSchema,
   ensureFinancialPlanningSchema,
+  ensureSubscriptionBillingSchema,
   getDb,
   migrateLegacyClientDevices,
   migrateLegacyClientPhones,
   withCustomerDuplicateLock,
+  withClientBillingLock,
 } from '@/db';
-import { categories, clientDevices, clientPhones, clients, financialTransactions, notes, settings } from '@/db/schema';
+import { categories, clientDevices, clientPhones, clients, clientSubscriptions, financialTransactions, notes, settings, subscriptionEvents } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireUser, writeAudit, type SessionUser } from '@/lib/auth';
-import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
+import { addDaysToDateKey, isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { parseClientDevices } from '@/lib/client-device';
 import { parseClientPhones } from '@/lib/client-phone';
 import { isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBlockStatus } from '@/lib/client-status';
@@ -23,6 +26,13 @@ import {
 } from '@/lib/customer-duplicate-detection';
 import { CustomerDuplicateDetectionService } from '@/lib/customer-duplicate-detection-service';
 import { formatBrazilianPhone, isValidBrazilianPhone } from '@/lib/phone';
+import { chargeAllowed, coverageSummary, currentCoverage, cycleCharge, legacySubscription } from '@/lib/subscription-billing';
+import {
+  canManageSubscriptions, commitSubscription, loadClientBilling, loadOrganizationBilling, previewSubscription,
+  requireSubscriptionPermission, requireSubscriptionSchema, selectClient, subscriptionClientScope, subscriptionErrorResponse,
+  validSubscriptionId,
+} from '@/lib/subscription-service';
+import { SubscriptionError } from '@/lib/subscription-planning';
 
 export const dynamic = 'force-dynamic';
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -62,6 +72,16 @@ export async function GET(request: Request) {
     const phonesReady = await ensureClientPhonesSchema();
     if (devicesReady) await migrateLegacyClientDevices();
     if (phonesReady) await migrateLegacyClientPhones();
+    const today = saoPauloDateKey();
+    const billing = await (async () => {
+      if (!await ensureSubscriptionBillingSchema()) return null;
+      try {
+        return await loadOrganizationBilling(user.organizationId, today);
+      } catch {
+        console.error('[data] Clientes carregados sem as informações de assinatura.');
+        return null;
+      }
+    })();
     const [clientRows, categoryRows, noteRows, settingRows] = await Promise.all([
       db.select({
         id: clients.id, name: clients.name, phone: clients.phone, whatsapp,
@@ -125,11 +145,20 @@ export async function GET(request: Request) {
       phonesByClient.set(row.clientId, phones);
     }
     return json({
-      clients: clientRows.map((client) => ({
-        ...client,
-        phones: phonesByClient.get(client.id) ?? (client.phone ? [{ id: 0, label: 'Principal', phone: client.phone }] : []),
-        devices: devicesByClient.get(client.id) ?? [],
-      })),
+      clients: clientRows.map((client) => {
+        const subscription = billing?.settings.get(client.id);
+        const periods = billing?.periods.get(client.id) ?? [];
+        return {
+          ...client,
+          subscriptionManaged: Boolean(subscription),
+          cycle: subscription?.cycle ?? 'monthly',
+          cycleAmount: cycleCharge(client.amount, subscription),
+          coverage: coverageSummary(client, periods, today),
+          canSendCharge: billing !== null && chargeAllowed(client, periods, today),
+          phones: phonesByClient.get(client.id) ?? (client.phone ? [{ id: 0, label: 'Principal', phone: client.phone }] : []),
+          devices: devicesByClient.get(client.id) ?? [],
+        };
+      }),
       categories: categoryRows,
       notes: noteRows,
       settings: Object.fromEntries(settingRows.map((row) => [row.key.slice(row.key.indexOf(':') + 1), row.value])),
@@ -183,16 +212,19 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   if (!await ensureCustomerDuplicateSchema()) {
     return json({ error: 'A verificação de duplicidades está temporariamente indisponível. Tente salvar novamente em instantes.' }, 503);
   }
-
   const { organizationId } = user;
   return withCustomerDuplicateLock(organizationId, (db) => db.transaction(async (tx) => {
     const clientScope = and(eq(clients.id, clientId ?? 0), eq(clients.organizationId, organizationId));
     let whatsapp = requestedWhatsapp ?? '';
+    let previousAmount: number | undefined;
     if (clientId !== null) {
-      const [existing] = await tx.select({ whatsapp: clients.whatsapp }).from(clients)
+      const [existing] = await tx.select({ whatsapp: clients.whatsapp, dueDate: clients.dueDate, amount: clients.amount }).from(clients)
         .where(clientScope).limit(1).for('update');
       if (!existing) return json({ error: 'Cliente não encontrado.' }, 404);
       whatsapp = requestedWhatsapp ?? existing.whatsapp;
+      if (dueDate !== existing.dueDate) return json({ error: 'O vencimento deve ser alterado pela assinatura. Atualize os dados do cadastro antes de continuar.' }, 409);
+      if (amount !== existing.amount && !canManageSubscriptions(user)) return json({ error: 'Você não tem permissão para alterar o valor da assinatura.' }, 403);
+      previousAmount = existing.amount;
     }
     if (categoryId !== null) {
       const [category] = await tx.select({ id: categories.id }).from(categories)
@@ -268,9 +300,24 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
         clientId: savedId, decision: 'confirmed_distinct', detection, justification: resolution.justification,
       });
     }
+    if (previousAmount !== undefined && previousAmount !== amount) {
+      await writeAudit(user, 'subscription_price', 'client', savedId, `Valor mensal ${previousAmount.toFixed(2)} → ${amount.toFixed(2)}`, tx);
+    }
     await writeAudit(user, updating ? 'update_client' : 'create_client', 'client', savedId, `${name} · ${phones.length} telefone(s)`, tx);
     return json({ ok: true, id: savedId });
-  }));
+  }), clientId);
+}
+
+async function legacyRenewal(user: SessionUser, body: Record<string, unknown>) {
+  const clientId = validSubscriptionId(body.id);
+  requireSubscriptionPermission(user);
+  await requireSubscriptionSchema();
+  const values = { action: 'renew', expectedDueDate: body.dueDate };
+  const preview = await previewSubscription(user, clientId, values);
+  if (preview.pending.length) {
+    throw new SubscriptionError('Há cobranças planejadas para revisar. Use Receber e renovar na assinatura.', 409);
+  }
+  return json(await commitSubscription(user, clientId, { ...values, previewToken: preview.token, requestId: randomUUID() }));
 }
 
 export async function POST(request: Request) {
@@ -284,123 +331,94 @@ export async function POST(request: Request) {
     if (action === 'createClient' || action === 'updateClient') {
       return await saveClient(user, body, action === 'updateClient');
     } else if (action === 'deleteClient') {
-      const id = Number(body.id);
-      await db.delete(clients).where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId)));
-      await writeAudit(user, 'delete_client', 'client', id);
+      const id = validSubscriptionId(body.id);
+      await withClientBillingLock(user.organizationId, id, locked => locked.transaction(async tx => {
+        await tx.delete(clients).where(subscriptionClientScope(user.organizationId, id));
+        await writeAudit(user, 'delete_client', 'client', id, '', tx);
+      }));
     } else if (action === 'renewClient') {
-      const id = Number(body.id);
-      if (!Number.isInteger(id)) return json({ error: 'Cliente inválido.' }, 400);
-      const [existing] = await db.select({ id: clients.id, name: clients.name, amount: clients.amount, dueDate: clients.dueDate }).from(clients)
-        .where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId))).limit(1);
-      if (!existing) return json({ error: 'Cliente não encontrado.' }, 404);
-      if (!await ensureFinancialPlanningSchema()) return json({ error: 'Não foi possível preparar o lançamento financeiro agora. Tente novamente.' }, 503);
-      const date = new Date(existing.dueDate + 'T12:00:00');
-      if (Number.isNaN(date.getTime())) return json({ error: 'Vencimento do cliente inválido.' }, 400);
-      date.setMonth(date.getMonth() + 1);
-      const paidAt = new Date().toISOString();
-      const transactionDate = saoPauloDateKey();
-      await db.transaction(async (tx) => {
-        await tx.update(clients).set({
-          dueDate: date.toISOString().slice(0, 10),
-          blockStatus: 'active',
-          blockedAt: null,
-          lastPaidAt: paidAt,
-          billingStatus: 'normal',
-          billingReason: '',
-          billingStartedAt: null,
-          billingEndsAt: null,
-        })
-          .where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId)));
-        await tx.insert(financialTransactions).values({
-          organizationId: user.organizationId,
-          clientId: existing.id,
-          createdBy: user.id,
-          type: 'income',
-          category: 'Mensalidade de cliente',
-          description: `Recebimento de ${existing.name}`,
-          amount: existing.amount,
-          transactionDate,
-          status: 'realized',
-          settledDate: transactionDate,
-          source: 'client_payment',
-          createdAt: new Date().toISOString(),
-        });
-      });
-      await writeAudit(user, 'renew_client', 'client', id, date.toISOString().slice(0, 10));
+      return await legacyRenewal(user, body);
     } else if (action === 'setClientBlock') {
-      const id = Number(body.id);
+      const id = validSubscriptionId(body.id);
       const blockStatus = (typeof body.blockStatus === 'string' ? body.blockStatus : '') as ClientBlockStatus;
       const allowedStatuses: ClientBlockStatus[] = ['active', 'temporary_blocked', 'permanently_blocked'];
-      if (!Number.isInteger(id) || !allowedStatuses.includes(blockStatus)) {
+      if (!allowedStatuses.includes(blockStatus)) {
         return json({ error: 'Cliente ou tipo de bloqueio inválido.' }, 400);
       }
-      const [existing] = await db.select({
-        id: clients.id, name: clients.name, dueDate: clients.dueDate,
-        billingStatus: clients.billingStatus, billingEndsAt: clients.billingEndsAt,
-      }).from(clients)
-        .where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId))).limit(1);
-      if (!existing) return json({ error: 'Cliente não encontrado.' }, 404);
-      if (blockStatus !== 'active' && isBillingReliefActive(existing)) {
-        return json({ error: 'Clientes com cortesia ou isenção ativa não podem ser bloqueados.' }, 400);
-      }
-      if (blockStatus === 'permanently_blocked' && overdueDays(existing.dueDate) <= PAYMENT_GRACE_DAYS) {
-        return json({ error: `O bloqueio definitivo só fica disponível após os ${PAYMENT_GRACE_DAYS} dias de carência.` }, 400);
-      }
-      await db.update(clients).set({
-        blockStatus,
-        blockedAt: blockStatus === 'active' ? null : new Date().toISOString(),
-      }).where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId)));
-      const label = blockStatus === 'active' ? 'desbloqueado' : blockStatus === 'temporary_blocked' ? 'bloqueio temporário' : 'bloqueio definitivo';
-      await writeAudit(user, 'set_client_block', 'client', id, `${existing.name}: ${label}`);
+      await requireSubscriptionSchema();
+      await withClientBillingLock(user.organizationId, id, locked => locked.transaction(async tx => {
+        const existing = await selectClient(tx, user.organizationId, id, true);
+        if (!existing) throw new SubscriptionError('Cliente não encontrado.', 404);
+        const today = saoPauloDateKey();
+        const { periods } = await loadClientBilling(tx, user.organizationId, id, today);
+        if (blockStatus !== 'active' && (isBillingReliefActive(existing) || currentCoverage(periods, today))) {
+          throw new SubscriptionError('O acesso possui cobertura vigente e está protegido contra bloqueio.', 409);
+        }
+        if (blockStatus === 'permanently_blocked' && overdueDays(existing.dueDate) <= PAYMENT_GRACE_DAYS) {
+          throw new SubscriptionError(`O bloqueio definitivo só fica disponível após os ${PAYMENT_GRACE_DAYS} dias de carência.`);
+        }
+        await tx.update(clients).set({
+          blockStatus, blockedAt: blockStatus === 'active' ? null : new Date().toISOString(),
+        }).where(subscriptionClientScope(user.organizationId, id));
+        const label = blockStatus === 'active' ? 'desbloqueado' : blockStatus === 'temporary_blocked' ? 'bloqueio temporário' : 'bloqueio definitivo';
+        await writeAudit(user, 'set_client_block', 'client', id, `${existing.name}: ${label}`, tx);
+      }));
     } else if (action === 'setClientBillingRelief') {
-      const id = Number(body.id);
+      const id = validSubscriptionId(body.id);
+      requireSubscriptionPermission(user);
+      await requireSubscriptionSchema();
       const mode = typeof body.mode === 'string' ? body.mode : '';
       const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
       const endsAt = typeof body.endsAt === 'string' ? body.endsAt.trim() : '';
       const allowedModes = ['normal', 'courtesy', 'exempt_until', 'exempt_indefinite'];
-      if (!Number.isInteger(id) || !allowedModes.includes(mode)) {
+      if (!allowedModes.includes(mode)) {
         return json({ error: 'Cliente ou tipo de cortesia/isenção inválido.' }, 400);
       }
-      const [existing] = await db.select({ id: clients.id, name: clients.name, dueDate: clients.dueDate }).from(clients)
-        .where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId))).limit(1);
-      if (!existing) return json({ error: 'Cliente não encontrado.' }, 404);
-
-      if (mode === 'normal') {
-        const resumedDueDate = existing.dueDate < saoPauloDateKey() ? saoPauloDateKey() : existing.dueDate;
-        await db.update(clients).set({
-          dueDate: resumedDueDate,
-          billingStatus: 'normal', billingReason: '', billingStartedAt: null, billingEndsAt: null,
-          blockStatus: 'active', blockedAt: null,
-        }).where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId)));
-        await writeAudit(user, 'set_client_billing_relief', 'client', id, `${existing.name}: cobrança normal em ${resumedDueDate}`);
-      } else {
-        if (!reason || reason.length > 500) return json({ error: 'Informe o motivo da cortesia ou isenção (até 500 caracteres).' }, 400);
-        const startedAt = new Date().toISOString();
-        const billingStatus: 'courtesy' | 'exempt' = mode === 'courtesy' ? 'courtesy' : 'exempt';
-        let billingEndsAt: string | null = null;
-        let dueDate = existing.dueDate;
-
-        if (mode === 'courtesy') {
-          const nextDueDate = new Date(`${existing.dueDate}T12:00:00`);
-          if (Number.isNaN(nextDueDate.getTime())) return json({ error: 'Vencimento do cliente inválido.' }, 400);
-          nextDueDate.setMonth(nextDueDate.getMonth() + 1);
-          dueDate = nextDueDate.toISOString().slice(0, 10);
-          billingEndsAt = dueDate;
-        } else if (mode === 'exempt_until') {
-          if (!/^\d{4}-\d{2}-\d{2}$/.test(endsAt) || Number.isNaN(new Date(`${endsAt}T12:00:00`).getTime()) || endsAt < saoPauloDateKey()) {
-            return json({ error: 'Informe uma data final válida, igual ou posterior a hoje.' }, 400);
-          }
-          billingEndsAt = endsAt;
-          dueDate = endsAt;
-        }
-
-        await db.update(clients).set({
-          dueDate, billingStatus, billingReason: reason, billingStartedAt: startedAt, billingEndsAt,
-          blockStatus: 'active', blockedAt: null,
-        }).where(and(eq(clients.id, id), eq(clients.organizationId, user.organizationId)));
-        const period = mode === 'courtesy' ? `cortesia até ${billingEndsAt}` : mode === 'exempt_until' ? `isenção até ${billingEndsAt}` : 'isenção sem prazo';
-        await writeAudit(user, 'set_client_billing_relief', 'client', id, `${existing.name}: ${period} · ${reason}`);
+      if (!reason || reason.length > 500) throw new SubscriptionError('Informe o motivo da alteração (até 500 caracteres).');
+      const today = saoPauloDateKey();
+      if (mode === 'exempt_until' && (!isDateKey(endsAt) || endsAt < today)) {
+        throw new SubscriptionError('Informe uma data final válida, igual ou posterior a hoje.');
       }
+      if (mode === 'courtesy') {
+        const values = { action: 'credit', creditKind: 'courtesy', unit: 'months', quantity: 1, reason };
+        const preview = await previewSubscription(user, id, values);
+        if (preview.pending.length) throw new SubscriptionError('Revise as cobranças planejadas em Conceder cortesia na assinatura.', 409);
+        return json(await commitSubscription(user, id, { ...values, previewToken: preview.token, requestId: randomUUID() }));
+      }
+      await withClientBillingLock(user.organizationId, id, locked => locked.transaction(async tx => {
+        const existing = await selectClient(tx, user.organizationId, id, true);
+        if (!existing) throw new SubscriptionError('Cliente não encontrado.', 404);
+        const { settings: subscription, periods } = await loadClientBilling(tx, user.organizationId, id, today);
+        const protectedDue = periods.reduce((latest, period) => period.endsBefore > latest ? period.endsBefore : latest, existing.dueDate);
+        const isResuming = mode === 'normal';
+        const nextDue = isResuming && protectedDue < today ? today : protectedDue;
+        const endOfExemption = mode === 'exempt_until' ? addDaysToDateKey(endsAt, 1) : null;
+        const dueDate = endOfExemption && endOfExemption > nextDue ? endOfExemption : nextDue;
+        const values = {
+          dueDate, billingStatus: isResuming ? 'normal' : 'exempt', billingReason: isResuming ? '' : reason,
+          billingStartedAt: isResuming ? null : new Date().toISOString(),
+          billingEndsAt: mode === 'exempt_until' ? endsAt : null,
+          blockStatus: 'active', blockedAt: null,
+        };
+        await tx.update(clients).set(values).where(subscriptionClientScope(user.organizationId, id));
+        const previous = subscription ?? legacySubscription(existing.dueDate);
+        const updated = {
+          ...previous, revision: previous.revision + 1,
+          ...(dueDate !== existing.dueDate ? { anchorDay: Number(dueDate.slice(8, 10)) } : {}),
+        };
+        await tx.insert(clientSubscriptions).values({ clientId: id, organizationId: user.organizationId, ...updated })
+          .onDuplicateKeyUpdate({ set: updated });
+        const eventId = randomUUID();
+        await tx.insert(subscriptionEvents).values({
+          organizationId: user.organizationId, clientId: id, actorId: user.id, action: 'relief', reason,
+          requestId: eventId, requestHash: eventId, createdAt: new Date().toISOString(),
+          beforeState: JSON.stringify({ ...previous, dueDate: existing.dueDate, billingStatus: existing.billingStatus,
+            billingReason: existing.billingReason, billingEndsAt: existing.billingEndsAt, blockStatus: existing.blockStatus }),
+          afterState: JSON.stringify({ ...updated, ...values }),
+        });
+        await writeAudit(user, 'set_client_billing_relief', 'client', id,
+          `${existing.billingStatus} (${existing.billingEndsAt ?? 'sem prazo'}) → ${values.billingStatus} (${values.billingEndsAt ?? 'sem prazo'}). Vencimento ${existing.dueDate} → ${dueDate}. ${reason}`, tx);
+      }));
     } else if (action === 'createCategory') {
       const name = textValue(body.name).trim();
       if (!name) return json({ error: 'Informe o nome da categoria.' }, 400);
@@ -428,6 +446,8 @@ export async function POST(request: Request) {
         return json({ error: 'Configuração inválida.' }, 400);
       }
       const entries = Object.entries(body.values as Record<string, unknown>).slice(0, 40);
+      const billingSettings = new Set(['reminderDays', 'daysBefore', 'sendCount', 'sendTime1', 'sendTime2', 'sendTime3', 'weekdays', 'whatsappEnabled', 'sendLateMessages', 'lateFrequencyDays']);
+      if (entries.some(([key]) => billingSettings.has(key))) requireSubscriptionPermission(user);
       for (const [key, value] of entries) {
         if (!/^[a-zA-Z][a-zA-Z0-9]{0,49}$/.test(key)) continue;
         const scopedKey = `${user.organizationId}:${key}`;
@@ -442,6 +462,7 @@ export async function POST(request: Request) {
     return json({ ok: true });
   } catch (error) {
     if (error instanceof CustomerDuplicateLockTimeoutError) return json({ error: error.message }, 503);
-    return authErrorResponse(error) ?? json({ error: error instanceof Error ? error.message : 'Falha ao salvar.' }, 500);
+    return authErrorResponse(error) ?? subscriptionErrorResponse(error)
+      ?? json({ error: error instanceof Error ? error.message : 'Falha ao salvar.' }, 500);
   }
 }
