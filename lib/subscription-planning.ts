@@ -1,6 +1,6 @@
 import { addDaysToDateKey, addMonthsToDateKey, isDateKey } from './business-date.ts';
 import {
-  coverageBoundary, creditLabels, cycleCharge, cycleLabels, cycleMonths, legacyReliefActive,
+  advancePaymentDates, coverageBoundaries, creditLabels, cycleCharge, cycleLabels, cycleMonths, legacyReliefActive, MAX_ADVANCE_MONTHS,
   paymentMethods, periodConflicts, renewalAfter,
   type BillingClientState, type BillingCycle, type Coverage, type CreditKind, type PaymentMethod,
   type RegularCycle, type SubscriptionSettings,
@@ -22,6 +22,8 @@ export type BillingProposal = {
   nextDueDate: string;
   settings: SubscriptionSettings;
   coverage: Coverage | null;
+  accessExtension?: Coverage;
+  dateAdjustment?: { calculatedAccessUntil: string; calculatedDueDate: string; accessUntil: string; nextDueDate: string };
   receipt: { amount: number; paidOn: string; method: PaymentMethod | 'unspecified'; months: number } | null;
   reason: string;
 };
@@ -66,29 +68,39 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
     action: action as BillingOperation, previousDueDate: client.dueDate, nextDueDate: client.dueDate,
     settings: { ...settings, revision: settings.revision + 1 }, coverage: null, receipt: null, reason,
   };
-  const recordedBoundary = coverageBoundary(periods, today);
-  const legacyBoundary = legacyReliefActive(client, today) && client.billingEndsAt
-    ? addDaysToDateKey(client.billingEndsAt, 1) : today;
-  const protectedThrough = recordedBoundary > legacyBoundary ? recordedBoundary : legacyBoundary;
-  const appendAt = client.dueDate > protectedThrough ? client.dueDate : protectedThrough;
+  const { protectedThrough, appendAt } = coverageBoundaries(client, periods, today);
 
   if (action === 'advance') {
     const paidOn = date(body.paidOn, 'a data do pagamento');
     if (paidOn > today) throw new SubscriptionError('A data do pagamento não pode estar no futuro.');
-    const months = integer(body.months, 120, 'a quantidade de meses');
+    const months = integer(body.months, MAX_ADVANCE_MONTHS, 'a quantidade de meses');
     const method = input(body.method);
     if (!Object.hasOwn(paymentMethods, method)) throw new SubscriptionError('Selecione a forma de pagamento.');
     const startsOn = body.startMode === 'append' ? appendAt : date(body.startsOn, 'o início da cobertura');
-    if (startsOn > appendAt) throw new SubscriptionError(`O início deve ocorrer até ${appendAt} para evitar um intervalo de acesso sem cobertura.`);
-    const endsBefore = addMonthsToDateKey(startsOn, months);
-    if (body.accessUntil && date(body.accessUntil, 'o fim da cobertura') !== addDaysToDateKey(endsBefore, -1)) {
-      throw new SubscriptionError('O último dia de acesso deve corresponder à quantidade de meses informada.');
+    const mode = input(body.dateMode) || 'legacy';
+    if (mode !== 'automatic' && mode !== 'custom' && mode !== 'legacy') throw new SubscriptionError('Escolha entre datas automáticas ou personalizadas.');
+    const dates = advancePaymentDates(startsOn, months, appendAt, {
+      mode, protectedThrough,
+      accessUntil: body.accessUntil == null || (mode === 'legacy' && body.accessUntil === '') ? undefined : input(body.accessUntil),
+      nextDueDate: body.nextDueDate == null || (mode === 'legacy' && body.nextDueDate === '') ? undefined : input(body.nextDueDate),
+    });
+    if (!dates) throw new SubscriptionError('Não foi possível calcular a cobertura. Revise a data de início e a quantidade de meses.');
+    if (dates.startError) throw new SubscriptionError(dates.startError);
+    if (dates.accessError) throw new SubscriptionError(dates.accessError);
+    if (dates.dueError) throw new SubscriptionError(dates.dueError, mode === 'legacy' ? 409 : 400);
+    if (dates.paidEndsBefore < today) throw new SubscriptionError('O período antecipado precisa alcançar a data atual ou uma data futura.');
+    result.coverage = { startsOn, endsBefore: dates.paidEndsBefore, kind: 'paid' };
+    if (dates.accessEndsBefore > dates.paidEndsBefore) {
+      result.accessExtension = { startsOn: dates.paidEndsBefore, endsBefore: dates.accessEndsBefore, kind: 'extension' };
     }
-    if (endsBefore < today) throw new SubscriptionError('O período antecipado precisa alcançar a data atual ou uma data futura.');
-    result.coverage = { startsOn, endsBefore, kind: 'paid' };
+    if (mode === 'custom') {
+      result.dateAdjustment = {
+        calculatedAccessUntil: dates.paidUntil, calculatedDueDate: dates.calculatedDueDate,
+        accessUntil: dates.accessUntil, nextDueDate: dates.nextDueDate,
+      };
+    }
     result.receipt = { amount: monetaryValue(body.amount), paidOn, method: method as PaymentMethod, months };
-    const defaultDueDate = endsBefore > appendAt ? endsBefore : appendAt;
-    result.nextDueDate = body.nextDueDate ? date(body.nextDueDate, 'o próximo vencimento') : defaultDueDate;
+    result.nextDueDate = dates.nextDueDate;
     if (body.resumeCycle && body.resumeCycle !== 'keep') {
       const cycle = regularCycle(body.resumeCycle);
       Object.assign(result.settings, { cycle, nextRegularCycle: cycle });
@@ -143,11 +155,12 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
     throw new SubscriptionError('Ação de assinatura desconhecida.');
   }
 
-  if (result.coverage && periodConflicts(periods, result.coverage.startsOn, result.coverage.endsBefore)) {
+  const coverageEnd = result.accessExtension?.endsBefore ?? result.coverage?.endsBefore;
+  if (result.coverage && coverageEnd && periodConflicts(periods, result.coverage.startsOn, coverageEnd)) {
     throw new SubscriptionError('O período já tem cobertura registrada. Adicione o novo período ao final da cobertura existente.', 409);
   }
   if (result.nextDueDate !== client.dueDate || result.coverage || result.settings.cycle === 'custom') {
-    const boundary = result.coverage && result.coverage.endsBefore > protectedThrough ? result.coverage.endsBefore : protectedThrough;
+    const boundary = coverageEnd && coverageEnd > protectedThrough ? coverageEnd : protectedThrough;
     if (result.nextDueDate < boundary && (action !== 'renew' || periods.some(period => period.endsBefore > result.nextDueDate))) {
       throw new SubscriptionError(`O vencimento precisa ser em ${boundary} ou depois para respeitar a cobertura vigente.`, 409);
     }

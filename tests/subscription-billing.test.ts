@@ -3,7 +3,7 @@ import test from 'node:test';
 import { addMonthsToDateKey, isDateKey } from '../lib/business-date.ts';
 import { clientDisplayStatus } from '../lib/client-status.ts';
 import {
-  chargeAllowed, coverageSummary, cycleCharge, legacySubscription, reminderDays, renewalAfter, scheduledReminder,
+  advancePaymentDates, chargeAllowed, coverageSummary, cycleCharge, legacySubscription, reminderDays, renewalAfter, scheduledReminder,
   type BillingClientState, type Coverage,
 } from '../lib/subscription-billing.ts';
 import { planBillingOperation } from '../lib/subscription-planning.ts';
@@ -40,6 +40,66 @@ void test('registra seis meses com última data inclusiva e vencimento no dia se
   assert.equal(result.nextDueDate, '2027-06-02');
   assert.equal(result.settings.cycle, 'monthly');
   assert.equal(coverageSummary(client, [result.coverage!], today).paidUntil, '2027-06-01');
+});
+
+void test('preenche o último dia de acesso e o vencimento do exemplo de cinco meses', () => {
+  const dates = advancePaymentDates(today, 5, today);
+  assert.ok(dates);
+  assert.equal(dates.accessUntil, '2027-05-01');
+  assert.equal(dates.nextDueDate, '2027-05-02');
+  assert.equal(dates.accessError, null);
+  assert.equal(dates.dueError, null);
+  const planned = planBillingOperation(client, monthly, [], today, {
+    ...advance, months: 5, dateMode: 'automatic', accessUntil: dates.accessUntil, nextDueDate: dates.nextDueDate,
+  });
+  assert.equal(planned.coverage?.endsBefore, dates.paidEndsBefore);
+  assert.equal(planned.nextDueDate, dates.nextDueDate);
+});
+
+void test('calcula o último dia de acesso para meses de 28, 29, 30 e 31 dias', () => {
+  for (const [start, accessUntil, nextDueDate] of [
+    ['2027-01-31', '2027-02-27', '2027-02-28'],
+    ['2028-01-31', '2028-02-28', '2028-02-29'],
+    ['2027-03-31', '2027-04-29', '2027-04-30'],
+    ['2027-07-31', '2027-08-30', '2027-08-31'],
+  ]) {
+    const dates = advancePaymentDates(start, 1, start);
+    assert.ok(dates);
+    assert.equal(dates.accessUntil, accessUntil);
+    assert.equal(dates.nextDueDate, nextDueDate);
+  }
+  assert.equal(advancePaymentDates('2027-02-29', 1, today), null);
+  assert.equal(advancePaymentDates(today, 0, today), null);
+});
+
+void test('informa as datas esperadas quando os campos automáticos divergem', () => {
+  const automatic = { ...advance, dateMode: 'automatic', months: 5, accessUntil: '2027-05-01', nextDueDate: '2027-05-02' };
+  assert.throws(() => planBillingOperation(client, monthly, [], today,
+    { ...automatic, accessUntil: '2027-04-30' }), /esperado é 01\/05\/2027/);
+  assert.throws(() => planBillingOperation(client, monthly, [], today,
+    { ...automatic, nextDueDate: '2027-05-03' }), /esperado é 02\/05\/2027/);
+});
+
+void test('personaliza o acesso com crédito separado e mantém a primeira data segura para cobrança', () => {
+  const customized = {
+    ...advance, dateMode: 'custom', months: 5, accessUntil: '2027-05-05', nextDueDate: '2027-05-08',
+  };
+  const proposal = planBillingOperation(client, monthly, [], today, customized);
+  assert.deepEqual(proposal.coverage, { startsOn: today, endsBefore: '2027-05-02', kind: 'paid' });
+  assert.deepEqual(proposal.accessExtension, { startsOn: '2027-05-02', endsBefore: '2027-05-06', kind: 'extension' });
+  assert.equal(proposal.nextDueDate, '2027-05-08');
+  assert.equal(proposal.receipt?.amount, 180);
+  assert.equal(proposal.dateAdjustment?.calculatedDueDate, '2027-05-02');
+  const recalculated = advancePaymentDates(today, 5, today, { mode: 'custom', accessUntil: '2027-05-05' });
+  assert.equal(recalculated?.nextDueDate, '2027-05-06');
+  assert.throws(() => planBillingOperation(client, monthly, [], today,
+    { ...customized, accessUntil: '2027-04-30' }), /01\/05\/2027/);
+  assert.throws(() => planBillingOperation(client, monthly, [], today,
+    { ...customized, nextDueDate: '2027-05-05' }), /06\/05\/2027/);
+  const existingDue = { ...client, dueDate: '2027-05-15' };
+  assert.equal(advancePaymentDates(today, 5, existingDue.dueDate)?.nextDueDate, existingDue.dueDate);
+  assert.throws(() => planBillingOperation(existingDue, monthly, [], today,
+    customized), /15\/05\/2027/);
 });
 
 void test('soma parcelas antecipadas consecutivas sem perder dias', () => {

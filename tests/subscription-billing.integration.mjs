@@ -59,11 +59,14 @@ async function seedLegacy(conn) {
     await conn.execute('INSERT INTO clients (id,organization_id,name,phone,observation,due_date,amount,block_status) VALUES (?,?,?,?,?,?,?,?)',
       [id, id === 201 ? 12 : 11, `Cadastro de teste ${id}`, id === 105 ? '21955550105' : '', '', today, 30, id === 101 ? 'permanently_blocked' : 'active']);
   }
-  for (const [id, clientId, amount, status] of [[1001, 101, 30, 'planned'], [1002, 104, 75, 'realized'], [1003, 106, 30, 'planned']]) {
+  for (const [id, clientId, amount, status, transactionDate] of [
+    [1001, 101, 30, 'planned', today], [1002, 104, 75, 'realized', today], [1003, 106, 30, 'planned', today],
+    [1004, 104, 30, 'planned', addDaysToDateKey(addMonthsToDateKey(today, 1), 1)],
+  ]) {
     await conn.execute(`INSERT INTO financial_transactions
       (id,organization_id,client_id,created_by,type,category,description,amount,transaction_date,status,settled_date,source,created_at)
       VALUES (?,11,?,11,'income','Mensalidade de cliente',?,?,?,?,?,'manual',?)`,
-    [id, clientId, `Movimentação de teste ${id}`, amount, today, status, status === 'realized' ? today : null, now]);
+    [id, clientId, `Movimentação de teste ${id}`, amount, transactionDate, status, status === 'realized' ? transactionDate : null, now]);
   }
 }
 
@@ -162,12 +165,16 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
 
     const first = { clientId: 101, action: 'advance', amount: '180.00', paidOn: today, method: 'pix', months: '6',
       startMode: 'date', startsOn: today, reason: 'Pagamento de seis meses' };
-    const firstPlan = await preview(first);
     const sixMonths = addMonthsToDateKey(today, 6);
+    const automatic = { ...first, dateMode: 'automatic', accessUntil: addDaysToDateKey(sixMonths, -1), nextDueDate: sixMonths };
+    const firstPlan = await preview(automatic);
     assert.equal(firstPlan.proposal.nextDueDate, sixMonths);
     assert.deepEqual(firstPlan.pending.map(row => row.id), [1001]);
-    assert.equal((await withOwner(route, confirmation(first, firstPlan))).status, 409);
-    const firstCommit = confirmation(first, firstPlan, { chargeDecisions: { 1001: 'cancel' } });
+    const wrongDates = await withOwner(route, { ...automatic, stage: 'preview', nextDueDate: addDaysToDateKey(sixMonths, 1) });
+    assert.equal(wrongDates.status, 400);
+    assert.match(wrongDates.body.error, /próximo vencimento esperado/);
+    assert.equal((await withOwner(route, confirmation(automatic, firstPlan))).status, 409);
+    const firstCommit = confirmation(automatic, firstPlan, { chargeDecisions: { 1001: 'cancel' } });
     const concurrent = await Promise.all(Array.from({ length: 8 }, () => withOwner(route, firstCommit)));
     assert.deepEqual(concurrent.map(result => result.status), Array(8).fill(200), JSON.stringify(concurrent));
     assert.equal(concurrent.filter(result => result.body.repeated === false).length, 1);
@@ -212,8 +219,29 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     await commit({ clientId: 107, action: 'renew', expectedDueDate: today });
     assert.equal((await readClient(107)).dueDate, addMonthsToDateKey(today, 12));
     assert.equal((await readClient(107)).receipts[0].amount, 360);
-    await commit({ ...first, clientId: 104, amount: '75', months: 1 }, { existingReceiptId: 1002 });
-    assert.equal((await readClient(104)).receipts.length, 1);
+    const paidEnd = addMonthsToDateKey(today, 1);
+    const customAccessUntil = addDaysToDateKey(paidEnd, 3);
+    const customDueDate = addDaysToDateKey(customAccessUntil, 2);
+    const customized = { ...first, clientId: 104, amount: '75', months: 1,
+      dateMode: 'custom', accessUntil: customAccessUntil, nextDueDate: customDueDate };
+    const customPlan = await preview(customized);
+    assert.deepEqual(customPlan.pending.map(row => row.id), [1004]);
+    assert.equal(customPlan.proposal.coverage.endsBefore, paidEnd);
+    assert.equal(customPlan.proposal.accessExtension.endsBefore, addDaysToDateKey(customAccessUntil, 1));
+    const customCommit = confirmation(customized, customPlan, { existingReceiptId: 1002, chargeDecisions: { 1004: 'cancel' } });
+    const [confirmed, repeated] = await Promise.all([withOwner(route, customCommit), withOwner(route, customCommit)]);
+    assert.deepEqual([confirmed.status, repeated.status], [200, 200], JSON.stringify([confirmed.body, repeated.body]));
+    assert.equal([confirmed, repeated].filter(result => result.body.repeated).length, 1);
+    const customizedClient = await readClient(104);
+    assert.equal(customizedClient.receipts.filter(row => row.status === 'realized').length, 1);
+    assert.equal(customizedClient.receipts.find(row => row.id === 1004).status, 'cancelled');
+    assert.equal(customizedClient.paidUntil, addDaysToDateKey(paidEnd, -1));
+    assert.equal(customizedClient.accessUntil, customAccessUntil);
+    assert.equal(customizedClient.dueDate, customDueDate);
+    assert.equal(customizedClient.events.filter(row => row.coverageKind === 'extension').length, 1);
+    const [extension] = customizedClient.events.filter(row => row.coverageKind === 'extension');
+    assert.equal(extension.financialTransactionId, null);
+    assert.equal(extension.afterState.advanceEventId, confirmed.body.eventId);
     const rescheduled = addDaysToDateKey(today, 12);
     await commit({ clientId: 106, action: 'due', nextDueDate: rescheduled, reason: 'Alteração administrativa' }, { chargeDecisions: { 1003: 'move' } });
     const due = await readClient(106);
@@ -223,6 +251,7 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.equal(due.receipts[0].transactionDate, rescheduled);
     assert.equal(due.lastPaidAt, null);
     t.diagnostic('Cortesia sem receita, ciclos semestral e anual, vínculo com recebimento existente e reagendamento confirmados.');
+    t.diagnostic('Datas conferidas na API. A prorrogação manual revisou a cobrança planejada e registrou um único crédito sem receita.');
 
     await configureMock(conn);
     const runs = await Promise.all(Array.from({ length: 3 }, () => withOwner('/api/whatsapp', { action: 'runAutomationNow' })));

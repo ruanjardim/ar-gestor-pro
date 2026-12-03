@@ -14,6 +14,7 @@ export const creditLabels = {
 export type CreditKind = keyof typeof creditLabels;
 export const paymentMethods = { pix: 'PIX', cash: 'Dinheiro', card: 'Cartão', transfer: 'Transferência', other: 'Outro' } as const;
 export type PaymentMethod = keyof typeof paymentMethods;
+export const MAX_ADVANCE_MONTHS = 120;
 
 export type BillingClientState = {
   dueDate: string;
@@ -61,8 +62,53 @@ export function currentCoverage(periods: readonly Coverage[], today: string) {
   return periods.find(period => period.startsOn <= today && today < period.endsBefore);
 }
 
-export function coverageBoundary(periods: readonly Coverage[], today: string) {
-  return periods.reduce((last, period) => period.endsBefore > last ? period.endsBefore : last, today);
+export function coverageBoundaries(client: BillingClientState, periods: readonly Coverage[], today: string) {
+  const recordedBoundary = periods.reduce((last, period) => period.endsBefore > last ? period.endsBefore : last, today);
+  const legacyBoundary = legacyReliefActive(client, today) && client.billingEndsAt
+    ? addDaysToDateKey(client.billingEndsAt, 1) : today;
+  const protectedThrough = recordedBoundary > legacyBoundary ? recordedBoundary : legacyBoundary;
+  return { protectedThrough, appendAt: client.dueDate > protectedThrough ? client.dueDate : protectedThrough };
+}
+
+const dateBr = (value: string) => value.split('-').reverse().join('/');
+
+export function advancePaymentDates(
+  startsOn: string, months: number, appendAt: string,
+  options?: { mode: 'automatic' | 'custom' | 'legacy'; accessUntil?: string; nextDueDate?: string; protectedThrough?: string },
+) {
+  if (!isDateKey(startsOn) || !isDateKey(appendAt) || !Number.isInteger(months) || months < 1 || months > MAX_ADVANCE_MONTHS) return null;
+  const paidEndsBefore = addMonthsToDateKey(startsOn, months);
+  if (!isDateKey(paidEndsBefore)) return null;
+
+  const paidUntil = addDaysToDateKey(paidEndsBefore, -1);
+  const startError = startsOn > appendAt
+    ? `O início da cobertura precisa ser em ${dateBr(appendAt)} ou antes para evitar um intervalo sem cobertura.`
+    : null;
+  const calculatedDueDate = paidEndsBefore > appendAt ? paidEndsBefore : appendAt;
+  const mode = options?.mode ?? 'automatic';
+  const accessUntil = options?.accessUntil ?? paidUntil;
+  const accessEndsBefore = isDateKey(accessUntil) ? addDaysToDateKey(accessUntil, 1) : '';
+  const accessInvalid = !isDateKey(accessEndsBefore) || (mode === 'custom' ? accessUntil < paidUntil : accessUntil !== paidUntil);
+  const accessError = accessInvalid
+    ? `Para a quantidade de meses informada, o último dia de acesso esperado é ${dateBr(paidUntil)}.${mode === 'custom' ? ' Informe essa data ou uma posterior válida.' : ''}`
+    : null;
+
+  const effectiveEnd = accessError ? paidEndsBefore : accessEndsBefore;
+  const suggestedDueDate = effectiveEnd > appendAt ? effectiveEnd : appendAt;
+  const floor = mode === 'legacy' && options?.protectedThrough ? options.protectedThrough : appendAt;
+  const minDueDate = effectiveEnd > floor ? effectiveEnd : floor;
+  const nextDueDate = options?.nextDueDate ?? suggestedDueDate;
+  let dueError: string | null = null;
+  if (mode === 'automatic' && nextDueDate !== calculatedDueDate) {
+    dueError = `O próximo vencimento esperado é ${dateBr(calculatedDueDate)}.`;
+  } else if (!isDateKey(nextDueDate) || nextDueDate < minDueDate) {
+    dueError = `O próximo vencimento precisa ser em ${dateBr(minDueDate)} ou depois para respeitar a cobertura vigente.`;
+  }
+
+  return {
+    paidUntil, paidEndsBefore, accessUntil, accessEndsBefore: effectiveEnd, nextDueDate,
+    calculatedDueDate, suggestedDueDate, startError, accessError, dueError,
+  };
 }
 
 export function coverageSummary(client: BillingClientState, periods: readonly Coverage[], today: string) {

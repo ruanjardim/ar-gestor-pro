@@ -5,7 +5,7 @@ import { clients, clientSubscriptions, financialTransactions, subscriptionEvents
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { saoPauloDateKey } from '@/lib/business-date';
 import {
-  coverageSummary, cycleCharge, legacySubscription, type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
+  coverageBoundaries, coverageSummary, cycleCharge, legacySubscription, type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
 } from '@/lib/subscription-billing';
 import { planBillingOperation, SubscriptionError, type BillingProposal } from '@/lib/subscription-planning';
 
@@ -96,6 +96,7 @@ function displayData(client: ClientRow, settings: SubscriptionSettings, periods:
     clientId: client.id, name: client.name, dueDate: client.dueDate, monthlyAmount: client.amount,
     cycleAmount: cycleCharge(client.amount, settings), lastPaidAt: client.lastPaidAt,
     blockStatus: client.blockStatus, billingStatus: client.billingStatus, billingEndsAt: client.billingEndsAt,
+    advanceStartsOn: coverageBoundaries(client, periods, today).appendAt,
     ...settings, ...coverageSummary(client, periods, today),
   };
 }
@@ -166,8 +167,8 @@ function presentTransaction(row: TransactionRow): PendingCharge {
 }
 
 function wouldAffect(row: TransactionRow, proposal: BillingProposal) {
-  const { coverage, previousDueDate, nextDueDate } = proposal;
-  return !!(coverage && row.transactionDate >= coverage.startsOn && row.transactionDate < coverage.endsBefore)
+  const { coverage, accessExtension, previousDueDate, nextDueDate } = proposal;
+  return !!(coverage && row.transactionDate >= coverage.startsOn && row.transactionDate < (accessExtension?.endsBefore ?? coverage.endsBefore))
     || (nextDueDate !== previousDueDate && row.transactionDate === previousDueDate);
 }
 
@@ -298,8 +299,9 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
 
     const lastPaidAt = proposal.receipt
       ? (proposal.receipt.paidOn === today ? now : `${proposal.receipt.paidOn}T15:00:00.000Z`) : null;
-    const { coverage } = proposal;
-    const reactivate = proposal.action === 'renew' || !!(coverage && coverage.startsOn <= today && today < coverage.endsBefore);
+    const { coverage, accessExtension, dateAdjustment } = proposal;
+    const reactivate = proposal.action === 'renew'
+      || !!(coverage && coverage.startsOn <= today && today < (accessExtension?.endsBefore ?? coverage.endsBefore));
     const clientChanges = {
       dueDate: proposal.nextDueDate,
       ...(lastPaidAt && (!client.lastPaidAt || lastPaidAt > client.lastPaidAt) ? { lastPaidAt } : {}),
@@ -316,10 +318,21 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
       afterState: JSON.stringify({
         ...proposal.settings, ...clientChanges, lastPaidAt: clientChanges.lastPaidAt ?? client.lastPaidAt,
         receipt: proposal.receipt, linkedReceipt: Boolean(existingReceiptId),
+        ...(dateAdjustment ? { dateAdjustment } : {}),
         pending: pending.map(row => ({ ...row, decision: decisions.get(row.id),
           newDate: decisions.get(row.id) === 'move' ? proposal.nextDueDate : row.transactionDate })),
       }),
     }).$returningId();
+    if (accessExtension) {
+      await tx.insert(subscriptionEvents).values({
+        organizationId, clientId, actorId: user.id, action: 'credit',
+        reason: proposal.reason || 'Extensão de acesso na personalização do pagamento antecipado',
+        startsOn: accessExtension.startsOn, endsBefore: accessExtension.endsBefore, coverageKind: accessExtension.kind,
+        requestId: randomUUID(), requestHash, createdAt: now,
+        beforeState: JSON.stringify({ paidUntil: dateAdjustment?.calculatedAccessUntil }),
+        afterState: JSON.stringify({ coverage: accessExtension, advanceEventId: event.id }),
+      });
+    }
     await writeAudit(user, `subscription_${proposal.action}`, 'client', clientId,
       `Vencimento ${client.dueDate} → ${proposal.nextDueDate}. ${proposal.reason}`, tx);
     return { ok: true, eventId: event.id, repeated: false };

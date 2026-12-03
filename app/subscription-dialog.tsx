@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { clientDisplayStatus } from '@/lib/client-status';
-import { creditLabels, cycleLabels, cycleMonths, paymentMethods, type BillingCycle, type CreditKind } from '@/lib/subscription-billing';
+import { advancePaymentDates, creditLabels, cycleLabels, cycleMonths, MAX_ADVANCE_MONTHS, paymentMethods, type BillingCycle, type CreditKind } from '@/lib/subscription-billing';
 import type { BillingOperation } from '@/lib/subscription-planning';
 import type { BillingPreview, subscriptionDetails } from '@/lib/subscription-service';
 
@@ -87,10 +87,25 @@ function OperationForm({ action, details, busy, onPreview }: {
 }) {
   const [cycle, setCycle] = useState(details.cycle);
   const [startMode, setStartMode] = useState(details.accessUntil || details.dueDate > saoPauloDateKey() ? 'append' : 'date');
+  const [startDate, setStartDate] = useState(saoPauloDateKey);
+  const [months, setMonths] = useState('6');
+  const [manualDates, setManualDates] = useState(false);
+  const [customAccessDate, setCustomAccessDate] = useState<string | null>(null);
+  const [customDueDate, setCustomDueDate] = useState<string | null>(null);
   const [unit, setUnit] = useState('days');
   const today = saoPauloDateKey();
+  const advanceStart = startMode === 'append' ? details.advanceStartsOn : startDate;
+  const dateMode = manualDates ? 'custom' : 'automatic';
+  const dates = action === 'advance' ? advancePaymentDates(advanceStart, Number(months), details.advanceStartsOn, {
+    mode: dateMode,
+    accessUntil: manualDates ? customAccessDate ?? undefined : undefined,
+    nextDueDate: manualDates ? customDueDate ?? undefined : undefined,
+  }) : null;
+  const advanceDatesInvalid = action === 'advance' && (!dates || dates.startError || dates.accessError || dates.dueError);
+  const resetCustomDates = () => { setCustomAccessDate(null); setCustomDueDate(null); };
   const submit = (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (advanceDatesInvalid) return;
     onPreview(Object.fromEntries(new FormData(event.currentTarget)));
   };
   return <form className="stack-form" onSubmit={submit}>
@@ -102,13 +117,41 @@ function OperationForm({ action, details, busy, onPreview }: {
         <Field label="Forma de pagamento"><select name="method" defaultValue="pix">
           {Object.entries(paymentMethods).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select></Field>
-        <Field label="Meses contratados"><Input name="months" type="number" min="1" max="120" defaultValue="6" required /></Field>
-        <Field label="Início da cobertura"><select name="startMode" value={startMode} onChange={event => setStartMode(event.target.value)}>
+        <Field label="Meses contratados"><Input name="months" type="number" min="1" max={MAX_ADVANCE_MONTHS} value={months} required
+          onChange={event => { setMonths(event.target.value); resetCustomDates(); }} /></Field>
+        <Field label="Início da cobertura"><select name="startMode" value={startMode} onChange={event => { setStartMode(event.target.value); resetCustomDates(); }}>
           <option value="append">Adicionar ao final da cobertura</option><option value="date">Informar uma data</option>
         </select></Field>
-        {startMode === 'date' && <Field label="Data de início"><Input name="startsOn" type="date" defaultValue={today} required /></Field>}
-        <Field label="Último dia de acesso (opcional)"><Input name="accessUntil" type="date" /><small>Se vazio, calculado pelos meses contratados.</small></Field>
-        <Field label="Próximo vencimento (opcional)"><Input name="nextDueDate" type="date" /><small>Se vazio, calculado na prévia.</small></Field>
+        <Field label="Data de início"><Input name="startsOn" type="date" value={advanceStart} readOnly={startMode === 'append'} required
+          aria-invalid={Boolean(dates?.startError)} aria-describedby={dates?.startError ? 'advance-start-error' : undefined}
+          onChange={event => { setStartDate(event.target.value); resetCustomDates(); }} />
+          {dates?.startError && <small id="advance-start-error" className="text-destructive" aria-live="polite">{dates.startError}</small>}
+        </Field>
+      </div>
+      <input name="dateMode" type="hidden" value={dateMode} />
+      <label className="toggle-row" htmlFor="advance-manual-dates">
+        <input id="advance-manual-dates" type="checkbox" checked={manualDates} onChange={event => { setManualDates(event.target.checked); resetCustomDates(); }} />
+        <span>Personalizar datas</span>
+      </label>
+      <div className="client-form-grid">
+        <Field label="Último dia de acesso">
+          <Input name="accessUntil" type="date" value={dates?.accessUntil ?? ''} readOnly={!manualDates}
+            className={!manualDates ? 'bg-muted text-muted-foreground' : undefined} aria-invalid={Boolean(dates?.accessError)}
+            aria-describedby={dates?.accessError ? 'advance-access-error' : undefined}
+            onChange={event => setCustomAccessDate(event.target.value)} />
+          {dates?.accessError && <small id="advance-access-error" className="text-destructive" aria-live="polite">{dates.accessError}</small>}
+        </Field>
+        <Field label="Próximo vencimento">
+          <Input name="nextDueDate" type="date" value={dates?.nextDueDate ?? ''} readOnly={!manualDates}
+            className={!manualDates ? 'bg-muted text-muted-foreground' : undefined} aria-invalid={Boolean(dates?.dueError)}
+            aria-describedby={dates?.dueError ? 'advance-due-error' : undefined}
+            onChange={event => setCustomDueDate(event.target.value)} />
+          {dates?.dueError && <small id="advance-due-error" className="text-destructive" aria-live="polite">{dates.dueError}</small>}
+        </Field>
+      </div>
+      {!dates && <small className="text-destructive" aria-live="polite">Informe uma data de início válida e de 1 a {MAX_ADVANCE_MONTHS} meses para calcular as datas.</small>}
+      {manualDates && <small className="text-muted-foreground">Dias extras de acesso são registrados como prorrogação sem cobrança.</small>}
+      <div className="client-form-grid">
         <Field label="Ciclo após a cobertura paga"><select name="resumeCycle" defaultValue="keep">
           <option value="keep">Manter {cycleLabels[details.cycle].toLocaleLowerCase('pt-BR')}</option><CycleOptions />
         </select></Field>
@@ -135,7 +178,7 @@ function OperationForm({ action, details, busy, onPreview }: {
         : <Field label={unit === 'days' ? 'Quantidade de dias' : 'Quantidade de meses'}><Input key={unit} name="quantity" type="number" min="1" max={unit === 'days' ? 3650 : 120} defaultValue={unit === 'days' ? '7' : '1'} required /></Field>}
     </div>}
     {action !== 'advance' && action !== 'renew' && <Field label="Motivo da alteração"><Textarea name="reason" rows={3} maxLength={1000} required /></Field>}
-    <Button type="submit" disabled={busy}>{busy ? 'Calculando…' : 'Ver prévia'}</Button>
+    <Button type="submit" disabled={busy || Boolean(advanceDatesInvalid)}>{busy ? 'Calculando…' : 'Ver prévia'}</Button>
   </form>;
 }
 
@@ -144,7 +187,8 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
   onDecision: (id: number, value: string) => void; onReceipt: (value: string) => void; onCancel: () => void; onConfirm: () => void;
 }) {
   const { proposal, current, pending, matchingReceipts, nextCycleAmount } = prepared.preview;
-  const [coverageStarts, coverageEnds] = [proposal.coverage?.startsOn, proposal.coverage?.endsBefore];
+  const coverageStarts = proposal.coverage?.startsOn;
+  const coverageEnds = proposal.accessExtension?.endsBefore ?? proposal.coverage?.endsBefore;
   const lastAccessDay = coverageEnds ? addDaysToDateKey(coverageEnds, -1) : null;
   return <section className="stack-form subscription-preview" aria-label="Prévia da alteração">
     <dl className="subscription-summary">
@@ -159,6 +203,7 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
         : proposal.receipt ? `Recebimento de ${currency.format(proposal.receipt.amount)} em ${formatDate(proposal.receipt.paidOn)}` : 'Sem lançamento de receita'}</dd></div>
       {coverageStarts && <div><dt>Início da cobertura</dt><dd>{formatDate(coverageStarts)}</dd></div>}
       {lastAccessDay && <div><dt>Último dia da nova cobertura</dt><dd>{formatDate(lastAccessDay)}</dd></div>}
+      {proposal.accessExtension && <div><dt>Prorrogação sem cobrança a partir de</dt><dd>{formatDate(proposal.accessExtension.startsOn)}</dd></div>}
       {proposal.reason && <div className="subscription-reason"><dt>Motivo ou observação</dt><dd>{proposal.reason}</dd></div>}
     </dl>
     <section aria-label="Cobranças planejadas">
