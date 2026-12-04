@@ -4,6 +4,7 @@ import {
   AlarmClock,
   CalendarDays,
   CheckCircle2,
+  ChevronRight,
   CircleDollarSign,
   Gift,
   MessageCircle,
@@ -14,7 +15,7 @@ import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
-import { type DashboardBuckets, sumClientAmounts } from '@/lib/dashboard-metrics';
+import { dashboardFilterLabels, type DashboardBuckets, type DashboardFilter, sumClientAmounts } from '@/lib/dashboard-metrics';
 import { firstName } from '@/lib/user-name';
 
 type DashboardClient = {
@@ -30,6 +31,7 @@ type DashboardOverviewProps = {
   organizationName: string;
   clients: DashboardClient[];
   counts: DashboardBuckets<DashboardClient>;
+  onOpenClients: (filter: DashboardFilter) => void;
   onNewClient: () => void;
   onOpenDue: () => void;
   onOpenWhatsApp: () => void;
@@ -46,27 +48,29 @@ const displayDate = (value: string) => new Intl.DateTimeFormat('pt-BR', {
 }).format(new Date(`${value}T12:00:00`));
 
 const chartConfig = {
-  total: { label: 'Clientes', color: '#1687e8' },
+  total: { label: 'Clientes', color: 'var(--chart-primary)' },
 } satisfies ChartConfig;
+
+const metrics = [
+  { filter: 'all', Icon: Users, tone: 'brand' },
+  { filter: 'late', Icon: AlarmClock, tone: 'danger' },
+  { filter: 'today', Icon: CalendarDays, tone: 'warning' },
+  { filter: 'next', Icon: CircleDollarSign, tone: 'upcoming' },
+  { filter: 'ok', Icon: CheckCircle2, tone: 'success' },
+  { filter: 'relief', Icon: Gift, tone: 'benefit' },
+] as const satisfies ReadonlyArray<{ filter: DashboardFilter; Icon: typeof Users; tone: string }>;
 
 export function DashboardOverview({
   userName,
   organizationName,
   clients,
   counts,
+  onOpenClients,
   onNewClient,
   onOpenDue,
   onOpenWhatsApp,
 }: DashboardOverviewProps) {
   const greetingName = firstName(userName);
-  const metrics = [
-    { label: 'Total de clientes', list: clients, Icon: Users, tone: 'blue' },
-    { label: 'Clientes vencidos', list: counts.late, Icon: AlarmClock, tone: 'red' },
-    { label: 'Vencendo hoje', list: counts.today, Icon: CalendarDays, tone: 'yellow' },
-    { label: 'Vencendo em 7 dias', list: counts.next, Icon: CircleDollarSign, tone: 'violet' },
-    { label: 'Clientes em dia', list: counts.ok, Icon: CheckCircle2, tone: 'green' },
-    { label: 'Cortesias e isentos', list: counts.relief, Icon: Gift, tone: 'blue' },
-  ];
   const chartData = [
     { status: 'Vencidos', total: counts.late.length },
     { status: 'Hoje', total: counts.today.length },
@@ -93,13 +97,21 @@ export function DashboardOverview({
       </header>
 
       <section className="metric-grid metric-grid-modern" aria-label="Indicadores da carteira de clientes">
-        {metrics.map(({ label, list, Icon, tone }) => (
-          <Card className={`metric-card tone-${tone}`} key={label}><CardContent>
-            <div className="metric-icon"><Icon /></div>
-            <div className="metric-copy"><span className="metric-label">{label}</span><strong className="metric-value">{list.length}</strong><span className="metric-amount">{money(list === clients || list === counts.ok || list === counts.relief
-              ? sumClientAmounts(list) : list.reduce((total, client) => total + (client.cycleAmount ?? client.amount), 0))}</span></div>
-          </CardContent></Card>
-        ))}
+        {metrics.map(({ filter, Icon, tone }) => {
+          const list = filter === 'all' ? clients : counts[filter];
+          const label = filter === 'all' ? 'Total de clientes' : dashboardFilterLabels[filter];
+          const amount = filter === 'late' || filter === 'today' || filter === 'next'
+            ? list.reduce((total, client) => total + (client.cycleAmount ?? client.amount), 0) : sumClientAmounts(list);
+          return <Button variant="outline" className={`metric-card tone-${tone}`} key={filter} onClick={() => onOpenClients(filter)}>
+            <span className="metric-icon" aria-hidden="true"><Icon /></span>
+            <span className="metric-copy">
+              <span className="metric-label">{label}</span>
+              <strong className="metric-value">{list.length}</strong>
+              <span className="metric-amount">{money(amount)}</span>
+            </span>
+            <ChevronRight className="metric-arrow" aria-hidden="true" />
+          </Button>;
+        })}
       </section>
 
       <section className="dashboard-insights">

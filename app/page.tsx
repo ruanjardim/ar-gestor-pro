@@ -12,6 +12,7 @@ import {
   UsersRound,
 } from 'lucide-react';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
+import { BrandMark } from '@/components/brand-mark';
 import styles from './landing.module.css';
 
 export default function Home() {
@@ -20,7 +21,7 @@ export default function Home() {
     <main className={styles.page}>
       <header className={styles.header}>
         <Link className={styles.brand} href="/" aria-label="AR Gestor Pro — página inicial">
-          <span className={styles.mark}>AR</span>
+          <BrandMark />
           <span><strong>AR GESTOR PRO</strong><small>Gestão empresarial</small></span>
         </Link>
         <nav className={styles.nav} aria-label="Navegação institucional">
@@ -54,7 +55,7 @@ export default function Home() {
         <div className={styles.productStage} id="plataforma" aria-label="Prévia ilustrativa do dashboard">
           <div className={styles.browserBar}><i /><i /><i /><span>Visão geral do gestor</span></div>
           <div className={styles.productShell}>
-            <aside><span className={styles.miniMark}>AR</span>{['Visão geral', 'Clientes', 'Vencimentos', 'Financeiro'].map((item, index) => <b className={index === 0 ? styles.activeNav : ''} key={item}>{item}</b>)}</aside>
+            <aside><BrandMark className={styles.miniMark} />{['Visão geral', 'Clientes', 'Vencimentos', 'Financeiro'].map((item, index) => <b className={index === 0 ? styles.activeNav : ''} key={item}>{item}</b>)}</aside>
             <div className={styles.productContent}>
               <div className={styles.productGreeting}><span>Olá! Acompanhe sua operação.</span><i /></div>
               <div className={styles.previewCards}>

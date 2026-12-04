@@ -6,6 +6,17 @@ export type DashboardBuckets<T> = {
   relief: T[];
 };
 
+export type DashboardFilter = 'all' | keyof DashboardBuckets<unknown>;
+
+export const dashboardFilterLabels: Record<DashboardFilter, string> = {
+  all: 'Todos os clientes',
+  late: 'Clientes vencidos',
+  today: 'Vencendo hoje',
+  next: 'Vencendo em 7 dias',
+  ok: 'Clientes em dia',
+  relief: 'Cortesias e isentos',
+};
+
 export function dashboardBuckets<T>(
   clients: readonly T[],
   daysFromToday: (client: T) => number,

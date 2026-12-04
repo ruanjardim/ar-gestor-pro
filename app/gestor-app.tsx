@@ -28,6 +28,7 @@ import ClientPhonesEditor from '@/app/client-phones-editor';
 import ClientRegistrationBilling from '@/app/client-registration-billing';
 import { CustomerDuplicateDialog, CustomerDuplicateReportDialog } from '@/app/customer-duplicate-dialog';
 import { DashboardOverview } from '@/components/dashboard/dashboard-overview';
+import { BrandMark } from '@/components/brand-mark';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { useTheme } from '@/components/theme/theme-provider';
 import { saoPauloDateKey } from '@/lib/business-date';
@@ -35,7 +36,7 @@ import { emptyClientDevice, parseLegacyClientDevices, type ClientDeviceInput } f
 import { emptyClientPhone, type ClientPhoneInput } from '@/lib/client-phone';
 import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
 import { formatBrazilianPhone } from '@/lib/phone';
-import { dashboardBuckets } from '@/lib/dashboard-metrics';
+import { dashboardBuckets, dashboardFilterLabels, type DashboardFilter } from '@/lib/dashboard-metrics';
 import type {
   CustomerDuplicateDetection,
   CustomerDuplicateMatch,
@@ -114,8 +115,8 @@ const activityLabels:Record<string,string>={
   send_whatsapp:'Enviou cobrança pelo WhatsApp',send_whatsapp_test:'Enviou teste pelo WhatsApp',run_whatsapp_automation:'Executou automação de cobranças',
 };
 
-function Heading({icon:Icon,title,subtitle}:{icon:typeof LayoutDashboard;title:string;subtitle?:string}) {
-  return <div className="page-heading"><div className="page-icon"><Icon/></div><h1>{title}</h1>{subtitle&&<p>{subtitle}</p>}</div>;
+function Heading({icon:Icon,title,subtitle,id}:{icon:typeof LayoutDashboard;title:string;subtitle?:string;id?:string}) {
+  return <div className="page-heading"><div className="page-icon"><Icon/></div><h1 id={id} tabIndex={id ? -1 : undefined}>{title}</h1>{subtitle&&<p>{subtitle}</p>}</div>;
 }
 function Panel({children,className=''}:{children:React.ReactNode;className?:string}) {
   return <Card className={'content-card '+className}><CardContent>{children}</CardContent></Card>;
@@ -166,6 +167,14 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const registeringClient = usePathname() === clientRegistrationPath;
   const registrationRequestId = useRef('');
   const [view,setView]=useState<View>('dashboard');
+  const [clientFilter, setClientFilter] = useState<DashboardFilter>('all');
+  const focusClientResults = useRef(false);
+  useEffect(() => {
+    if (view === 'clients' && focusClientResults.current) {
+      focusClientResults.current = false;
+      document.getElementById('client-list-title')?.focus();
+    }
+  }, [view]);
   const [data,setData]=useState<DataState>(emptyData);
   const [customerOpen,setCustomerOpen]=useState(false);
   const [editingClient,setEditingClient]=useState<Client|null>(null);
@@ -227,10 +236,12 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       resetCustomerForm();
       router.replace('/dashboard');
     }
+    if (next === 'clients') setClientFilter('all');
     setView(next);
   };
   const openNewClient = () => {
     resetCustomerForm();
+    setClientFilter('all');
     setView('clients');
     router.push(clientRegistrationPath);
   };
@@ -567,6 +578,11 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     organizationName={currentUser.organizationName}
     clients={data.clients}
     counts={counts}
+    onOpenClients={filter=>{
+      setClientFilter(filter);
+      focusClientResults.current = true;
+      setView('clients');
+    }}
     onNewClient={openNewClient}
     onOpenDue={()=>setView('due')}
     onOpenWhatsApp={()=>setView('whatsapp')}
@@ -587,17 +603,35 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       <DropdownMenuItem variant="destructive" onClick={()=>{if(confirm(`Excluir ${client.name}?`))void mutate('deleteClient',{id:client.id})}}><Trash2/>Excluir cliente</DropdownMenuItem>
     </DropdownMenuContent></DropdownMenu>
   </div>;
-  const clientTable=(rows:Client[])=><Panel><Table className="responsive-table client-table"><colgroup><col className="client-col-name"/><col className="client-col-technical"/><col className="client-col-phone"/><col className="client-col-category"/><col className="client-col-due"/><col className="client-col-value"/><col className="client-col-status"/></colgroup><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Cadastro técnico</TableHead><TableHead>Telefone</TableHead><TableHead>Categoria</TableHead><TableHead>Vencimento</TableHead><TableHead>Valor do ciclo</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
+  const clientTable=(rows:Client[], emptyMessage = 'Nenhum cliente cadastrado ainda.')=><Panel><Table className="responsive-table client-table"><colgroup><col className="client-col-name"/><col className="client-col-technical"/><col className="client-col-phone"/><col className="client-col-category"/><col className="client-col-due"/><col className="client-col-value"/><col className="client-col-status"/></colgroup><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Cadastro técnico</TableHead><TableHead>Telefone</TableHead><TableHead>Categoria</TableHead><TableHead>Vencimento</TableHead><TableHead>Valor do ciclo</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
     <TableBody>{rows.length?rows.map(c=>{
       const status=clientDisplayStatus(c);
       const hasBillingRelief=status.key==='courtesy'||status.key==='exempt';
       const displayDevices=clientDisplayDevices(c);
       const phones=c.phones?.length?c.phones:[{id:0,label:'Principal',phone:c.phone}];
       return <TableRow key={c.id}><TableCell data-label="Nome"><strong>{c.name}</strong>{!displayDevices.length&&c.observation&&<small className="client-observation-preview" title={c.observation}>{c.observation}</small>}{clientActions(c,hasBillingRelief,status)}</TableCell><TableCell className="client-technical-cell" data-label="Cadastro técnico" title={clientDeviceTitle(c)}><ClientTechnicalDetails client={c}/></TableCell><TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}{c.whatsapp&&<span><strong>WhatsApp</strong>{formatBrazilianPhone(c.whatsapp)}</span>}</div></TableCell><TableCell data-label="Categoria">{c.categoryName||'Sem categoria'}</TableCell><TableCell data-label="Vencimento">{new Date(c.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor do ciclo">{money(c.cycleAmount??c.amount)}</TableCell><TableCell data-label="Status"><span className={'status status-'+status.key} title={status.isAutomaticBlock?'Bloqueio automático após o período de carência':c.billingReason||undefined}>{status.label}</span></TableCell></TableRow>;
-    }):<TableRow><TableCell colSpan={7} className="empty-cell">Nenhum cliente cadastrado ainda.</TableCell></TableRow>}</TableBody>
+    }):<TableRow><TableCell colSpan={7} className="empty-cell">{emptyMessage}</TableCell></TableRow>}</TableBody>
   </Table></Panel>;
 
-  const clients=<><Heading icon={Users} title="Meus Clientes" subtitle="Clientes cadastrados nesta base privada"/><div className="section-toolbar clients-toolbar"><span>{data.clients.length} cliente(s)</span><div className="client-toolbar-actions"><Button variant="outline" onClick={()=>void loadDuplicateReport()}><ShieldCheck/>Verificar duplicidades</Button><Button onClick={openNewClient}><Plus/>Cadastrar Cliente</Button></div></div>{clientTable(data.clients)}</>;
+  const visibleClients = clientFilter === 'all' ? data.clients : counts[clientFilter];
+  const clients = <>
+    <Heading icon={Users} id="client-list-title" title="Meus Clientes" subtitle="Clientes cadastrados nesta base privada" />
+    <div className="section-toolbar clients-toolbar">
+      <div className="client-list-filter">
+        <Field label="Filtrar por situação">
+          <select value={clientFilter} onChange={event=>setClientFilter(event.target.value as DashboardFilter)}>
+            {Object.entries(dashboardFilterLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+          </select>
+        </Field>
+        <span role="status">{visibleClients.length} {visibleClients.length === 1 ? 'cliente' : 'clientes'}</span>
+      </div>
+      <div className="client-toolbar-actions">
+        <Button variant="outline" onClick={()=>void loadDuplicateReport()}><ShieldCheck/>Verificar duplicidades</Button>
+        <Button onClick={openNewClient}><Plus/>Cadastrar Cliente</Button>
+      </div>
+    </div>
+    {clientTable(visibleClients, clientFilter === 'all' ? undefined : 'Nenhum cliente nesta situação.')}
+  </>;
   const categories=<><Heading icon={Tags} title="Categorias" subtitle="Organize seus clientes por serviço ou grupo"/><Panel><form className="inline-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createCategory',{name:f.get('name')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="name" placeholder="Nome da categoria" required/><Button type="submit"><Plus/>Criar categoria</Button></form><div className="chip-list">{data.categories.length?data.categories.map(c=><span className="category-chip" key={c.id}>{c.name}<button aria-label={'Excluir '+c.name} onClick={()=>void mutate('deleteCategory',{id:c.id})}><X/></button></span>):<p className="empty-copy">Nenhuma categoria criada ainda.</p>}</div></Panel></>;
   const search=<><Heading icon={Search} title="Busca Avançada" subtitle="Encontre clientes rapidamente com filtros"/><Panel><div className="filter-grid"><Field label="Nome, telefone, TV, app, MAC, chave ou observação"><Input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Digite para buscar"/></Field><Field label="Status"><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option>Todos</option><option>Cortesia</option><option>Isento</option><option>Pago</option><option>Cobertura paga</option><option>Pago antecipadamente</option><option>Carência 1/5</option><option>Carência 2/5</option><option>Carência 3/5</option><option>Carência 4/5</option><option>Carência 5/5</option><option>Bloqueio temporário</option><option>Bloqueio definitivo</option><option>Hoje</option><option>Próximo</option><option>Em dia</option></select></Field></div></Panel>{clientTable(filtered)}</>;
   const due=<><Heading icon={CalendarDays} title="Vencimentos" subtitle="Clientes vencidos, vencendo hoje e nos próximos 7 dias"/>{clientTable([...counts.late,...counts.today,...counts.next])}</>;
@@ -676,7 +710,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     </form>
   </div>;
 
-  return <div className="gestor-root"><SidebarProvider defaultOpen><Sidebar className="gestor-sidebar" collapsible="offcanvas"><SidebarHeader className="brand-block"><div className="brand-mark">AR</div><div><strong>AR GESTOR PRO</strong><span>{currentUser.organizationName}</span></div></SidebarHeader><SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent><SidebarFooter className="sidebar-footer"><span>{currentUser.organizationName}</span><strong>{currentUser.name}</strong></SidebarFooter></Sidebar>
+  return <div className="gestor-root"><SidebarProvider defaultOpen><Sidebar className="gestor-sidebar" collapsible="offcanvas"><SidebarHeader className="brand-block"><BrandMark /><div><strong>AR GESTOR PRO</strong><span>{currentUser.organizationName}</span></div></SidebarHeader><SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent><SidebarFooter className="sidebar-footer"><span>{currentUser.organizationName}</span><strong>{currentUser.name}</strong></SidebarFooter></Sidebar>
     <SidebarInset className="app-shell"><header className="topbar"><SidebarTrigger className="mobile-trigger"><Menu/></SidebarTrigger><div className="topbar-context"><span>Ambiente de gestão</span><strong>{currentUser.organizationName}</strong></div><div className="topbar-actions"><button className="user-chip" onClick={()=>selectView('profile')}><span>{currentUser.name.slice(0,1).toUpperCase()}</span><div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div></button><Button aria-label="Notificações" variant="outline" size="icon-lg" onClick={()=>setNotice(counts.late.length?counts.late.length+' cliente(s) vencido(s).':'Nenhum vencimento pendente.')}><Bell/></Button><ThemeToggle/><Button variant="outline" size="lg" onClick={onLogout}><LogOut/>Sair</Button></div></header>
       {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice}<X/></button>}<main className="dashboard-content">{registeringClient&&!customerOpen?registration:viewContent[view]}</main>
     </SidebarInset>

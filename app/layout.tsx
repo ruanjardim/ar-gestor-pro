@@ -10,7 +10,7 @@ export const metadata: Metadata = {
   },
   description: 'Clientes, vencimentos, cobranças e financeiro em uma plataforma empresarial segura e organizada.',
   icons: {
-    icon: '/favicon.svg',
+    icon: { url: '/favicon.png', type: 'image/png', sizes: '96x96' },
   },
 };
 
