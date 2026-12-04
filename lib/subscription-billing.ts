@@ -28,6 +28,7 @@ export type BillingClientState = {
 export type SubscriptionSettings = {
   planName: string;
   cycle: BillingCycle;
+  // The regular cycle billed at the next due date. It can differ from the current cycle.
   nextRegularCycle: RegularCycle;
   anchorDay: number;
   revision: number;
@@ -58,13 +59,13 @@ export function legacySubscription(dueDate: string): SubscriptionSettings {
   return { planName: '', cycle: 'monthly', nextRegularCycle: 'monthly', anchorDay: Number(dueDate.slice(8, 10)), revision: 0 };
 }
 
-export function cycleCharge(monthlyAmount: number, subscription?: Pick<SubscriptionSettings, 'cycle' | 'nextRegularCycle'> | null) {
-  const cycle = subscription?.cycle === 'custom' ? subscription.nextRegularCycle : (subscription?.cycle ?? 'monthly');
+export function cycleCharge(monthlyAmount: number, subscription?: Pick<SubscriptionSettings, 'nextRegularCycle'> | null) {
+  const cycle = subscription?.nextRegularCycle ?? 'monthly';
   return Math.round(monthlyAmount * 100) * cycleMonths[cycle] / 100;
 }
 
 export function renewalAfter(dueDate: string, settings: SubscriptionSettings) {
-  const cycle = settings.cycle === 'custom' ? settings.nextRegularCycle : settings.cycle;
+  const cycle = settings.nextRegularCycle;
   return { cycle, nextDueDate: addMonthsToDateKey(dueDate, cycleMonths[cycle], settings.anchorDay) };
 }
 
@@ -75,6 +76,11 @@ export function legacyReliefActive(client: BillingClientState, today: string) {
 
 export function currentCoverage(periods: readonly Coverage[], today: string) {
   return periods.find(period => period.startsOn <= today && today < period.endsBefore);
+}
+
+export function isSubscriptionCharge(entry: { source: string; category: string }) {
+  return ['client_initial_payment', 'client_payment', 'subscription_advance'].includes(entry.source)
+    || ['mensalidade de cliente', 'assinatura antecipada'].includes(entry.category.trim().toLocaleLowerCase('pt-BR'));
 }
 
 export function coverageBoundaries(client: BillingClientState, periods: readonly Coverage[], today: string) {

@@ -61,9 +61,9 @@ function CycleOptions({ custom = false }: { custom?: boolean }) {
 }
 
 function Summary({ details }: { details: Details }) {
-  const advance = details.activeAdvance;
+  const advance = details.activeAdvance ?? details.upcomingAdvance;
   const status = clientDisplayStatus({
-    ...details, coverage: { kind: details.kind, accessUntil: details.accessUntil, advancePaid: Boolean(advance) },
+    ...details, coverage: { kind: details.kind, accessUntil: details.accessUntil, advancePaid: Boolean(details.activeAdvance) },
   });
   const blocked = status.key === 'temporary-blocked' || status.key === 'permanently-blocked';
   const financial = status.overdueDays > 0 && status.key !== 'courtesy' && status.key !== 'exempt'
@@ -74,18 +74,21 @@ function Summary({ details }: { details: Details }) {
   const projectedAccess = !indefinite && !details.accessUntil && !blocked && details.legacyAccessUntil;
   return <div className="stack-form">
     {advance && <div>
-      <span className="status status-covered">PAGO ANTECIPADAMENTE</span>
+      <span className="status status-covered">{details.activeAdvance ? 'PAGO ANTECIPADAMENTE' : 'COBERTURA PAGA FUTURA'}</span>
       {advance.months && <p>{advance.months} {advance.months === 1 ? 'mês pago antecipadamente' : 'meses pagos antecipadamente'}</p>}
     </div>}
     <dl className="subscription-summary">
     <div><dt>Plano contratado</dt><dd>{details.planName || 'Sem nome informado'}</dd></div>
     <div><dt>Valor mensal de referência</dt><dd>{currency.format(details.monthlyAmount)}</dd></div>
-    <div><dt>Periodicidade</dt><dd>{cycleLabels[details.cycle]}</dd></div>
+    <div><dt>Periodicidade atual</dt><dd>{cycleLabels[details.cycle]}</dd></div>
+    <div><dt>Periodicidade futura</dt><dd>{cycleLabels[details.nextRegularCycle]}</dd></div>
     <div><dt>Valor do próximo ciclo</dt><dd>{currency.format(details.cycleAmount)}</dd></div>
     <div><dt>Último pagamento</dt><dd>{lastPayment}</dd></div>
     <div><dt>Valor do último pagamento</dt><dd>{details.lastPayment ? currency.format(details.lastPayment.amount) : '—'}</dd></div>
-    {advance && <div><dt>Pagamento antecipado vigente</dt><dd>{currency.format(advance.amount)} · {formatDate(advance.paidOn)}</dd></div>}
+    {advance && <div><dt>Valor recebido para esta cobertura</dt><dd>{currency.format(advance.amount)} · {formatDate(advance.paidOn)}</dd></div>}
     {advance && <div><dt>Início da cobertura paga</dt><dd>{formatDate(advance.startsOn)}</dd></div>}
+    {details.activeAdvance && details.upcomingAdvance && <div><dt>Próxima cobertura já paga</dt>
+      <dd>{formatDate(details.upcomingAdvance.startsOn)} a {formatDate(details.upcomingAdvance.paidUntil)}</dd></div>}
     <div><dt>Próxima cobrança</dt><dd>{indefinite ? 'Isenção sem prazo' : formatDate(details.dueDate)}</dd></div>
     <div><dt>{projectedAccess ? 'Acesso previsto pelo vencimento' : 'Acesso válido até'}</dt><dd>{indefinite
       ? 'Isenção sem prazo' : formatDate(details.accessUntil ?? (projectedAccess || null))}</dd></div>
@@ -137,7 +140,7 @@ function OperationForm({ action, details, busy, onPreview }: {
         <Field label="Forma de pagamento"><select name="method" defaultValue="pix">
           {Object.entries(paymentMethods).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select></Field>
-        <Field label="Meses contratados"><Input name="months" type="number" min="1" max={MAX_ADVANCE_MONTHS} value={months} required
+        <Field label="Meses contratados"><Input name="months" type="number" min="1" max={MAX_ADVANCE_MONTHS} step="1" value={months} required
           onChange={event => { setMonths(event.target.value); resetCustomDates(); }} /></Field>
         <Field label="Início da cobertura"><select name="startMode" value={startMode} onChange={event => { setStartMode(event.target.value); resetCustomDates(); }}>
           <option value="append">Adicionar ao final da cobertura</option><option value="date">Informar uma data</option>
@@ -158,6 +161,9 @@ function OperationForm({ action, details, busy, onPreview }: {
         <span>Personalizar datas</span>
       </label>
       <div className="client-form-grid">
+        <Field label="Último dia coberto por pagamento">
+          <Input id="advance-paid-until" type="date" readOnly value={dates?.paidUntil ?? ''} className="bg-muted text-muted-foreground" />
+        </Field>
         <Field label="Último dia de acesso">
           <Input name="accessUntil" type="date" value={dates?.accessUntil ?? ''} readOnly={!manualDates}
             className={!manualDates ? 'bg-muted text-muted-foreground' : undefined} aria-invalid={Boolean(dates?.accessError)}
@@ -177,7 +183,7 @@ function OperationForm({ action, details, busy, onPreview }: {
       {manualDates && <small className="text-muted-foreground">Dias extras de acesso são registrados como prorrogação sem cobrança.</small>}
       <div className="client-form-grid">
         <Field label="Ciclo após a cobertura paga"><select name="resumeCycle" defaultValue="keep">
-          <option value="keep">Manter {cycleLabels[details.cycle].toLocaleLowerCase('pt-BR')}</option><CycleOptions />
+          <option value="keep">Manter {cycleLabels[details.nextRegularCycle].toLocaleLowerCase('pt-BR')}</option><CycleOptions />
         </select></Field>
       </div>
       <Field label="Observações administrativas"><Textarea name="reason" rows={3} maxLength={1000} /></Field>
@@ -215,14 +221,16 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
   const coverageStarts = proposal.coverage?.startsOn;
   const coverageEnds = proposal.accessExtension?.endsBefore ?? proposal.coverage?.endsBefore;
   const lastAccessDay = coverageEnds ? addDaysToDateKey(coverageEnds, -1) : null;
+  const lastPaidDay = proposal.coverage?.kind === 'paid' ? addDaysToDateKey(proposal.coverage.endsBefore, -1) : null;
   return <section className="stack-form subscription-preview" aria-label="Prévia da alteração">
     <dl className="subscription-summary">
       <div><dt>Vencimento atual</dt><dd>{formatDate(proposal.previousDueDate)}</dd></div>
       <div><dt>Novo vencimento</dt><dd>{formatDate(proposal.nextDueDate)}</dd></div>
       <div><dt>Acesso vigente até</dt><dd>{current.accessUntil ? formatDate(current.accessUntil)
         : current.legacyAccessUntil ? `${formatDate(current.legacyAccessUntil)} (previsto)` : '—'}</dd></div>
-      <div><dt>Ciclo da próxima cobrança</dt><dd>{cycleLabels[proposal.settings.cycle]}</dd></div>
-      <div><dt>Novo valor do ciclo</dt><dd>{currency.format(nextCycleAmount)}</dd></div>
+      {proposal.action === 'advance' && <div><dt>Periodicidade atual</dt><dd>{cycleLabels[current.cycle]}</dd></div>}
+      <div><dt>Ciclo da próxima cobrança</dt><dd>{cycleLabels[proposal.settings.nextRegularCycle]}</dd></div>
+      <div><dt>Valor do próximo ciclo</dt><dd>{currency.format(nextCycleAmount)}</dd></div>
       <div><dt>Impacto no caixa</dt><dd>{selectedReceipt
         ? 'Vincular receita já realizada'
         : proposal.receipt ? `Recebimento de ${currency.format(proposal.receipt.amount)} em ${formatDate(proposal.receipt.paidOn)}` : 'Sem lançamento de receita'}</dd></div>
@@ -231,7 +239,8 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
         <div><dt>{differenceLabel(proposal.advancePrice.differenceCents)}</dt><dd>{formatCents(Math.abs(proposal.advancePrice.differenceCents))}</dd></div>
       </>}
       {coverageStarts && <div><dt>Início da cobertura</dt><dd>{formatDate(coverageStarts)}</dd></div>}
-      {lastAccessDay && <div><dt>Último dia da nova cobertura</dt><dd>{formatDate(lastAccessDay)}</dd></div>}
+      {lastPaidDay && <div><dt>Último dia coberto por pagamento</dt><dd>{formatDate(lastPaidDay)}</dd></div>}
+      {lastAccessDay && <div><dt>Último dia de acesso</dt><dd>{formatDate(lastAccessDay)}</dd></div>}
       {proposal.accessExtension && <div><dt>Prorrogação sem cobrança a partir de</dt><dd>{formatDate(proposal.accessExtension.startsOn)}</dd></div>}
       {proposal.reason && <div className="subscription-reason"><dt>Motivo ou observação</dt><dd>{proposal.reason}</dd></div>}
     </dl>
@@ -241,7 +250,7 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
         <select value={decisions[row.id] ?? ''} onChange={event => onDecision(row.id, event.target.value)}>
           <option value="">Escolha o que fazer</option><option value="cancel">Cancelar e manter o registro</option>
           <option value="move">Reagendar para {formatDate(proposal.nextDueDate)}</option>
-          <option value="keep">Manter como cobrança independente</option>
+          {!row.coveredByPayment && <option value="keep">Manter como cobrança independente</option>}
         </select>
       </Field>) : <p>Nenhuma cobrança planejada requer revisão.</p>}
     </section>
@@ -279,8 +288,8 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
     <section>
       <h3>Coberturas e alterações administrativas</h3>
       {details.events.length ? <ul className="subscription-history">{details.events.map(event => {
-        const before = event.beforeState as { dueDate?: string; cycle?: BillingCycle };
-        const after = event.afterState as { dueDate?: string; cycle?: BillingCycle; receipt?: {
+        const before = event.beforeState as { dueDate?: string; cycle?: BillingCycle; nextRegularCycle?: BillingCycle };
+        const after = event.afterState as { dueDate?: string; cycle?: BillingCycle; nextRegularCycle?: BillingCycle; receipt?: {
           method: keyof typeof paymentMethods; months: number; paidOn?: string; bookedOn?: string;
         } };
         return <li key={event.id}>
@@ -289,6 +298,8 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
           {event.startsOn && event.endsBefore && <span>Cobertura de {formatDate(event.startsOn)} até {formatDate(addDaysToDateKey(event.endsBefore, -1))}</span>}
           {before.dueDate && after.dueDate && before.dueDate !== after.dueDate && <span>Vencimento de {formatDate(before.dueDate)} para {formatDate(after.dueDate)}</span>}
           {before.cycle && after.cycle && before.cycle !== after.cycle && <span>Ciclo de {cycleLabels[before.cycle]} para {cycleLabels[after.cycle]}</span>}
+          {before.cycle === after.cycle && before.nextRegularCycle && after.nextRegularCycle && before.nextRegularCycle !== after.nextRegularCycle
+            && <span>Próxima cobrança {cycleLabels[after.nextRegularCycle].toLocaleLowerCase('pt-BR')}</span>}
           {after.receipt && <span>{paymentMethods[after.receipt.method] ?? 'Forma não registrada'} · {after.receipt.months} mês(es)</span>}
           {after.receipt?.bookedOn && after.receipt.paidOn !== after.receipt.bookedOn
             && <span>Pagamento informado em {formatDate(after.receipt.paidOn)} · baixa no Financeiro em {formatDate(after.receipt.bookedOn)}</span>}

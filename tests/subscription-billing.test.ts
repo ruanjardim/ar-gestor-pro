@@ -56,17 +56,22 @@ void test('preenche o último dia de acesso e o vencimento do exemplo de cinco m
   assert.equal(planned.nextDueDate, dates.nextDueDate);
 });
 
-for (let months = 1; months <= 12; months += 1) {
-  void test(`aceita ${months} mês(es) e um valor negociado em uma assinatura anual`, () => {
-    const settings = { ...monthly, cycle: 'annual', nextRegularCycle: 'annual' } as const;
-    const paid = planBillingOperation(client, settings, [], today, { ...advance, months, amount: '27.35' });
-    const nextDueDate = `2027-${String(months).padStart(2, '0')}-02`;
-    assert.equal(paid.coverage?.endsBefore, nextDueDate);
-    assert.equal(paid.nextDueDate, nextDueDate);
-    assert.equal(paid.receipt?.amount, 27.35);
-    assert.equal(paid.receipt?.months, months);
-    assert.equal(paid.settings.cycle, 'annual');
-  });
+for (const [cycle, expectedCycleAmount] of [['monthly', 30], ['semiannual', 180]] as const) {
+  for (let months = 1; months <= 12; months += 1) {
+    void test(`aceita ${months} mês(es) negociado(s) no ciclo ${cycle} sem trocar a periodicidade`, () => {
+      const settings = { ...monthly, cycle, nextRegularCycle: cycle };
+      const paid = planBillingOperation(client, settings, [], today, { ...advance, months, amount: '27.35', resumeCycle: 'keep' });
+      const month = String(months).padStart(2, '0');
+      const nextDueDate = `2027-${month}-02`;
+      assert.equal(paid.coverage?.endsBefore, nextDueDate);
+      assert.equal(paid.nextDueDate, nextDueDate);
+      assert.equal(paid.receipt?.amount, 27.35);
+      assert.equal(paid.receipt?.months, months);
+      assert.equal(paid.settings.cycle, cycle);
+      assert.equal(paid.settings.nextRegularCycle, cycle);
+      assert.equal(cycleCharge(client.amount, paid.settings), expectedCycleAmount);
+    });
+  }
 }
 
 void test('aceita os valores comerciais do pedido e limita apenas o número inteiro de meses', () => {
@@ -76,7 +81,7 @@ void test('aceita os valores comerciais do pedido e limita apenas o número inte
     assert.deepEqual(proposal.advancePrice, { receivedCents: amount * 100, referenceCents: months * 3_000, differenceCents: difference * 100 });
   }
   assert.deepEqual(advancePaymentPrice(29.99, 3, '90,01'), { receivedCents: 9_001, referenceCents: 8_997, differenceCents: -4 });
-  for (const months of [0, 2.5, 13]) {
+  for (const months of [0, 2.5, 13, true, [7]]) {
     assert.throws(() => planBillingOperation(client, monthly, [], today, { ...advance, months }), /entre 1 e 12/);
   }
 });
@@ -129,10 +134,14 @@ void test('personaliza o acesso com crédito separado e mantém a primeira data 
 
 void test('soma parcelas antecipadas consecutivas sem perder dias', () => {
   const periods: Coverage[] = [{ startsOn: '2026-10-02', endsBefore: '2027-04-02', kind: 'paid' }];
-  const result = planBillingOperation({ ...client, dueDate: '2027-04-02' }, monthly, periods, today, { ...advance, startMode: 'append' });
+  const alreadyScheduled = { ...monthly, nextRegularCycle: 'annual' } as const;
+  const result = planBillingOperation({ ...client, dueDate: '2027-04-02' }, alreadyScheduled, periods, today,
+    { ...advance, startMode: 'append', resumeCycle: 'keep' });
   assert.equal(result.coverage?.startsOn, '2027-04-02');
   assert.equal(result.coverage?.endsBefore, '2027-10-02');
   assert.equal(result.nextDueDate, '2027-10-02');
+  assert.equal(result.settings.cycle, 'monthly');
+  assert.equal(result.settings.nextRegularCycle, 'annual');
   assert.equal(coverageSummary(client, [...periods, result.coverage!], today).accessUntil, '2027-10-01');
 });
 
@@ -144,13 +153,37 @@ void test('rejeita cobertura duplicada e vencimento que antecipa uma cobrança j
     { action: 'due', nextDueDate: '2027-02-02', reason: 'Vencimento anterior' }), /respeitar a cobertura/);
 });
 
-void test('periodicidade permanente só é alterada se indicada e pode voltar ao ciclo mensal', () => {
-  const annual = { ...monthly, cycle: 'annual', nextRegularCycle: 'annual' } as const;
-  const kept = planBillingOperation(client, annual, [], today, { ...advance, resumeCycle: 'keep' });
-  assert.equal(kept.settings.cycle, 'annual');
-  const changed = planBillingOperation(client, annual, [], today, { ...advance, resumeCycle: 'monthly' });
-  assert.equal(changed.settings.cycle, 'monthly');
-  assert.equal(renewalAfter(changed.nextDueDate, changed.settings).nextDueDate, '2027-07-02');
+void test('só aplica o ciclo futuro na renovação após a cobertura antecipada', () => {
+  const semiannual = { ...monthly, cycle: 'semiannual', nextRegularCycle: 'semiannual' } as const;
+  const paid = planBillingOperation(client, semiannual, [], today,
+    { ...advance, resumeCycle: 'monthly', months: 5, amount: 130 });
+  assert.equal(paid.settings.cycle, 'semiannual');
+  assert.equal(paid.settings.nextRegularCycle, 'monthly');
+  assert.equal(paid.receipt?.amount, 130);
+  assert.equal(paid.nextDueDate, '2027-05-02');
+  const dueClient = { ...client, dueDate: paid.nextDueDate };
+  const renewal = planBillingOperation(dueClient, paid.settings, [paid.coverage!], dueClient.dueDate,
+    { action: 'renew', expectedDueDate: dueClient.dueDate });
+  assert.equal(renewal.settings.cycle, 'monthly');
+  assert.equal(renewal.settings.nextRegularCycle, 'monthly');
+  assert.deepEqual(renewal.coverage, { startsOn: '2027-05-02', endsBefore: '2027-06-02', kind: 'paid' });
+  assert.equal(renewal.receipt?.months, 1);
+  assert.equal(renewal.receipt?.amount, 30);
+  assert.equal(renewal.nextDueDate, '2027-06-02');
+});
+
+void test('começa em 04/12/2026, cobre sete meses e volta a cobrar mensalmente em 04/07/2027', () => {
+  const start = '2026-12-04';
+  const dates = advancePaymentDates(start, 7, start);
+  assert.ok(dates);
+  assert.equal(dates.paidUntil, '2027-07-03');
+  assert.equal(dates.accessUntil, '2027-07-03');
+  assert.equal(dates.nextDueDate, '2027-07-04');
+  const paid = planBillingOperation({ ...client, dueDate: start }, legacySubscription(start), [], start,
+    { ...advance, paidOn: start, startsOn: start, months: 7, amount: 190, resumeCycle: 'keep',
+      dateMode: 'automatic', accessUntil: dates.accessUntil, nextDueDate: dates.nextDueDate });
+  assert.equal(paid.receipt?.amount, 190);
+  assert.deepEqual(renewalAfter(paid.nextDueDate, paid.settings), { cycle: 'monthly', nextDueDate: '2027-08-04' });
 });
 
 void test('modalidade personalizada usa uma data e retoma o ciclo regular escolhido', () => {

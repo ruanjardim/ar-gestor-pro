@@ -56,18 +56,20 @@ async function seedLegacy(conn) {
       [id, org, `Operador ${id}`, `billing-${id}@example.test`, passwordHash, role, finance, now]);
   }
   for (const id of [101, 102, 103, 104, 105, 106, 107, 108, 201]) {
+    const phone = id === 101 || id === 105 ? `21955550${id}` : '';
     await conn.execute('INSERT INTO clients (id,organization_id,name,phone,observation,due_date,amount,block_status) VALUES (?,?,?,?,?,?,?,?)',
-      [id, id === 201 ? 12 : 11, `Cadastro de teste ${id}`, id === 105 ? '21955550105' : '', '', today, 30, id === 101 ? 'permanently_blocked' : 'active']);
+      [id, id === 201 ? 12 : 11, `Cadastro de teste ${id}`, phone, '', today, 30, id === 101 ? 'permanently_blocked' : 'active']);
   }
   for (const [id, clientId, amount, status, transactionDate] of [
     [1001, 101, 30, 'planned', today], [1002, 104, 75, 'realized', today], [1003, 106, 30, 'planned', today],
     [1004, 104, 30, 'planned', addDaysToDateKey(addMonthsToDateKey(today, 1), 1)],
-    [1005, 108, 150, 'realized', addDaysToDateKey(today, -1)],
+    [1005, 108, 150, 'realized', addDaysToDateKey(today, -1)], [1006, 101, 15, 'planned', today],
   ]) {
     await conn.execute(`INSERT INTO financial_transactions
       (id,organization_id,client_id,created_by,type,category,description,amount,transaction_date,status,settled_date,source,created_at)
-      VALUES (?,11,?,11,'income','Mensalidade de cliente',?,?,?,?,?,?,?)`,
-    [id, clientId, `Movimentação de teste ${id}`, amount, transactionDate, status, status === 'realized' ? transactionDate : null,
+      VALUES (?,11,?,11,'income',?,?,?,?,?,?,?,?)`,
+    [id, clientId, id === 1006 ? 'Instalação' : 'Mensalidade de cliente', `Movimentação de teste ${id}`,
+      amount, transactionDate, status, status === 'realized' ? transactionDate : null,
       id === 1005 ? 'client_initial_payment' : 'manual', now]);
   }
   await conn.execute('UPDATE clients SET last_paid_at = ? WHERE id = 108', [`${addDaysToDateKey(today, -1)}T23:00:00.000Z`]);
@@ -166,18 +168,22 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.equal((await request(`${route}?clientId=101`, { cookie: member })).status, 403);
     t.diagnostic('Base anterior preservada, migração idempotente, leitura e permissões verificadas.');
 
-    const first = { clientId: 101, action: 'advance', amount: '180.00', paidOn: today, method: 'pix', months: '6',
-      startMode: 'date', startsOn: today, reason: 'Pagamento de seis meses' };
+    const first = { clientId: 101, action: 'advance', amount: '190.00', paidOn: today, method: 'pix', months: '7',
+      startMode: 'date', startsOn: today, reason: 'Pagamento de sete meses' };
+    const sevenMonths = addMonthsToDateKey(today, 7);
     const sixMonths = addMonthsToDateKey(today, 6);
-    const automatic = { ...first, dateMode: 'automatic', accessUntil: addDaysToDateKey(sixMonths, -1), nextDueDate: sixMonths };
+    const automatic = { ...first, dateMode: 'automatic', accessUntil: addDaysToDateKey(sevenMonths, -1), nextDueDate: sevenMonths };
     const firstPlan = await preview(automatic);
-    assert.equal(firstPlan.proposal.nextDueDate, sixMonths);
-    assert.deepEqual(firstPlan.pending.map(row => row.id), [1001]);
-    const wrongDates = await withOwner(route, { ...automatic, stage: 'preview', nextDueDate: addDaysToDateKey(sixMonths, 1) });
+    assert.equal(firstPlan.proposal.nextDueDate, sevenMonths);
+    assert.deepEqual(firstPlan.pending.map(row => [row.id, row.coveredByPayment]), [[1001, true], [1006, false]]);
+    const wrongDates = await withOwner(route, { ...automatic, stage: 'preview', nextDueDate: addDaysToDateKey(sevenMonths, 1) });
     assert.equal(wrongDates.status, 400);
     assert.match(wrongDates.body.error, /próximo vencimento esperado/);
     assert.equal((await withOwner(route, confirmation(automatic, firstPlan))).status, 409);
-    const firstCommit = confirmation(automatic, firstPlan, { chargeDecisions: { 1001: 'cancel' } });
+    const unsafeKeep = await withOwner(route, confirmation(automatic, firstPlan, { chargeDecisions: { 1001: 'keep', 1006: 'keep' } }));
+    assert.equal(unsafeKeep.status, 409);
+    assert.match(unsafeKeep.body.error, /já coberto pelo pagamento/);
+    const firstCommit = confirmation(automatic, firstPlan, { chargeDecisions: { 1001: 'cancel', 1006: 'keep' } });
     const concurrent = await Promise.all(Array.from({ length: 8 }, () => withOwner(route, firstCommit)));
     assert.deepEqual(concurrent.map(result => result.status), Array(8).fill(200), JSON.stringify(concurrent));
     assert.equal(concurrent.filter(result => result.body.repeated === false).length, 1);
@@ -188,32 +194,49 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.equal(afterFirst.blockStatus, 'active');
     assert.equal(afterFirst.kind, 'paid');
     assert.equal(afterFirst.cycle, 'monthly');
-    assert.equal(afterFirst.paidUntil, addDaysToDateKey(sixMonths, -1));
+    assert.equal(afterFirst.nextRegularCycle, 'monthly');
+    assert.equal(afterFirst.paidUntil, addDaysToDateKey(sevenMonths, -1));
+    assert.deepEqual(afterFirst.activeAdvance, { amount: 190, paidOn: today, months: 7, startsOn: today, paidUntil: afterFirst.paidUntil });
+    assert.equal(afterFirst.receipts.filter(row => row.status === 'realized').length, 1);
     assert.equal(afterFirst.receipts.find(row => row.id === 1001).status, 'cancelled');
     assert.equal((await conn.query('SELECT status FROM financial_transactions WHERE id=1001'))[0][0].status, 'planned');
     assert.equal((await withOwner('/api/finance', { action: 'settleTransaction', id: 1001 })).status, 409);
+    const [legacyCharge] = await conn.execute(`INSERT INTO financial_transactions
+      (organization_id,client_id,created_by,type,category,description,amount,transaction_date,status,source,created_at)
+      SELECT organization_id,client_id,created_by,type,category,'Mensalidade planejada antiga',amount,?,status,source,created_at
+      FROM financial_transactions WHERE id = 1001`, [today]);
+    const coveredSettlement = await withOwner('/api/finance', { action: 'settleTransaction', id: legacyCharge.insertId });
+    assert.equal(coveredSettlement.status, 409);
+    assert.match(coveredSettlement.body.error, /já tem cobertura paga/);
     assert.equal((await withOwner('/api/data', { action: 'setClientBlock', id: 101, blockStatus: 'temporary_blocked' })).status, 409);
     const year = today.slice(0, 4);
     const financeNow = await withOwner(`/api/finance?scope=year&period=${year}`);
     assert.equal(financeNow.status, 200, JSON.stringify(financeNow.body));
-    assert.ok(financeNow.body.accounts.receivable.every(row => row.clientId !== 101 || row.dueDate >= sixMonths));
-    assert.equal(financeNow.body.summary.ledger.income, 405);
-    const projected = await withOwner(`/api/finance?scope=year&period=${sixMonths.slice(0, 4)}`);
-    assert.deepEqual(projected.body.accounts.receivable.filter(row => row.clientId === 101).map(row => [row.dueDate, row.amount]), [[sixMonths, 30]]);
+    assert.ok(financeNow.body.accounts.receivable.every(row => row.clientId !== 101 || row.transactionId === 1006 || row.dueDate >= sevenMonths));
+    assert.ok(financeNow.body.accounts.receivable.some(row => row.transactionId === 1006 && row.amount === 15));
+    assert.ok(financeNow.body.transactions.some(row => row.id === legacyCharge.insertId && row.status === 'planned'));
+    assert.equal(financeNow.body.summary.ledger.income, 415);
+    const projected = await withOwner(`/api/finance?scope=year&period=${sevenMonths.slice(0, 4)}`);
+    assert.deepEqual(projected.body.accounts.receivable.filter(row => row.clientId === 101 && row.source === 'client_due')
+      .map(row => [row.dueDate, row.amount]), [[sevenMonths, 30]]);
     const repeatedAdvance = { ...first, startMode: 'append' };
     const duplicatePreview = await preview(repeatedAdvance);
     assert.equal(duplicatePreview.alreadyRecordedReceipts.length, 1);
     const duplicateAttempt = await withOwner(route, confirmation(repeatedAdvance, duplicatePreview, { confirmNewReceipt: true }));
     assert.equal(duplicateAttempt.status, 409);
     assert.match(duplicateAttempt.body.error, /pagamento vinculado/);
-    const appended = { ...first, amount: '175', startMode: 'append', reason: 'Nova cobertura consecutiva' };
+    const appended = { ...first, amount: '137', months: 5, startMode: 'append', reason: 'Nova cobertura consecutiva' };
     const appendPlan = await preview(appended);
-    assert.equal(appendPlan.proposal.coverage.startsOn, sixMonths);
+    assert.equal(appendPlan.proposal.coverage.startsOn, sevenMonths);
     await commit(appended);
-    const twelveMonths = addMonthsToDateKey(sixMonths, 6);
-    assert.equal((await readClient(101)).dueDate, twelveMonths);
-    assert.equal((await readClient(101)).accessUntil, addDaysToDateKey(twelveMonths, -1));
-    t.diagnostic('Oito confirmações simultâneas produziram um recebimento. A projeção considera apenas o vencimento efetivo.');
+    const combinedMonths = addMonthsToDateKey(sevenMonths, 5);
+    const appendedClient = await readClient(101);
+    assert.equal(appendedClient.dueDate, combinedMonths);
+    assert.equal(appendedClient.accessUntil, addDaysToDateKey(combinedMonths, -1));
+    assert.deepEqual(appendedClient.upcomingAdvance, {
+      amount: 137, paidOn: today, months: 5, startsOn: sevenMonths, paidUntil: appendedClient.accessUntil,
+    });
+    t.diagnostic('Oito confirmações simultâneas produziram um recebimento. Uma mensalidade coberta ficou fora das contas a receber e a instalação seguiu disponível.');
 
     await commit({ clientId: 102, action: 'credit', creditKind: 'bonus', unit: 'days', quantity: '10', reason: 'Bônus comercial' });
     const credit = await readClient(102);
@@ -224,10 +247,57 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     await commit({ clientId: 103, action: 'renew', expectedDueDate: today });
     assert.equal((await readClient(103)).dueDate, sixMonths);
     assert.equal((await readClient(103)).receipts[0].amount, 180);
+    for (const [clientId, cycle, start] of [[101, 'monthly', combinedMonths], [103, 'semiannual', sixMonths]]) {
+      for (let months = 1; months <= 12; months += 1) {
+        const { proposal } = await preview({ ...appended, clientId, months, amount: '29.99' });
+        assert.equal(proposal.coverage.startsOn, start);
+        assert.equal(proposal.coverage.endsBefore, addMonthsToDateKey(start, months));
+        assert.equal(proposal.settings.cycle, cycle);
+        assert.equal(proposal.settings.nextRegularCycle, cycle);
+        assert.equal(proposal.receipt.amount, 29.99);
+        assert.equal(proposal.receipt.months, months);
+      }
+    }
+    for (const months of ['0', '2.5', '13']) {
+      const invalid = await withOwner(route, { ...appended, months, stage: 'preview' });
+      assert.equal(invalid.status, 400);
+      assert.match(invalid.body.error, /entre 1 e 12/);
+    }
+    const scheduled = { ...appended, clientId: 103, amount: '130', resumeCycle: 'monthly' };
+    const scheduledDue = addMonthsToDateKey(sixMonths, 5);
+    const schedulePlan = await preview(scheduled);
+    assert.equal(schedulePlan.proposal.settings.cycle, 'semiannual');
+    assert.equal(schedulePlan.proposal.settings.nextRegularCycle, 'monthly');
+    assert.equal(schedulePlan.nextCycleAmount, 30);
+    await commit(scheduled);
+    const scheduledClient = await readClient(103);
+    assert.equal(scheduledClient.cycle, 'semiannual');
+    assert.equal(scheduledClient.nextRegularCycle, 'monthly');
+    assert.equal(scheduledClient.dueDate, scheduledDue);
+    assert.equal(scheduledClient.activeAdvance, null);
+    assert.deepEqual(scheduledClient.upcomingAdvance, {
+      amount: 130, paidOn: today, months: 5, startsOn: sixMonths, paidUntil: addDaysToDateKey(scheduledDue, -1),
+    });
+    const [storedSchedules] = await conn.query('SELECT cycle, next_regular_cycle FROM client_subscriptions WHERE client_id = 103');
+    assert.deepEqual(storedSchedules[0], { cycle: 'semiannual', next_regular_cycle: 'monthly' });
+    const scheduledProjection = await withOwner(`/api/finance?scope=year&period=${scheduledDue.slice(0, 4)}`);
+    assert.equal(scheduledProjection.status, 200, JSON.stringify(scheduledProjection.body));
+    assert.deepEqual(scheduledProjection.body.accounts.receivable.filter(row => row.clientId === 103)
+      .map(row => [row.dueDate, row.amount]), [[scheduledDue, 30]]);
+    t.diagnostic('A API aceitou de 1 a 12 meses nos ciclos mensal e semestral. Cinco meses por R$ 130 foram persistidos com ciclo futuro independente.');
     await commit({ clientId: 107, action: 'cycle', cycle: 'annual', reason: 'Ciclo acertado' });
     await commit({ clientId: 107, action: 'renew', expectedDueDate: today });
-    assert.equal((await readClient(107)).dueDate, addMonthsToDateKey(today, 12));
+    const nextYear = addMonthsToDateKey(today, 12);
+    assert.equal((await readClient(107)).dueDate, nextYear);
     assert.equal((await readClient(107)).receipts[0].amount, 360);
+    await commit({ ...appended, clientId: 107, amount: '300', months: 12, reason: 'Desconto no pagamento de doze meses' });
+    const annualAdvance = await readClient(107);
+    assert.equal(annualAdvance.cycle, 'annual');
+    assert.equal(annualAdvance.nextRegularCycle, 'annual');
+    assert.equal(annualAdvance.dueDate, addMonthsToDateKey(nextYear, 12));
+    assert.deepEqual(annualAdvance.upcomingAdvance, {
+      amount: 300, paidOn: today, months: 12, startsOn: nextYear, paidUntil: addDaysToDateKey(annualAdvance.dueDate, -1),
+    });
     const paidEnd = addMonthsToDateKey(today, 1);
     const customAccessUntil = addDaysToDateKey(paidEnd, 3);
     const customDueDate = addDaysToDateKey(customAccessUntil, 2);
@@ -289,6 +359,7 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.equal(paidClient.paidUntil, accessUntil);
     assert.equal(paidClient.accessUntil, accessUntil);
     assert.equal(paidClient.cycle, 'monthly');
+    assert.equal(paidClient.nextRegularCycle, 'monthly');
     assert.equal(paidClient.blockStatus, 'active');
     assert.deepEqual(paidClient.activeAdvance, { amount: 150, paidOn: today, months: 5, startsOn: today, paidUntil: accessUntil });
     assert.deepEqual(paidClient.lastPayment, { amount: 150, paidOn: today });

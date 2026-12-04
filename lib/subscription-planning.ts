@@ -40,7 +40,7 @@ function date(value: unknown, label: string) {
 }
 
 function integer(value: unknown, max: number, label: string) {
-  const result = Number(value);
+  const result = typeof value === 'string' || typeof value === 'number' ? Number(value) : NaN;
   if (!Number.isInteger(result) || result < 1 || result > max) throw new SubscriptionError(`Informe ${label} entre 1 e ${max}.`);
   return result;
 }
@@ -98,8 +98,7 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
     result.receipt = { amount: price.receivedCents / 100, paidOn, method: method as PaymentMethod, months };
     result.nextDueDate = dates.nextDueDate;
     if (body.resumeCycle && body.resumeCycle !== 'keep') {
-      const cycle = regularCycle(body.resumeCycle);
-      Object.assign(result.settings, { cycle, nextRegularCycle: cycle });
+      result.settings.nextRegularCycle = regularCycle(body.resumeCycle);
     }
   } else if (action === 'credit') {
     const kind = input(body.creditKind);

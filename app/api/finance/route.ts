@@ -3,8 +3,8 @@ import { ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb, 
 import { clients, financialTransactions, subscriptionEvents, users } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireFinanceAccess, writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '@/lib/business-date';
-import { chargeAllowed, cycleCharge } from '@/lib/subscription-billing';
-import { cancelledChargeAction, loadOrganizationBilling, subscriptionErrorResponse } from '@/lib/subscription-service';
+import { chargeAllowed, currentCoverage, cycleCharge, isSubscriptionCharge } from '@/lib/subscription-billing';
+import { cancelledChargeAction, loadClientBilling, loadOrganizationBilling, subscriptionErrorResponse } from '@/lib/subscription-service';
 import { SubscriptionError } from '@/lib/subscription-planning';
 
 export const dynamic = 'force-dynamic';
@@ -91,7 +91,7 @@ export async function GET(request: Request) {
     const today = saoPauloDateKey();
     const db = getDb();
     const subscriptionsReady = await ensureSubscriptionBillingSchema();
-    const [rawTransactions, clientRows, billing, receiptLinks] = await Promise.all([
+    const [rawTransactions, clientRows, receiptLinks] = await Promise.all([
       db.select({
         id: financialTransactions.id,
         clientId: financialTransactions.clientId,
@@ -119,7 +119,6 @@ export async function GET(request: Request) {
         billingStatus: clients.billingStatus,
         billingEndsAt: clients.billingEndsAt,
       }).from(clients).where(eq(clients.organizationId, user.organizationId)).orderBy(clients.name),
-      subscriptionsReady ? loadOrganizationBilling(user.organizationId, today) : null,
       subscriptionsReady ? db.select({ id: subscriptionEvents.financialTransactionId, action: subscriptionEvents.action }).from(subscriptionEvents)
         .where(and(eq(subscriptionEvents.organizationId, user.organizationId), isNotNull(subscriptionEvents.financialTransactionId))) : [],
     ]);
@@ -127,19 +126,24 @@ export async function GET(request: Request) {
     const lockedReceipts = new Set(receiptLinks.map(link => link.id));
     const cancelled = new Set(receiptLinks.filter(link => link.action === cancelledChargeAction).map(link => link.id));
     const transactionRows = rawTransactions.map(row => ({ ...row, status: cancelled.has(row.id) ? 'cancelled' : row.status }));
+    const plannedSubscriptions = transactionRows.filter(row =>
+      row.status === 'planned' && row.type === 'income' && row.clientId !== null && isSubscriptionCharge(row));
+    const coverageFrom = plannedSubscriptions.reduce((date, row) => row.transactionDate < date ? row.transactionDate : date, today);
+    const billing = subscriptionsReady ? await loadOrganizationBilling(user.organizationId, coverageFrom) : null;
+    const coveredCharges = new Set(plannedSubscriptions.filter(row => row.clientId !== null
+      && currentCoverage(billing?.periods.get(row.clientId) ?? [], row.transactionDate)?.kind === 'paid').map(row => row.id));
     const transactions = transactionRows.filter((row) => {
       const effectiveDate = row.status === 'realized' ? (row.settledDate || row.transactionDate) : row.transactionDate;
       return isInPeriod(effectiveDate, bounds.start, bounds.next);
     }).map(row => ({ ...row, immutable: row.status === 'cancelled' || lockedReceipts.has(row.id) }));
     const realizedAll = transactionRows.filter((row) => row.status === 'realized');
     const realizedPeriod = transactions.filter((row) => row.status === 'realized');
-    const plannedPeriod = transactions.filter((row) => row.status === 'planned');
+    const plannedPeriod = transactions.filter((row) => row.status === 'planned' && !coveredCharges.has(row.id));
     const ledgerTotals = sumByType(realizedAll);
     const realizedTotals = sumByType(realizedPeriod);
     const plannedTotals = sumByType(plannedPeriod);
-    const plannedClientDueKeys = new Set(transactionRows
-      .filter((row) => row.status === 'planned' && row.type === 'income' && row.clientId)
-      .map((row) => `${row.clientId}:${row.transactionDate}`));
+    const plannedIncome = transactionRows.filter(row => row.status === 'planned' && row.type === 'income' && !coveredCharges.has(row.id));
+    const plannedClientDueKeys = new Set(plannedIncome.filter(row => row.clientId).map(row => `${row.clientId}:${row.transactionDate}`));
     const clientReceivables = clientRows
       .filter((client) => client.amount > 0
         && chargeAllowed(client, billing?.periods.get(client.id) ?? [], today)
@@ -154,8 +158,7 @@ export async function GET(request: Request) {
         amount: cycleCharge(client.amount, billing?.settings.get(client.id)),
         overdue: client.dueDate < today,
       }));
-    const plannedReceivables = transactionRows
-      .filter((row) => row.status === 'planned' && row.type === 'income')
+    const plannedReceivables = plannedIncome
       .map((row) => ({
         id: `transaction-${row.id}`,
         transactionId: row.id,
@@ -260,6 +263,12 @@ export async function POST(request: Request) {
       if (!Number.isInteger(id) || !datePattern.test(settledDate)) return json({ error: 'Lançamento ou data de baixa inválidos.' }, 400);
       await changeTransaction(user, id, async (tx, existing) => {
         if (existing.status !== 'planned') throw new SubscriptionError('Este lançamento já está realizado.', 409);
+        if (existing.clientId && existing.type === 'income' && isSubscriptionCharge(existing)) {
+          const { periods } = await loadClientBilling(tx, user.organizationId, existing.clientId, existing.transactionDate);
+          if (currentCoverage(periods, existing.transactionDate)?.kind === 'paid') {
+            throw new SubscriptionError('Esta mensalidade já tem cobertura paga. Revise a cobrança antes de registrar a baixa.', 409);
+          }
+        }
         await tx.update(financialTransactions).set({ status: 'realized', settledDate }).where(transactionScope(user.organizationId, id));
         await writeAudit(user, 'settle_financial_transaction', 'financial_transaction', id, `${settledDate}: ${existing.description}`, tx);
       });

@@ -5,7 +5,8 @@ import { clients, clientSubscriptions, financialTransactions, subscriptionEvents
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, dateKeyDifference, isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import {
-  coverageBoundaries, coverageSummary, cycleCharge, legacySubscription, type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
+  coverageBoundaries, coverageSummary, currentCoverage, cycleCharge, isSubscriptionCharge, legacySubscription,
+  type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
 } from '@/lib/subscription-billing';
 import { planBillingOperation, SubscriptionError, type BillingProposal } from '@/lib/subscription-planning';
 
@@ -62,11 +63,11 @@ const coverageColumns = {
   action: subscriptionEvents.action, financialTransactionId: subscriptionEvents.financialTransactionId,
 };
 
-export async function loadOrganizationBilling(organizationId: number, today: string, db: BillingReader = getDb()) {
+export async function loadOrganizationBilling(organizationId: number, fromDate: string, db: BillingReader = getDb()) {
   const [subscriptions, coveredPeriods] = await Promise.all([
     db.select().from(clientSubscriptions).where(eq(clientSubscriptions.organizationId, organizationId)),
     db.select({ clientId: subscriptionEvents.clientId, ...coverageColumns }).from(subscriptionEvents)
-      .where(and(eq(subscriptionEvents.organizationId, organizationId), gte(subscriptionEvents.endsBefore, today)))
+      .where(and(eq(subscriptionEvents.organizationId, organizationId), gte(subscriptionEvents.endsBefore, fromDate)))
       .orderBy(asc(subscriptionEvents.startsOn)),
   ]);
   const periods = new Map<number, Coverage[]>();
@@ -136,14 +137,17 @@ async function subscriptionPaymentSummary(db: BillingReader, organizationId: num
     return { ...row, paidOn: recorded?.paidOn ?? bookedOn, bookedOn, months: recorded?.months ?? null };
   }).sort((first, second) => second.paidOn.localeCompare(first.paidOn) || second.id - first.id);
   const last = payments[0];
-  const active = payments.find(payment => payment.action === 'advance' && payment.coverageKind === 'paid'
-    && payment.startsOn && payment.startsOn <= today && payment.endsBefore && payment.endsBefore > today);
+  const advances = payments.flatMap(payment => payment.action === 'advance' && payment.coverageKind === 'paid'
+    && payment.startsOn && payment.endsBefore && payment.endsBefore > today ? [{
+      amount: payment.amount, paidOn: payment.paidOn, months: payment.months,
+      startsOn: payment.startsOn, paidUntil: addDaysToDateKey(payment.endsBefore, -1),
+    }] : []);
+  const activeAdvance = advances.find(payment => payment.startsOn <= today) ?? null;
+  const upcomingAdvance = advances.filter(payment => payment.startsOn > today)
+    .sort((first, second) => first.startsOn.localeCompare(second.startsOn))[0] ?? null;
   return {
     lastPayment: last ? { amount: last.amount, paidOn: last.paidOn } : null,
-    activeAdvance: active?.startsOn && active.endsBefore ? {
-      amount: active.amount, paidOn: active.paidOn, months: active.months,
-      startsOn: active.startsOn, paidUntil: addDaysToDateKey(active.endsBefore, -1),
-    } : null,
+    activeAdvance, upcomingAdvance,
   };
 }
 
@@ -206,7 +210,7 @@ export type BillingPreview = {
   token: string;
   proposal: BillingProposal;
   current: ReturnType<typeof displayData>;
-  pending: PendingCharge[];
+  pending: (PendingCharge & { coveredByPayment: boolean })[];
   matchingReceipts: PendingCharge[];
   alreadyRecordedReceipts: PendingCharge[];
   nextCycleAmount: number;
@@ -237,7 +241,11 @@ async function loadPreview(db: BillingReader, organizationId: number, client: Cl
       isNotNull(subscriptionEvents.financialTransactionId)));
   const cancelled = new Set(linked.filter(row => row.action === cancelledChargeAction).map(row => row.id));
   const transactions = rows.filter(row => !cancelled.has(row.id));
-  const pending = transactions.filter(row => row.status === 'planned' && wouldAffect(row, proposal)).map(presentTransaction);
+  const coverageAfterConfirmation = proposal.coverage ? [...periods, proposal.coverage] : periods;
+  const pending = transactions.filter(row => row.status === 'planned' && wouldAffect(row, proposal)).map(row => ({
+    ...presentTransaction(row),
+    coveredByPayment: isSubscriptionCharge(row) && currentCoverage(coverageAfterConfirmation, row.transactionDate)?.kind === 'paid',
+  }));
   const { receipt } = proposal;
   let matchingReceipts: PendingCharge[] = [];
   let alreadyRecordedReceipts: PendingCharge[] = [];
@@ -274,7 +282,7 @@ export async function previewSubscription(user: SessionUser, clientId: number, b
   });
 }
 
-function chargeDecisions(value: unknown, pending: PendingCharge[]) {
+function chargeDecisions(value: unknown, pending: BillingPreview['pending']) {
   if (value == null && !pending.length) return new Map<number, ChargeResolution>();
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SubscriptionError('Revise as cobranças pendentes antes de confirmar.', 409);
   const input = value as Record<string, unknown>;
@@ -283,6 +291,9 @@ function chargeDecisions(value: unknown, pending: PendingCharge[]) {
     const decision = input[row.id];
     if (decision !== 'keep' && decision !== 'cancel' && decision !== 'move') {
       throw new SubscriptionError('Escolha o que fazer com cada cobrança pendente.', 409);
+    }
+    if (decision === 'keep' && row.coveredByPayment) {
+      throw new SubscriptionError('Cancele ou reagende a mensalidade de um período já coberto pelo pagamento.', 409);
     }
     return [row.id, decision];
   }));
