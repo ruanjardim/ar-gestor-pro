@@ -243,6 +243,13 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.equal(credit.creditDays, 10);
     assert.equal(credit.receipts.length, 0);
     assert.equal(credit.events[0].actorName, 'Operador 11');
+    await commit({ clientId: 102, action: 'cycle', cycle: 'fourMonths', reason: 'Ciclo de quatro meses' });
+    const fourMonthCycle = await readClient(102);
+    assert.equal(fourMonthCycle.cycle, 'fourMonths');
+    assert.equal(fourMonthCycle.cycleAmount, 120);
+    assert.equal(fourMonthCycle.dueDate, credit.dueDate);
+    assert.equal(fourMonthCycle.creditDays, credit.creditDays);
+    assert.equal(fourMonthCycle.receipts.length, 0);
     await commit({ clientId: 103, action: 'cycle', cycle: 'semiannual', planName: 'Plano familiar', reason: 'Ciclo acertado' });
     await commit({ clientId: 103, action: 'renew', expectedDueDate: today });
     assert.equal((await readClient(103)).dueDate, sixMonths);
@@ -290,14 +297,21 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     const nextYear = addMonthsToDateKey(today, 12);
     assert.equal((await readClient(107)).dueDate, nextYear);
     assert.equal((await readClient(107)).receipts[0].amount, 360);
-    await commit({ ...appended, clientId: 107, amount: '300', months: 12, reason: 'Desconto no pagamento de doze meses' });
+    await commit({ ...appended, clientId: 107, amount: '300', months: 12, resumeCycle: 'eightMonths',
+      reason: 'Desconto no pagamento de doze meses' });
     const annualAdvance = await readClient(107);
     assert.equal(annualAdvance.cycle, 'annual');
-    assert.equal(annualAdvance.nextRegularCycle, 'annual');
+    assert.equal(annualAdvance.nextRegularCycle, 'eightMonths');
+    assert.equal(annualAdvance.cycleAmount, 240);
     assert.equal(annualAdvance.dueDate, addMonthsToDateKey(nextYear, 12));
     assert.deepEqual(annualAdvance.upcomingAdvance, {
       amount: 300, paidOn: today, months: 12, startsOn: nextYear, paidUntil: addDaysToDateKey(annualAdvance.dueDate, -1),
     });
+    const eightMonthProjection = await withOwner(`/api/finance?scope=year&period=${annualAdvance.dueDate.slice(0, 4)}`);
+    assert.equal(eightMonthProjection.status, 200, JSON.stringify(eightMonthProjection.body));
+    assert.deepEqual(eightMonthProjection.body.accounts.receivable.filter(row => row.clientId === 107)
+      .map(row => [row.dueDate, row.amount]), [[annualAdvance.dueDate, 240]]);
+    t.diagnostic('O Financeiro projetou o ciclo de oito meses somente após os doze meses pagos.');
     const paidEnd = addMonthsToDateKey(today, 1);
     const customAccessUntil = addDaysToDateKey(paidEnd, 3);
     const customDueDate = addDaysToDateKey(customAccessUntil, 2);

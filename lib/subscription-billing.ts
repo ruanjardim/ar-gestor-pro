@@ -1,12 +1,28 @@
 import { addDaysToDateKey, addMonthsToDateKey, dateKeyDifference, isDateKey } from './business-date.ts';
 
-export const cycleMonths = { monthly: 1, bimonthly: 2, quarterly: 3, semiannual: 6, annual: 12 } as const;
+export const cycleMonths = {
+  monthly: 1,
+  bimonthly: 2,
+  quarterly: 3,
+  fourMonths: 4,
+  fiveMonths: 5,
+  semiannual: 6,
+  sevenMonths: 7,
+  eightMonths: 8,
+  nineMonths: 9,
+  tenMonths: 10,
+  elevenMonths: 11,
+  annual: 12,
+} as const;
 export type RegularCycle = keyof typeof cycleMonths;
 export type BillingCycle = RegularCycle | 'custom';
-export const cycleLabels: Record<BillingCycle, string> = {
-  monthly: 'Mensal', bimonthly: 'Bimestral', quarterly: 'Trimestral',
-  semiannual: 'Semestral', annual: 'Anual', custom: 'Personalizada',
-};
+
+export function cycleLabel(cycle: BillingCycle) {
+  if (cycle === 'custom') return 'Data específica';
+  const months = cycleMonths[cycle];
+  return months === 1 ? '1 mês' : `${months} meses`;
+}
+
 export const creditLabels = {
   courtesy: 'Cortesia', extension: 'Prorrogação de acesso',
   downtime: 'Compensação por indisponibilidade', bonus: 'Bonificação comercial',

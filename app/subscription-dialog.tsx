@@ -8,8 +8,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { clientDisplayStatus } from '@/lib/client-status';
 import {
-  advancePaymentDates, advancePaymentPrice, advanceReferenceCents, creditLabels, cycleLabels, cycleMonths, MAX_ADVANCE_MONTHS, paymentMethods,
-  type BillingCycle, type CreditKind,
+  advancePaymentDates, advancePaymentPrice, advanceReferenceCents, creditLabels, cycleLabel, cycleMonths, MAX_ADVANCE_MONTHS, paymentMethods,
+  type BillingCycle, type CreditKind, type RegularCycle,
 } from '@/lib/subscription-billing';
 import type { BillingOperation } from '@/lib/subscription-planning';
 import type { BillingPreview, subscriptionDetails } from '@/lib/subscription-service';
@@ -55,8 +55,8 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 
 function CycleOptions({ custom = false }: { custom?: boolean }) {
   return <>
-    {Object.keys(cycleMonths).map(cycle => <option key={cycle} value={cycle}>{cycleLabels[cycle as BillingCycle]}</option>)}
-    {custom && <option value="custom">{cycleLabels.custom}</option>}
+    {(Object.keys(cycleMonths) as RegularCycle[]).map(cycle => <option key={cycle} value={cycle}>{cycleLabel(cycle)}</option>)}
+    {custom && <option value="custom">{cycleLabel('custom')}</option>}
   </>;
 }
 
@@ -80,8 +80,8 @@ function Summary({ details }: { details: Details }) {
     <dl className="subscription-summary">
     <div><dt>Plano contratado</dt><dd>{details.planName || 'Sem nome informado'}</dd></div>
     <div><dt>Valor mensal de referência</dt><dd>{currency.format(details.monthlyAmount)}</dd></div>
-    <div><dt>Periodicidade atual</dt><dd>{cycleLabels[details.cycle]}</dd></div>
-    <div><dt>Periodicidade futura</dt><dd>{cycleLabels[details.nextRegularCycle]}</dd></div>
+    <div><dt>Periodicidade atual</dt><dd>{cycleLabel(details.cycle)}</dd></div>
+    <div><dt>Periodicidade futura</dt><dd>{cycleLabel(details.nextRegularCycle)}</dd></div>
     <div><dt>Valor do próximo ciclo</dt><dd>{currency.format(details.cycleAmount)}</dd></div>
     <div><dt>Último pagamento</dt><dd>{lastPayment}</dd></div>
     <div><dt>Valor do último pagamento</dt><dd>{details.lastPayment ? currency.format(details.lastPayment.amount) : '—'}</dd></div>
@@ -183,17 +183,17 @@ function OperationForm({ action, details, busy, onPreview }: {
       {manualDates && <small className="text-muted-foreground">Dias extras de acesso são registrados como prorrogação sem cobrança.</small>}
       <div className="client-form-grid">
         <Field label="Ciclo após a cobertura paga"><select name="resumeCycle" defaultValue="keep">
-          <option value="keep">Manter {cycleLabels[details.nextRegularCycle].toLocaleLowerCase('pt-BR')}</option><CycleOptions />
+          <option value="keep">Manter ciclo de {cycleLabel(details.nextRegularCycle)}</option><CycleOptions />
         </select></Field>
       </div>
       <Field label="Observações administrativas"><Textarea name="reason" rows={3} maxLength={1000} /></Field>
     </>}
     {action === 'cycle' && <div className="client-form-grid">
       <Field label="Plano contratado"><Input name="planName" maxLength={191} defaultValue={details.planName} /></Field>
-      <Field label="Periodicidade"><select name="cycle" value={cycle} onChange={event => setCycle(event.target.value as BillingCycle)}><CycleOptions custom /></select></Field>
+      <Field label="Intervalo entre cobranças"><select name="cycle" value={cycle} onChange={event => setCycle(event.target.value as BillingCycle)}><CycleOptions custom /></select></Field>
       {cycle === 'custom' && <>
         <Field label="Data da próxima cobrança"><Input name="nextDueDate" type="date" defaultValue={details.dueDate} min={today} required /></Field>
-        <Field label="Ciclo após o vencimento personalizado"><select name="nextRegularCycle" defaultValue={details.nextRegularCycle}><CycleOptions /></select></Field>
+        <Field label="Intervalo após essa cobrança"><select name="nextRegularCycle" defaultValue={details.nextRegularCycle}><CycleOptions /></select></Field>
       </>}
     </div>}
     {action === 'due' && <Field label="Novo vencimento"><Input name="nextDueDate" type="date" defaultValue={details.dueDate} min={today} required /></Field>}
@@ -228,8 +228,8 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
       <div><dt>Novo vencimento</dt><dd>{formatDate(proposal.nextDueDate)}</dd></div>
       <div><dt>Acesso vigente até</dt><dd>{current.accessUntil ? formatDate(current.accessUntil)
         : current.legacyAccessUntil ? `${formatDate(current.legacyAccessUntil)} (previsto)` : '—'}</dd></div>
-      {proposal.action === 'advance' && <div><dt>Periodicidade atual</dt><dd>{cycleLabels[current.cycle]}</dd></div>}
-      <div><dt>Ciclo da próxima cobrança</dt><dd>{cycleLabels[proposal.settings.nextRegularCycle]}</dd></div>
+      {proposal.action === 'advance' && <div><dt>Periodicidade atual</dt><dd>{cycleLabel(current.cycle)}</dd></div>}
+      <div><dt>Ciclo da próxima cobrança</dt><dd>{cycleLabel(proposal.settings.nextRegularCycle)}</dd></div>
       <div><dt>Valor do próximo ciclo</dt><dd>{currency.format(nextCycleAmount)}</dd></div>
       <div><dt>Impacto no caixa</dt><dd>{selectedReceipt
         ? 'Vincular receita já realizada'
@@ -288,8 +288,8 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
     <section>
       <h3>Coberturas e alterações administrativas</h3>
       {details.events.length ? <ul className="subscription-history">{details.events.map(event => {
-        const before = event.beforeState as { dueDate?: string; cycle?: BillingCycle; nextRegularCycle?: BillingCycle };
-        const after = event.afterState as { dueDate?: string; cycle?: BillingCycle; nextRegularCycle?: BillingCycle; receipt?: {
+        const before = event.beforeState as { dueDate?: string; cycle?: BillingCycle; nextRegularCycle?: RegularCycle };
+        const after = event.afterState as { dueDate?: string; cycle?: BillingCycle; nextRegularCycle?: RegularCycle; receipt?: {
           method: keyof typeof paymentMethods; months: number; paidOn?: string; bookedOn?: string;
         } };
         return <li key={event.id}>
@@ -297,9 +297,9 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
           <span>{formatTimestamp(event.createdAt)} · {event.actorName || 'Operador removido'}</span>
           {event.startsOn && event.endsBefore && <span>Cobertura de {formatDate(event.startsOn)} até {formatDate(addDaysToDateKey(event.endsBefore, -1))}</span>}
           {before.dueDate && after.dueDate && before.dueDate !== after.dueDate && <span>Vencimento de {formatDate(before.dueDate)} para {formatDate(after.dueDate)}</span>}
-          {before.cycle && after.cycle && before.cycle !== after.cycle && <span>Ciclo de {cycleLabels[before.cycle]} para {cycleLabels[after.cycle]}</span>}
+          {before.cycle && after.cycle && before.cycle !== after.cycle && <span>Ciclo de {cycleLabel(before.cycle)} para {cycleLabel(after.cycle)}</span>}
           {before.cycle === after.cycle && before.nextRegularCycle && after.nextRegularCycle && before.nextRegularCycle !== after.nextRegularCycle
-            && <span>Próxima cobrança {cycleLabels[after.nextRegularCycle].toLocaleLowerCase('pt-BR')}</span>}
+            && <span>Intervalo futuro de {cycleLabel(before.nextRegularCycle)} para {cycleLabel(after.nextRegularCycle)}</span>}
           {after.receipt && <span>{paymentMethods[after.receipt.method] ?? 'Forma não registrada'} · {after.receipt.months} mês(es)</span>}
           {after.receipt?.bookedOn && after.receipt.paidOn !== after.receipt.bookedOn
             && <span>Pagamento informado em {formatDate(after.receipt.paidOn)} · baixa no Financeiro em {formatDate(after.receipt.bookedOn)}</span>}

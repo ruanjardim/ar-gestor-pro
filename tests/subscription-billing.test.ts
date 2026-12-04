@@ -22,15 +22,31 @@ void test('mantém renovação mensal e o preço de clientes existentes', () => 
   assert.equal(renewed.nextDueDate, '2027-01-02');
 });
 
-void test('calcula valores e datas de ciclos bimestral, trimestral, semestral e anual', () => {
+void test('permite alterar e renovar com qualquer intervalo de 1 a 12 meses', () => {
   for (const [cycle, months, due] of [
-    ['bimonthly', 2, '2027-02-02'], ['quarterly', 3, '2027-03-02'],
-    ['semiannual', 6, '2027-06-02'], ['annual', 12, '2027-12-02'],
+    ['monthly', 1, '2027-01-02'], ['bimonthly', 2, '2027-02-02'], ['quarterly', 3, '2027-03-02'],
+    ['fourMonths', 4, '2027-04-02'], ['fiveMonths', 5, '2027-05-02'], ['semiannual', 6, '2027-06-02'],
+    ['sevenMonths', 7, '2027-07-02'], ['eightMonths', 8, '2027-08-02'], ['nineMonths', 9, '2027-09-02'],
+    ['tenMonths', 10, '2027-10-02'], ['elevenMonths', 11, '2027-11-02'], ['annual', 12, '2027-12-02'],
   ] as const) {
-    const settings = { ...monthly, cycle, nextRegularCycle: cycle };
-    assert.equal(cycleCharge(29.99, settings), 2999 * months / 100);
-    assert.deepEqual(renewalAfter(today, settings), { cycle, nextDueDate: due });
+    const changed = planBillingOperation(client, monthly, [], today, { action: 'cycle', cycle, reason: 'Intervalo combinado' });
+    assert.equal(changed.settings.cycle, cycle);
+    assert.equal(changed.settings.nextRegularCycle, cycle);
+    assert.equal(changed.nextDueDate, today);
+    assert.equal(changed.receipt, null);
+    const renewal = planBillingOperation({ ...client, amount: 29.99 }, changed.settings, [], today,
+      { action: 'renew', expectedDueDate: today });
+    assert.equal(renewal.nextDueDate, due);
+    assert.equal(renewal.receipt?.months, months);
+    assert.equal(renewal.receipt?.amount, 2999 * months / 100);
   }
+});
+
+void test('rejeita intervalos fora da faixa e impede usar data específica como ciclo futuro', () => {
+  for (const cycle of ['0', '13', '4.5', 'toString']) {
+    assert.throws(() => planBillingOperation(client, monthly, [], today, { action: 'cycle', cycle, reason: 'Teste' }), /1 a 12 meses/);
+  }
+  assert.throws(() => planBillingOperation(client, monthly, [], today, { ...advance, resumeCycle: 'custom' }), /1 a 12 meses/);
 });
 
 void test('registra seis meses com última data inclusiva e vencimento no dia seguinte', () => {
@@ -188,13 +204,13 @@ void test('começa em 04/12/2026, cobre sete meses e volta a cobrar mensalmente 
 
 void test('modalidade personalizada usa uma data e retoma o ciclo regular escolhido', () => {
   const result = planBillingOperation(client, monthly, [], today, {
-    action: 'cycle', cycle: 'custom', nextRegularCycle: 'quarterly', nextDueDate: '2026-12-20',
+    action: 'cycle', cycle: 'custom', nextRegularCycle: 'fiveMonths', nextDueDate: '2026-12-20',
     reason: 'Data combinada', planName: 'Plano família',
   });
   assert.equal(result.settings.planName, 'Plano família');
   assert.equal(result.receipt, null);
-  assert.equal(cycleCharge(client.amount, result.settings), 90);
-  assert.deepEqual(renewalAfter(result.nextDueDate, result.settings), { cycle: 'quarterly', nextDueDate: '2027-03-20' });
+  assert.equal(cycleCharge(client.amount, result.settings), 150);
+  assert.deepEqual(renewalAfter(result.nextDueDate, result.settings), { cycle: 'fiveMonths', nextDueDate: '2027-05-20' });
 });
 
 void test('alteração administrativa exige motivo e não reconhece receita nem cobertura de pagamento', () => {

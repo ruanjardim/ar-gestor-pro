@@ -1,8 +1,8 @@
 import { addDaysToDateKey, addMonthsToDateKey, isDateKey } from './business-date.ts';
 import {
-  advancePaymentDates, advancePaymentPrice, coverageBoundaries, creditLabels, cycleCharge, cycleLabels, cycleMonths, legacyReliefActive, MAX_ADVANCE_MONTHS,
+  advancePaymentDates, advancePaymentPrice, coverageBoundaries, creditLabels, cycleCharge, cycleMonths, legacyReliefActive, MAX_ADVANCE_MONTHS,
   paymentMethods, periodConflicts, renewalAfter,
-  type BillingClientState, type BillingCycle, type Coverage, type CreditKind, type PaymentMethod,
+  type BillingClientState, type Coverage, type CreditKind, type PaymentMethod,
   type RegularCycle, type SubscriptionSettings,
 } from './subscription-billing.ts';
 
@@ -47,7 +47,7 @@ function integer(value: unknown, max: number, label: string) {
 
 function regularCycle(value: unknown) {
   const result = input(value);
-  if (!Object.hasOwn(cycleMonths, result)) throw new SubscriptionError('Selecione uma periodicidade válida.');
+  if (!Object.hasOwn(cycleMonths, result)) throw new SubscriptionError('Selecione um intervalo de cobrança de 1 a 12 meses.');
   return result as RegularCycle;
 }
 
@@ -116,16 +116,15 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
   } else if (action === 'due' || action === 'cycle') {
     if (!reason) throw new SubscriptionError('Informe o motivo da alteração.');
     if (action === 'cycle') {
-      const cycle = input(body.cycle);
-      if (!Object.hasOwn(cycleLabels, cycle)) throw new SubscriptionError('Selecione uma periodicidade válida.');
+      const cycle = input(body.cycle) === 'custom' ? 'custom' : regularCycle(body.cycle);
       if ('planName' in body) {
         const planName = input(body.planName);
         if (planName.length > 191) throw new SubscriptionError('O nome do plano deve ter até 191 caracteres.');
         result.settings.planName = planName;
       }
-      result.settings.cycle = cycle as BillingCycle;
+      result.settings.cycle = cycle;
       result.settings.nextRegularCycle = cycle === 'custom'
-        ? regularCycle(body.nextRegularCycle ?? settings.nextRegularCycle) : regularCycle(cycle);
+        ? regularCycle(body.nextRegularCycle ?? settings.nextRegularCycle) : cycle;
       if (cycle === 'custom') result.nextDueDate = date(body.nextDueDate, 'a próxima cobrança personalizada');
     } else {
       result.nextDueDate = date(body.nextDueDate, 'o novo vencimento');
