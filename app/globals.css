@@ -197,16 +197,20 @@ select { width:100%; min-height:42px; padding:0 12px; border:1px solid var(--inp
 .client-technical-item code { padding:2px 5px; border:1px solid var(--technical-code-border); border-radius:5px; background:var(--technical-code-bg); color:var(--technical-code); font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace; font-size:.68rem; font-weight:750; }
 .client-technical-empty { color:var(--muted-foreground)!important; }
 .client-table { width:100%; table-layout:fixed; }
-.client-table .client-col-name { width:25%; }
-.client-table .client-col-technical { width:28%; }
+@media screen and (min-width:768px) {
+  .client-table { min-width:60rem; }
+}
+.client-table .client-col-name { width:22%; }
+.client-table .client-col-technical { width:25%; }
 .client-table .client-col-phone { width:11%; }
 .client-table .client-col-category { width:9%; }
-.client-table .client-col-due { width:9%; }
-.client-table .client-col-value { width:6%; }
-.client-table .client-col-status { width:12%; }
+.client-table .client-col-due { width:10%; }
+.client-table .client-col-value { width:10%; }
+.client-table .client-col-status { width:13%; }
 .client-table th,.client-table td { vertical-align:middle; }
-.client-table td[data-label='Telefone'],.client-table td[data-label='Vencimento'],.client-table td[data-label='Valor'],.client-table td[data-label='Status'] { white-space:nowrap; }
-.client-table td[data-label='Status'] .status { display:inline-flex; justify-content:center; max-width:100%; white-space:nowrap; }
+.client-table th { white-space:normal; overflow-wrap:anywhere; }
+.client-table td[data-label='Telefone'],.client-table td[data-label='Vencimento'] { white-space:nowrap; }
+.client-table td[data-label='Status'] .status { display:inline-flex; justify-content:center; max-width:100%; white-space:normal; }
 .client-technical-item span,.client-technical-item code { max-width:100%; overflow-wrap:anywhere; }
 .client-name-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
 .client-name-actions>button,.client-more-trigger { min-height:32px; }
