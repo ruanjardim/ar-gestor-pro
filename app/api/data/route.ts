@@ -199,6 +199,7 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
 
   const subscription = registrationObject(registration?.subscription);
   const payment = registrationObject(registration?.payment);
+  const benefit = registrationObject(registration?.benefit);
   let registrationRequest: { requestId: string; requestHash: string } | null = null;
   if (registration) {
     const requestId = textValue(registration.requestId);
@@ -206,7 +207,7 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
       throw new SubscriptionError('Identificador do cadastro inválido. Abra um novo formulário de cadastro.');
     }
     if (!isDateKey(dueDate)) throw new SubscriptionError('Informe uma data válida para a próxima cobrança.');
-    if (subscription || payment) requireSubscriptionPermission(user);
+    if (subscription || payment || benefit) requireSubscriptionPermission(user);
     registrationRequest = {
       requestId: requestId.toLowerCase(),
       requestHash: subscriptionRequestHash({ actorId: user.id, fields: { ...body, duplicateResolution: undefined } }),
@@ -252,7 +253,7 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
       }
     }
     const initialBilling = registrationRequest
-      ? planClientRegistration({ dueDate, amount }, today, subscription, payment) : null;
+      ? planClientRegistration({ dueDate, amount }, today, subscription, payment, benefit) : null;
     const clientScope = and(eq(clients.id, clientId ?? 0), eq(clients.organizationId, organizationId));
     let whatsapp = requestedWhatsapp ?? '';
     let previousAmount: number | undefined;

@@ -17,6 +17,7 @@ type TransactionRow = typeof financialTransactions.$inferSelect;
 type EventRow = typeof subscriptionEvents.$inferSelect;
 type ChargeResolution = 'keep' | 'cancel' | 'move';
 export const cancelledChargeAction = 'cancel_charge';
+const recordedPaymentActions = ['advance', 'renew', 'initial_payment'];
 
 export function canManageSubscriptions(user: Pick<SessionUser, 'role' | 'platformAdmin' | 'financeAccess'>) {
   return user.role === 'master' || user.platformAdmin || user.financeAccess;
@@ -125,7 +126,7 @@ async function subscriptionPaymentSummary(db: BillingReader, organizationId: num
     transactionDate: financialTransactions.transactionDate, afterState: subscriptionEvents.afterState, ...coverageColumns,
   }).from(financialTransactions).leftJoin(subscriptionEvents, and(
     eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId),
-    eq(subscriptionEvents.financialTransactionId, financialTransactions.id), inArray(subscriptionEvents.action, ['advance', 'renew']),
+    eq(subscriptionEvents.financialTransactionId, financialTransactions.id), inArray(subscriptionEvents.action, recordedPaymentActions),
   )).where(and(
     eq(financialTransactions.organizationId, organizationId), eq(financialTransactions.clientId, clientId),
     eq(financialTransactions.type, 'income'), eq(financialTransactions.status, 'realized'),
@@ -145,7 +146,7 @@ async function subscriptionPaymentSummary(db: BillingReader, organizationId: num
     }] : []);
   const activeAdvance = advances.find(payment => payment.startsOn <= today) ?? null;
   const upcomingAdvance = advances.filter(payment => payment.startsOn > today)
-    .sort((first, second) => first.startsOn.localeCompare(second.startsOn))[0] ?? null;
+    .sort((first, second) => first.startsOn.localeCompare(second.startsOn)).at(0) ?? null;
   return {
     lastPayment: last ? { amount: last.amount, paidOn: last.paidOn } : null,
     activeAdvance, upcomingAdvance,
@@ -207,33 +208,59 @@ export const subscriptionRequestHash = (value: unknown) => createHash('sha256').
 })).digest('hex');
 
 async function insertSubscriptionReceipt(db: BillingWriter, user: SessionUser, client: Pick<ClientRow, 'id' | 'name'>,
-  proposal: BillingProposal, now: string) {
+  proposal: BillingProposal, now: string, initialReceipt = false) {
   if (!proposal.receipt) return null;
   const { amount, paidOn } = proposal.receipt;
-  const advance = proposal.action === 'advance';
+  const advance = proposal.action === 'advance' && !initialReceipt;
+  const description = initialReceipt ? 'Primeiro recebimento' : advance ? 'Pagamento antecipado' : 'Recebimento';
   const [entry] = await db.insert(financialTransactions).values({
     organizationId: user.organizationId, clientId: client.id, createdBy: user.id, type: 'income',
     category: advance ? 'Assinatura antecipada' : 'Mensalidade de cliente',
-    description: (advance ? `Pagamento antecipado de ${client.name}` : `Recebimento de ${client.name}`).slice(0, 300),
+    description: `${description} de ${client.name}`.slice(0, 300),
     amount, transactionDate: paidOn, settledDate: paidOn, status: 'realized',
-    source: advance ? 'subscription_advance' : 'client_payment', createdAt: now,
+    source: initialReceipt ? 'client_initial_payment' : advance ? 'subscription_advance' : 'client_payment', createdAt: now,
   }).$returningId();
   return entry.id;
 }
 
+async function insertCoverageCredit(db: BillingWriter, user: SessionUser, clientId: number, coverage: Coverage,
+  entry: { reason: string; requestHash: string; createdAt: string; beforeState: unknown; afterState: unknown }) {
+  await db.insert(subscriptionEvents).values({
+    organizationId: user.organizationId, clientId, actorId: user.id, action: 'credit', reason: entry.reason,
+    startsOn: coverage.startsOn, endsBefore: coverage.endsBefore, coverageKind: coverage.kind,
+    requestId: randomUUID(), requestHash: entry.requestHash, createdAt: entry.createdAt,
+    beforeState: JSON.stringify(entry.beforeState), afterState: JSON.stringify(entry.afterState),
+  });
+}
+
 export async function recordClientRegistration(db: BillingWriter, user: SessionUser, client: Pick<ClientRow, 'id' | 'name'>,
   billing: ReturnType<typeof planClientRegistration>, request: { requestId: string; requestHash: string }, now: string) {
-  const { advance, settings, dueDate } = billing;
-  const transactionId = advance ? await insertSubscriptionReceipt(db, user, client, advance, now) : null;
+  const { advance, credit, settings, dueDate, initialReceipt } = billing;
+  const transactionId = advance ? await insertSubscriptionReceipt(db, user, client, advance, now, initialReceipt) : null;
   await db.insert(clientSubscriptions).values({ clientId: client.id, organizationId: user.organizationId, ...settings });
-  await db.insert(subscriptionEvents).values({
-    organizationId: user.organizationId, clientId: client.id, actorId: user.id, action: advance ? 'advance' : 'create',
+  const [event] = await db.insert(subscriptionEvents).values({
+    organizationId: user.organizationId, clientId: client.id, actorId: user.id,
+    action: initialReceipt ? 'initial_payment' : advance ? 'advance' : 'create',
     reason: advance?.reason || 'Configuração inicial no cadastro do cliente',
     startsOn: advance?.coverage?.startsOn, endsBefore: advance?.coverage?.endsBefore, coverageKind: advance?.coverage?.kind,
     financialTransactionId: transactionId, ...request, createdAt: now, beforeState: '{}',
     afterState: JSON.stringify({ ...settings, dueDate, receipt: advance?.receipt,
       advancePrice: advance?.advancePrice, dateAdjustment: advance?.dateAdjustment }),
-  });
+  }).$returningId();
+  if (advance?.accessExtension) {
+    await insertCoverageCredit(db, user, client.id, advance.accessExtension, {
+      reason: advance.reason || 'Extensão de acesso no cadastro inicial', requestHash: request.requestHash, createdAt: now,
+      beforeState: { paidUntil: advance.dateAdjustment?.calculatedAccessUntil },
+      afterState: { coverage: advance.accessExtension, registrationEventId: event.id },
+    });
+  }
+  if (credit?.coverage) {
+    await insertCoverageCredit(db, user, client.id, credit.coverage, {
+      reason: credit.reason, requestHash: request.requestHash, createdAt: now,
+      beforeState: { dueDate: credit.previousDueDate },
+      afterState: { coverage: credit.coverage, dueDate, registrationEventId: event.id },
+    });
+  }
 }
 
 export type PendingCharge = Pick<TransactionRow, 'id' | 'description' | 'amount' | 'transactionDate'>;
@@ -292,7 +319,7 @@ async function loadPreview(db: BillingReader, organizationId: number, client: Cl
       .sort((first, second) => daysFromPayment(first) - daysFromPayment(second) || second.id - first.id);
     alreadyRecordedReceipts = sameAmount.filter(row => {
       const link = links.get(row.id);
-      return link && (link.action === 'advance' || link.action === 'renew')
+      return link && recordedPaymentActions.includes(link.action)
         && (nearby(row.settledDate || row.transactionDate) || nearby(recordedReceipt(link.afterState)?.paidOn ?? ''));
     }).map(presentTransaction);
   }
@@ -426,13 +453,11 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
       }),
     }).$returningId();
     if (accessExtension) {
-      await tx.insert(subscriptionEvents).values({
-        organizationId, clientId, actorId: user.id, action: 'credit',
+      await insertCoverageCredit(tx, user, clientId, accessExtension, {
         reason: proposal.reason || 'Extensão de acesso na personalização do pagamento antecipado',
-        startsOn: accessExtension.startsOn, endsBefore: accessExtension.endsBefore, coverageKind: accessExtension.kind,
-        requestId: randomUUID(), requestHash, createdAt: now,
-        beforeState: JSON.stringify({ paidUntil: dateAdjustment?.calculatedAccessUntil }),
-        afterState: JSON.stringify({ coverage: accessExtension, advanceEventId: event.id }),
+        requestHash, createdAt: now,
+        beforeState: { paidUntil: dateAdjustment?.calculatedAccessUntil },
+        afterState: { coverage: accessExtension, advanceEventId: event.id },
       });
     }
     await writeAudit(user, `subscription_${proposal.action}`, 'client', clientId,

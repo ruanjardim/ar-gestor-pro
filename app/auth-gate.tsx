@@ -16,9 +16,14 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
-import GestorApp, { type CurrentUser } from './gestor-app';
+import GestorApp, { clientRegistrationPath, type CurrentUser } from './gestor-app';
 
 type AuthMode = 'login' | 'app';
+
+function pathAfterLogin() {
+  const next = new URLSearchParams(window.location.search).get('next');
+  return next === clientRegistrationPath ? clientRegistrationPath : '/dashboard';
+}
 
 export default function AuthGate({ mode, children }: { mode: AuthMode; children?: ReactNode }) {
   const router = useRouter();
@@ -35,8 +40,11 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
       .then((result) => {
         const authenticatedUser = result.user ?? null;
         setUser(authenticatedUser);
-        if (mode === 'login' && authenticatedUser) router.replace('/dashboard');
-        if (mode === 'app' && !authenticatedUser) router.replace('/login');
+        if (mode === 'login' && authenticatedUser) router.replace(pathAfterLogin());
+        if (mode === 'app' && !authenticatedUser) {
+          const onRegistrationPage = window.location.pathname === clientRegistrationPath;
+          router.replace(onRegistrationPage ? `/login?next=${encodeURIComponent(clientRegistrationPath)}` : '/login');
+        }
       })
       .catch((caught: unknown) => {
         if (caught instanceof DOMException && caught.name === 'AbortError') return;
@@ -60,7 +68,7 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
       const result = await response.json() as { user?: CurrentUser; error?: string };
       if (!response.ok || !result.user) throw new Error(result.error ?? 'Não foi possível entrar.');
       setUser(result.user);
-      router.replace('/dashboard');
+      router.replace(pathAfterLogin());
       router.refresh();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Não foi possível entrar.');

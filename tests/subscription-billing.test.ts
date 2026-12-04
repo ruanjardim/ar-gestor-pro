@@ -73,6 +73,33 @@ void test('no cadastro, a data específica respeita a cobertura e pode ser defin
   assert.throws(() => planClientRegistration({ ...client, dueDate: '2027-02-01' }, today, subscription, payment), /02\/02\/2027/);
 });
 
+void test('no cadastro, o primeiro recebimento, a extensão e a cortesia usam períodos distintos', () => {
+  const config = { cycle: 'fourMonths', nextRegularCycle: 'monthly', manualDue: true };
+  const payment = { mode: 'first', amount: '100,00', paidOn: today, method: 'pix', startsOn: today, accessUntil: '2027-04-04' };
+  const benefit = { creditKind: 'courtesy', unit: 'days', quantity: '7', reason: 'Cortesia inicial' };
+  const result = planClientRegistration({ ...client, dueDate: '2027-04-15' }, today, config, payment, benefit);
+  assert.equal(result.initialReceipt, true);
+  assert.equal(result.advance?.receipt?.months, 4);
+  assert.equal(result.advance?.receipt?.amount, 100);
+  assert.deepEqual(result.advance?.coverage, { startsOn: today, endsBefore: '2027-04-02', kind: 'paid' });
+  assert.deepEqual(result.advance?.accessExtension, { startsOn: '2027-04-02', endsBefore: '2027-04-05', kind: 'extension' });
+  assert.deepEqual(result.credit?.coverage, { startsOn: '2027-04-05', endsBefore: '2027-04-12', kind: 'courtesy' });
+  assert.equal(result.settings.cycle, 'fourMonths');
+  assert.equal(result.settings.nextRegularCycle, 'monthly');
+  assert.equal(result.dueDate, '2027-04-15');
+  assert.throws(() => planClientRegistration({ ...client, dueDate: '2027-04-11' }, today, config, payment, benefit), /12\/04\/2027/);
+});
+
+void test('no cadastro, a cortesia sem recebimento protege o período até a primeira cobrança', () => {
+  const initial = planClientRegistration({ ...client, dueDate: '2026-12-09' }, today,
+    { cycle: 'monthly' }, null, { startsOn: today, creditKind: 'courtesy', unit: 'until',
+      accessUntil: '2026-12-08', reason: 'Período de demonstração' });
+  assert.equal(initial.advance, null);
+  assert.equal(initial.credit?.receipt, null);
+  assert.deepEqual(initial.credit?.coverage, { startsOn: today, endsBefore: '2026-12-09', kind: 'courtesy' });
+  assert.equal(initial.dueDate, '2026-12-09');
+});
+
 void test('registra seis meses com última data inclusiva e vencimento no dia seguinte', () => {
   const result = planBillingOperation(client, monthly, [], today, advance);
   assert.deepEqual(result.coverage, { startsOn: today, endsBefore: '2027-06-02', kind: 'paid' });

@@ -28,6 +28,8 @@ export const creditLabels = {
   downtime: 'Compensação por indisponibilidade', bonus: 'Bonificação comercial',
 } as const;
 export type CreditKind = keyof typeof creditLabels;
+export const creditLimits = { days: 3650, months: 120 } as const;
+export type CreditUnit = keyof typeof creditLimits | 'until';
 export const paymentMethods = { pix: 'PIX', cash: 'Dinheiro', card: 'Cartão', transfer: 'Transferência', other: 'Outro' } as const;
 export type PaymentMethod = keyof typeof paymentMethods;
 export const MAX_ADVANCE_MONTHS = 12;
@@ -105,6 +107,13 @@ export function coverageBoundaries(client: BillingClientState, periods: readonly
     ? addDaysToDateKey(client.billingEndsAt, 1) : today;
   const protectedThrough = recordedBoundary > legacyBoundary ? recordedBoundary : legacyBoundary;
   return { protectedThrough, appendAt: client.dueDate > protectedThrough ? client.dueDate : protectedThrough };
+}
+
+export function creditEndBefore(startsOn: string, unit: CreditUnit, quantity: number, accessUntil = '') {
+  if (!isDateKey(startsOn)) return null;
+  if (unit === 'until') return isDateKey(accessUntil) && accessUntil >= startsOn ? addDaysToDateKey(accessUntil, 1) : null;
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > creditLimits[unit]) return null;
+  return unit === 'days' ? addDaysToDateKey(startsOn, quantity) : addMonthsToDateKey(startsOn, quantity);
 }
 
 const dateBr = (value: string) => value.split('-').reverse().join('/');

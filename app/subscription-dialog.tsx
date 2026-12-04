@@ -8,7 +8,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { clientDisplayStatus } from '@/lib/client-status';
 import {
-  advancePaymentDates, advancePaymentPrice, advanceReferenceCents, creditLabels, cycleLabel, cycleMonths, MAX_ADVANCE_MONTHS, paymentMethods,
+  advancePaymentDates, advancePaymentPrice, advanceReferenceCents, creditLabels, creditLimits, cycleLabel, cycleMonths, MAX_ADVANCE_MONTHS, paymentMethods,
   type BillingCycle, type CreditKind, type RegularCycle,
 } from '@/lib/subscription-billing';
 import type { BillingOperation } from '@/lib/subscription-planning';
@@ -28,6 +28,7 @@ const actions: Record<BillingOperation, string> = {
 };
 const eventLabels: Record<string, string> = {
   create: 'Assinatura cadastrada',
+  initial_payment: 'Primeiro recebimento',
   advance: 'Pagamento antecipado', cycle: 'Alteração de periodicidade', due: 'Alteração de vencimento',
   credit: 'Benefício concedido', renew: 'Recebimento e renovação', relief: 'Alteração de isenção', cancel_charge: 'Cobrança planejada cancelada',
 };
@@ -38,6 +39,7 @@ const formatTimestamp = (value: string) => new Date(value).toLocaleString('pt-BR
 const differenceLabel = (cents: number | undefined) => cents && cents > 0 ? 'Desconto concedido'
   : cents && cents < 0 ? 'Valor acima da referência' : 'Diferença comercial';
 const formatCents = (cents: number | null | undefined) => cents == null ? '—' : currency.format(cents / 100);
+const formatMoney = (value: number) => Number.isFinite(value) ? currency.format(value) : '—';
 
 async function request<T>(path: string, init?: RequestInit, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, { ...init, cache: 'no-store', signal });
@@ -61,13 +63,19 @@ export function CycleOptions({ custom = false }: { custom?: boolean }) {
   </>;
 }
 
-function Summary({ details }: { details: Details }) {
+type SummaryDetails = Pick<Details, 'planName' | 'monthlyAmount' | 'cycle' | 'nextRegularCycle' | 'cycleAmount' | 'dueDate'
+  | 'activeAdvance' | 'upcomingAdvance' | 'lastPayment' | 'lastPaidAt' | 'blockStatus' | 'billingStatus' | 'billingEndsAt'
+  | 'kind' | 'accessUntil' | 'legacyAccessUntil' | 'paidUntil' | 'creditDays' | 'grantedCredits'>;
+
+export function SubscriptionSummary({ details, draft = false }: { details: SummaryDetails; draft?: boolean }) {
   const advance = details.activeAdvance ?? details.upcomingAdvance;
   const status = clientDisplayStatus({
     ...details, coverage: { kind: details.kind, accessUntil: details.accessUntil, advancePaid: Boolean(details.activeAdvance) },
   });
   const blocked = status.key === 'temporary-blocked' || status.key === 'permanently-blocked';
-  const financial = status.overdueDays > 0 && status.key !== 'courtesy' && status.key !== 'exempt'
+  const scheduled = draft && !details.kind && !status.overdueDays;
+  const futureStatus = details.paidUntil ? 'Cobertura paga programada' : details.creditDays ? 'Benefício programado' : 'A receber';
+  const financial = scheduled ? futureStatus : status.overdueDays > 0 && status.key !== 'courtesy' && status.key !== 'exempt'
     ? 'Em atraso' : status.label;
   const lastPayment = details.lastPayment ? formatDate(details.lastPayment.paidOn) : details.lastPaidAt
     ? new Date(details.lastPaidAt).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '—';
@@ -80,10 +88,10 @@ function Summary({ details }: { details: Details }) {
     </div>}
     <dl className="subscription-summary">
     <div><dt>Plano contratado</dt><dd>{details.planName || 'Sem nome informado'}</dd></div>
-    <div><dt>Valor mensal de referência</dt><dd>{currency.format(details.monthlyAmount)}</dd></div>
+    <div><dt>Valor mensal de referência</dt><dd>{formatMoney(details.monthlyAmount)}</dd></div>
     <div><dt>Periodicidade atual</dt><dd>{cycleLabel(details.cycle)}</dd></div>
     <div><dt>Periodicidade futura</dt><dd>{cycleLabel(details.nextRegularCycle)}</dd></div>
-    <div><dt>Valor do próximo ciclo</dt><dd>{currency.format(details.cycleAmount)}</dd></div>
+    <div><dt>Valor do próximo ciclo</dt><dd>{formatMoney(details.cycleAmount)}</dd></div>
     <div><dt>Último pagamento</dt><dd>{lastPayment}</dd></div>
     <div><dt>Valor do último pagamento</dt><dd>{details.lastPayment ? currency.format(details.lastPayment.amount) : '—'}</dd></div>
     {advance && <div><dt>Valor recebido para esta cobertura</dt><dd>{currency.format(advance.amount)} · {formatDate(advance.paidOn)}</dd></div>}
@@ -206,7 +214,7 @@ function OperationForm({ action, details, busy, onPreview }: {
         <option value="days">Dias</option><option value="months">Meses</option><option value="until">Até uma data</option>
       </select></Field>
       {unit === 'until' ? <Field label="Último dia de acesso"><Input name="accessUntil" type="date" required /></Field>
-        : <Field label={unit === 'days' ? 'Quantidade de dias' : 'Quantidade de meses'}><Input key={unit} name="quantity" type="number" min="1" max={unit === 'days' ? 3650 : 120} defaultValue={unit === 'days' ? '7' : '1'} required /></Field>}
+        : <Field label={unit === 'days' ? 'Quantidade de dias' : 'Quantidade de meses'}><Input key={unit} name="quantity" type="number" min="1" max={unit === 'days' ? creditLimits.days : creditLimits.months} defaultValue={unit === 'days' ? '7' : '1'} required /></Field>}
     </div>}
     {action !== 'advance' && action !== 'renew' && <Field label="Motivo da alteração"><Textarea name="reason" rows={3} maxLength={1000} required /></Field>}
     <Button type="submit" disabled={busy || Boolean(advanceDatesInvalid)}>{busy ? 'Calculando…' : 'Ver prévia'}</Button>
@@ -396,7 +404,7 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
       {!details && !error && <output>Carregando assinatura…</output>}
       {!details && error && <Button variant="outline" onClick={() => { setError(''); void load().then(setDetails).catch((failure: Error) => setError(failure.message)); }}>Tentar novamente</Button>}
       {details && view === 'overview' && <>
-        <Summary details={details} />
+        <SubscriptionSummary details={details} />
         <div className="subscription-actions">
           <Button onClick={() => changeView('advance')} disabled={busy}>{actions.advance}</Button>
           <Button variant="outline" onClick={() => changeView('renew')} disabled={busy}>{actions.renew}</Button>

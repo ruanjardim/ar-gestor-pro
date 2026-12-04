@@ -84,7 +84,7 @@ const views: Array<{key:View; label:string; icon:typeof LayoutDashboard; masterO
 ];
 
 const emptyData:DataState={clients:[],categories:[],notes:[],settings:{}};
-const clientRegistrationPath = '/dashboard/clientes/novo';
+export const clientRegistrationPath = '/dashboard/clientes/novo';
 const defaults={
   dueMessage:'Olá {nome}, lembramos que sua cobrança vence em {vencimento}, no valor de {valor}.\n\nPIX: {pix_chave}\nRecebedor: {pix_recebedor}\nBanco: {pix_banco}\nConta: {pix_conta}',
   lateMessage:'Olá {nome}, sua cobrança venceu em {vencimento}, no valor de {valor}.\n\nPIX: {pix_chave}\nRecebedor: {pix_recebedor}\nBanco: {pix_banco}\nConta: {pix_conta}',
@@ -344,14 +344,22 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     };
     if (!wasEditing) {
       registrationRequestId.current ||= crypto.randomUUID();
+      const paymentMode = fields.get('initialPaymentMode');
       payload.registration = {
         requestId: registrationRequestId.current,
         subscription: manageSubscriptions ? {
-          planName: fields.get('planName'), cycle: fields.get('cycle'), nextRegularCycle: fields.get('nextRegularCycle'),
+          planName: fields.get('planName'), cycle: fields.get('cycle'), nextRegularCycle: fields.get('nextRegularCycle') || null,
+          manualDue: fields.get('manualDue') === 'yes',
         } : null,
-        payment: fields.get('paymentReceived') === 'yes' ? {
+        payment: paymentMode === 'first' || paymentMode === 'advance' ? {
+          mode: paymentMode,
           amount: fields.get('paidAmount'), method: fields.get('paymentMethod'), paidOn: fields.get('paidOn'),
           months: fields.get('paymentMonths'), startsOn: fields.get('coverageStartsOn'), reason: fields.get('paymentReason'),
+          accessUntil: fields.get('paymentAccessUntil'),
+        } : null,
+        benefit: fields.get('withBenefit') === 'yes' ? {
+          creditKind: fields.get('benefitKind'), startsOn: fields.get('benefitStartsOn'), unit: fields.get('benefitUnit'),
+          quantity: fields.get('benefitQuantity'), accessUntil: fields.get('benefitUntil'), reason: fields.get('benefitReason'),
         } : null,
       };
     }
@@ -653,15 +661,13 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     <Heading icon={UserPlus} title="Cadastrar cliente" />
     <form className="client-registration-form" onSubmit={submitCustomer}>
       <fieldset className="client-registration-grid" disabled={customerSaving}>
-        <div className="stack-form">
-          <section className="client-registration-card stack-form" aria-labelledby="registration-client-title">
-            <h2 id="registration-client-title">Dados do cliente</h2>
-            {customerContacts}
-            {customerNotes}
-          </section>
-          <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} />
-        </div>
         <ClientRegistrationBilling canManage={manageSubscriptions} />
+        <section className="client-registration-card stack-form" aria-labelledby="registration-client-title">
+          <h2 id="registration-client-title">Dados do cliente</h2>
+          {customerContacts}
+          {customerNotes}
+        </section>
+        <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} />
       </fieldset>
       <div className="client-registration-actions">
         {customerError}

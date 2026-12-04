@@ -310,13 +310,19 @@ select { width:100%; min-height:42px; padding:0 12px; border:1px solid var(--inp
 .client-registration-grid { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(320px,1fr); gap:20px; align-items:start; min-width:0; margin:0; padding:0; border:0; }
 .client-registration-card { min-width:0; padding:20px; border:1px solid var(--border); border-radius:14px; background:var(--card); }
 .client-registration-card h2 { margin:0; color:var(--foreground); font-size:1.06rem; font-weight:700; }
-.client-registration-estimate { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px 12px; color:var(--muted-foreground); font-size:.85rem; }
-.client-registration-estimate strong { color:var(--foreground); }
-.client-registration-payment { padding-top:14px; border-top:1px solid var(--border); }
+.client-registration-card[aria-labelledby='registration-billing-title'] { grid-column:1/-1; }
+.client-registration-subscription { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:start; gap:22px; }
+.client-registration-summary { min-width:0; padding:16px; border:1px solid var(--border); border-radius:12px; background:var(--background); }
+.client-registration-summary h3,.client-registration-payment legend { margin:0; color:var(--foreground); font-size:.95rem; font-weight:700; }
+.client-registration-payment,.client-registration-payment-fields { min-width:0; margin:0; border:0; padding:0; }
+.client-registration-modes { display:flex; flex-wrap:wrap; gap:8px; padding-top:10px; }
+.client-registration-modes label { display:flex; align-items:center; gap:7px; padding:8px 10px; border:1px solid var(--border); border-radius:9px; font-size:.8rem; cursor:pointer; }
+.client-registration-modes label:has(:checked) { border-color:var(--ring); background:var(--muted); }
+.client-registration-benefit { padding-top:14px; border-top:1px solid var(--border); }
 .client-registration-actions { position:sticky; bottom:0; z-index:2; display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:12px; padding:12px 16px; border:1px solid var(--border); border-radius:12px; background:var(--card); }
 .client-registration-actions p { margin:0 auto 0 0; }
 @media (max-width:1079px) {
-  .client-registration-grid { grid-template-columns:minmax(0,1fr); }
+  .client-registration-grid,.client-registration-subscription { grid-template-columns:minmax(0,1fr); }
 }
 .client-phones-editor { display:grid; gap:13px; padding:16px; border:1px solid var(--border); border-radius:14px; background:color-mix(in srgb,var(--card) 95%,white 5%); }
 .client-phones-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; }

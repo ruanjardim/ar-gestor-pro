@@ -435,6 +435,47 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.deepEqual(unpaidDetails.receipts, []);
     t.diagnostic('Cadastro salvou contatos, dispositivos, assinatura e pagamento juntos. Reenvios não duplicaram o cliente ou o recebimento.');
 
+    const firstPaidEnd = addMonthsToDateKey(today, 4);
+    const firstAccess = addDaysToDateKey(firstPaidEnd, 1);
+    const firstDueWithBenefit = addDaysToDateKey(firstAccess, 8);
+    const registrationWithBenefit = {
+      action: 'createClient', name: 'Cecília Moreira Diniz', amount: '30', dueDate: firstDueWithBenefit,
+      registration: { requestId: randomUUID(), subscription: { planName: 'Plano inicial', cycle: 'fourMonths', nextRegularCycle: 'monthly' },
+        payment: { mode: 'first', amount: '110', paidOn: today, method: 'pix', startsOn: today, accessUntil: firstAccess },
+        benefit: { creditKind: 'courtesy', unit: 'days', quantity: '7', reason: 'Cortesia após o período inicial' } },
+    };
+    const fullRegistration = await withOwner('/api/data', registrationWithBenefit);
+    assert.equal(fullRegistration.status, 200, JSON.stringify(fullRegistration.body));
+    const fullId = fullRegistration.body.id;
+    assert.equal((await withOwner('/api/data', registrationWithBenefit)).body.repeated, true);
+    const fullDetails = await readClient(fullId);
+    assert.equal(fullDetails.cycle, 'fourMonths');
+    assert.equal(fullDetails.nextRegularCycle, 'monthly');
+    assert.equal(fullDetails.dueDate, firstDueWithBenefit);
+    assert.equal(fullDetails.paidUntil, addDaysToDateKey(firstPaidEnd, -1));
+    assert.equal(fullDetails.accessUntil, addDaysToDateKey(firstDueWithBenefit, -1));
+    assert.equal(fullDetails.activeAdvance, null);
+    assert.equal(fullDetails.grantedCredits, 2);
+    assert.equal(fullDetails.creditDays, 9);
+    assert.deepEqual(fullDetails.lastPayment, { amount: 110, paidOn: today });
+    assert.deepEqual(fullDetails.receipts.map(row => row.amount), [110]);
+    assert.deepEqual(fullDetails.events.map(row => row.action), ['credit', 'credit', 'initial_payment']);
+    const protectedProjection = await withOwner(`/api/finance?scope=year&period=${firstDueWithBenefit.slice(0, 4)}`);
+    assert.deepEqual(protectedProjection.body.accounts.receivable.filter(row => row.clientId === fullId)
+      .map(row => [row.dueDate, row.amount]), [[firstDueWithBenefit, 30]]);
+    const initialReceiptRetry = await preview({ ...first, clientId: fullId, amount: '110', startMode: 'append' });
+    assert.deepEqual(initialReceiptRetry.alreadyRecordedReceipts.map(row => row.id), [fullDetails.receipts[0].id]);
+    const courtesyOnly = { action: 'createClient', name: 'Otávio Leme de Abreu', amount: '30', dueDate: addDaysToDateKey(today, 7),
+      registration: { requestId: randomUUID(), benefit: { startsOn: today, creditKind: 'courtesy', unit: 'days', quantity: '7', reason: 'Demonstração' } } };
+    assert.equal((await request('/api/data', { cookie: member, body: courtesyOnly })).status, 403);
+    const courtesyRegistration = await withOwner('/api/data', courtesyOnly);
+    assert.equal(courtesyRegistration.status, 200, JSON.stringify(courtesyRegistration.body));
+    const courtesyDetails = await readClient(courtesyRegistration.body.id);
+    assert.equal(courtesyDetails.kind, 'courtesy');
+    assert.equal(courtesyDetails.accessUntil, addDaysToDateKey(today, 6));
+    assert.deepEqual(courtesyDetails.receipts, []);
+    t.diagnostic('O cadastro confirmou primeiro recebimento, extensão, cortesia e periodicidade futura, com uma única receita.');
+
     await configureMock(conn);
     const runs = await Promise.all(Array.from({ length: 3 }, () => withOwner('/api/whatsapp', { action: 'runAutomationNow' })));
     assert.ok(runs.every(result => result.status === 200), JSON.stringify(runs));

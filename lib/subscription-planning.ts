@@ -1,6 +1,7 @@
-import { addDaysToDateKey, addMonthsToDateKey, isDateKey } from './business-date.ts';
+import { isDateKey } from './business-date.ts';
 import {
-  advancePaymentDates, advancePaymentPrice, coverageBoundaries, creditLabels, cycleCharge, cycleMonths, legacyReliefActive, legacySubscription, MAX_ADVANCE_MONTHS,
+  advancePaymentDates, advancePaymentPrice, coverageBoundaries, creditEndBefore, creditLabels, creditLimits,
+  cycleCharge, cycleMonths, legacyReliefActive, legacySubscription, MAX_ADVANCE_MONTHS,
   paymentMethods, periodConflicts, renewalAfter,
   type BillingClientState, type BillingCycle, type Coverage, type CreditKind, type PaymentMethod,
   type RegularCycle, type SubscriptionSettings,
@@ -64,20 +65,51 @@ function verifiedPlanName(value: unknown) {
 }
 
 export function planClientRegistration(client: BillingClientState, today: string,
-  subscription: Record<string, unknown> | null, payment: Record<string, unknown> | null) {
+  subscription: Record<string, unknown> | null, payment: Record<string, unknown> | null,
+  benefit: Record<string, unknown> | null = null) {
   const defaults = legacySubscription(client.dueDate);
   const settings = subscription
     ? { ...defaults, ...configuredCycle(subscription, defaults.nextRegularCycle), planName: verifiedPlanName(subscription.planName) }
     : defaults;
-  if (!payment) return { settings, dueDate: client.dueDate, advance: null };
+  if (subscription?.nextRegularCycle != null) settings.nextRegularCycle = regularCycle(subscription.nextRegularCycle);
 
-  const startsOn = date(payment.startsOn, 'o início da cobertura');
-  const advance = planBillingOperation({ ...client, dueDate: startsOn }, settings, [], today, {
-    action: 'advance', paidOn: payment.paidOn, amount: payment.amount, method: payment.method,
-    months: payment.months, startsOn, reason: payment.reason,
-    dateMode: settings.cycle === 'custom' ? 'custom' : 'automatic', nextDueDate: client.dueDate,
-  });
-  return { settings: advance.settings, dueDate: advance.nextDueDate, advance };
+  let advance: BillingProposal | null = null;
+  const initialReceipt = payment?.mode === 'first';
+  if (payment) {
+    if (payment.mode != null && !initialReceipt && payment.mode !== 'advance') {
+      throw new SubscriptionError('Selecione como registrar o pagamento inicial.');
+    }
+    const startsOn = date(payment.startsOn, 'o início da cobertura');
+    const billedCycle = settings.cycle === 'custom' ? settings.nextRegularCycle : settings.cycle;
+    advance = planBillingOperation({ ...client, dueDate: startsOn }, settings, [], today, {
+      action: 'advance', paidOn: payment.paidOn, amount: payment.amount, method: payment.method,
+      months: initialReceipt ? cycleMonths[billedCycle] : payment.months, startsOn, reason: payment.reason,
+      dateMode: payment.accessUntil == null ? 'automatic' : 'custom', accessUntil: payment.accessUntil,
+    });
+  }
+
+  let credit: BillingProposal | null = null;
+  if (benefit) {
+    const startsOn = advance?.nextDueDate ?? date(benefit.startsOn, 'o início do benefício');
+    if (startsOn < today) throw new SubscriptionError('O benefício inicial precisa começar hoje ou em uma data futura.');
+    const periods = [advance?.coverage, advance?.accessExtension].filter((period): period is Coverage => Boolean(period));
+    credit = planBillingOperation({ ...client, dueDate: startsOn }, advance?.settings ?? settings, periods, today, {
+      ...benefit, action: 'credit',
+    });
+  }
+
+  const calculatedDue = credit?.nextDueDate ?? advance?.nextDueDate;
+  const manualDue = settings.cycle === 'custom' || subscription?.manualDue === true;
+  if (calculatedDue && (client.dueDate < calculatedDue || (!manualDue && client.dueDate !== calculatedDue))) {
+    const expected = calculatedDue.split('-').reverse().join('/');
+    throw new SubscriptionError(manualDue
+      ? `A próxima cobrança precisa ser em ${expected} ou depois para respeitar a cobertura.`
+      : `A próxima cobrança esperada é ${expected}.`);
+  }
+  return {
+    settings: { ...(credit?.settings ?? advance?.settings ?? settings), anchorDay: defaults.anchorDay },
+    dueDate: client.dueDate, advance, credit, initialReceipt,
+  };
 }
 
 export function planBillingOperation(client: BillingClientState, settings: SubscriptionSettings, periods: readonly Coverage[],
@@ -134,12 +166,12 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
     if (!Object.hasOwn(creditLabels, kind)) throw new SubscriptionError('Selecione o tipo de benefício.');
     if (!reason) throw new SubscriptionError('Informe o motivo da concessão.');
     const startsOn = appendAt;
-    let endsBefore: string;
-    if (body.unit === 'days') endsBefore = addDaysToDateKey(startsOn, integer(body.quantity, 3650, 'a quantidade de dias'));
-    else if (body.unit === 'months') endsBefore = addMonthsToDateKey(startsOn, integer(body.quantity, 120, 'a quantidade de meses'));
-    else if (body.unit === 'until') endsBefore = addDaysToDateKey(date(body.accessUntil, 'o fim da cobertura'), 1);
-    else throw new SubscriptionError('Selecione a unidade da prorrogação.');
-    if (endsBefore <= startsOn) throw new SubscriptionError('O último dia de acesso deve ser igual ou posterior ao início do benefício.');
+    const unit = body.unit;
+    if (unit !== 'days' && unit !== 'months' && unit !== 'until') throw new SubscriptionError('Selecione a unidade da prorrogação.');
+    const quantity = unit === 'until' ? 0 : integer(body.quantity, creditLimits[unit], unit === 'days' ? 'a quantidade de dias' : 'a quantidade de meses');
+    const accessUntil = unit === 'until' ? date(body.accessUntil, 'o fim da cobertura') : undefined;
+    const endsBefore = creditEndBefore(startsOn, unit, quantity, accessUntil);
+    if (!endsBefore) throw new SubscriptionError('O último dia de acesso deve ser igual ou posterior ao início do benefício.');
     result.coverage = { startsOn, endsBefore, kind: kind as CreditKind };
     result.nextDueDate = endsBefore;
   } else if (action === 'due' || action === 'cycle') {
