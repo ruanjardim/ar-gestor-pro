@@ -11,7 +11,7 @@ import {
   Plus,
   Users,
 } from 'lucide-react';
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
+import { Bar, BarChart, CartesianGrid, Rectangle, XAxis, YAxis, type BarShapeProps } from 'recharts';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
@@ -48,17 +48,17 @@ const displayDate = (value: string) => new Intl.DateTimeFormat('pt-BR', {
 }).format(new Date(`${value}T12:00:00`));
 
 const chartConfig = {
-  total: { label: 'Clientes', color: 'var(--chart-primary)' },
+  total: { label: 'Clientes' },
 } satisfies ChartConfig;
 
 const metrics = [
-  { filter: 'all', Icon: Users, tone: 'brand' },
-  { filter: 'late', Icon: AlarmClock, tone: 'danger' },
-  { filter: 'today', Icon: CalendarDays, tone: 'warning' },
-  { filter: 'next', Icon: CircleDollarSign, tone: 'upcoming' },
-  { filter: 'ok', Icon: CheckCircle2, tone: 'success' },
-  { filter: 'relief', Icon: Gift, tone: 'benefit' },
-] as const satisfies ReadonlyArray<{ filter: DashboardFilter; Icon: typeof Users; tone: string }>;
+  { filter: 'all', Icon: Users, tone: 'brand', chartLabel: null },
+  { filter: 'late', Icon: AlarmClock, tone: 'danger', chartLabel: 'Vencidos' },
+  { filter: 'today', Icon: CalendarDays, tone: 'warning', chartLabel: 'Hoje' },
+  { filter: 'next', Icon: CircleDollarSign, tone: 'upcoming', chartLabel: 'Próximos' },
+  { filter: 'ok', Icon: CheckCircle2, tone: 'success', chartLabel: 'Em dia' },
+  { filter: 'relief', Icon: Gift, tone: 'benefit', chartLabel: 'Benefícios' },
+] as const satisfies ReadonlyArray<{ filter: DashboardFilter; Icon: typeof Users; tone: string; chartLabel: string | null }>;
 
 export function DashboardOverview({
   userName,
@@ -71,13 +71,11 @@ export function DashboardOverview({
   onOpenWhatsApp,
 }: DashboardOverviewProps) {
   const greetingName = firstName(userName);
-  const chartData = [
-    { status: 'Vencidos', total: counts.late.length },
-    { status: 'Hoje', total: counts.today.length },
-    { status: 'Próximos', total: counts.next.length },
-    { status: 'Em dia', total: counts.ok.length },
-    { status: 'Benefícios', total: counts.relief.length },
-  ];
+  const chartData = metrics.flatMap(({ filter, tone, chartLabel }) => filter === 'all' ? [] : [{
+    status: chartLabel,
+    total: counts[filter].length,
+    fill: `var(--indicator-${tone})`,
+  }]);
   const dueAgenda = [...counts.late, ...counts.today, ...counts.next]
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
     .slice(0, 6);
@@ -122,8 +120,14 @@ export function DashboardOverview({
               <CartesianGrid horizontal={false} strokeDasharray="3 3" />
               <YAxis dataKey="status" type="category" tickLine={false} axisLine={false} width={74} />
               <XAxis dataKey="total" type="number" allowDecimals={false} tickLine={false} axisLine={false} />
-              <ChartTooltip cursor={false} content={<ChartTooltipContent hideLabel />} />
-              <Bar dataKey="total" name="Clientes" fill="var(--color-total)" radius={[0, 6, 6, 0]} maxBarSize={24} />
+              <ChartTooltip cursor={false} content={<ChartTooltipContent />} />
+              <Bar
+                dataKey="total"
+                name="Clientes"
+                radius={[0, 6, 6, 0]}
+                maxBarSize={24}
+                shape={(props: BarShapeProps) => <Rectangle {...props} fill={chartData[props.originalDataIndex]?.fill} />}
+              />
             </BarChart>
           </ChartContainer>
         </CardContent></Card>

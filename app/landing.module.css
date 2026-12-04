@@ -21,20 +21,15 @@
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 11px;
   color: inherit;
   text-decoration: none;
 }
-
-.brand > span:last-child { display: grid; gap: 2px; }
-.brand strong { font-size: 14px; letter-spacing: .075em; }
-.brand small { color: var(--muted-foreground); font-size: 12px; }
 
 .nav { display: flex; align-items: center; gap: 28px; }
 .nav a { color: var(--muted-foreground); font-size: 14px; font-weight: 650; text-decoration: none; }
 .nav a:hover { color: var(--foreground); }
 .headerActions { display: flex; align-items: center; gap: 10px; }
-.headerActions button { width: 43px; height: 43px; border-color: var(--border); background: var(--card); }
+.headerActions button { min-width: 44px; min-height: 44px; border-color: var(--border); background: var(--card); }
 
 .primaryButton,
 .secondaryButton,
@@ -111,25 +106,22 @@
 .browserBar span { margin-left: 8px; color: var(--muted-foreground); font-size: 12px; }
 .productShell { display: grid; grid-template-columns: 132px 1fr; min-height: 420px; }
 .productShell aside { display: flex; flex-direction: column; gap: 8px; padding: 18px 12px; border-right: 1px solid var(--border); background: color-mix(in srgb, var(--background) 65%, var(--card)); }
-.miniMark { --core-width:34px; --core-height:27px; margin:0 8px 12px; }
+.miniMark { --core-size:35px; margin:0 8px 12px; }
 .productShell aside b { padding: 10px 9px; border-radius: 8px; color: var(--muted-foreground); font-size: 11px; font-weight: 650; }
 .productShell aside .activeNav { background:var(--accent); color:var(--link); }
 .productContent { min-width: 0; padding: 22px; }
 .productGreeting { display: flex; align-items: center; justify-content: space-between; font-size: 14px; font-weight: 750; }
 .productGreeting i { width:28px; height:28px; border-radius:50%; background:var(--accent); }
 .previewCards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 20px; }
-.previewCards > div { display: grid; min-width: 0; gap: 8px; padding: 13px; border: 1px solid var(--border); border-radius: 11px; background: var(--card); }
-.previewCards span { width:22px; height:4px; border-radius:999px; background:var(--chart-primary); }
-.previewCards .previewTone1 { background:var(--destructive); }
-.previewCards .previewTone2 { background:var(--warning); }
-.previewCards .previewTone3 { background:var(--success); }
+.previewCards > div { display: grid; min-width: 0; gap: 8px; padding: 13px; border: 1px solid var(--status-border); border-radius: 11px; background: var(--status-surface); }
+.previewCards span { width:24px; height:5px; border-radius:999px; background:var(--status-fill); }
 .previewCards small { overflow: hidden; color: var(--muted-foreground); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .previewCards strong { font-size: 20px; }
 .previewBottom { display: grid; grid-template-columns: 1.2fr .8fr; gap: 10px; margin-top: 10px; }
 .previewBottom > div { min-height: 192px; padding: 15px; border: 1px solid var(--border); border-radius: 11px; background: var(--card); }
 .previewBottom small { color: var(--muted-foreground); font-size: 10px; font-weight: 700; }
 .chartBars { display: flex; height: 125px; align-items: end; gap: 8px; padding-top: 18px; }
-.chartBars i { flex:1; min-height:18px; border-radius:4px 4px 1px 1px; background:var(--chart-primary); }
+.chartBars i { flex:1; min-height:18px; border-radius:4px 4px 1px 1px; background:var(--status-fill); }
 .previewBottom > div:last-child > span { display: grid; grid-template-columns: 8px 1fr auto; align-items: center; gap: 7px; padding: 12px 0; border-bottom: 1px solid var(--border); font-size: 10px; }
 .previewBottom > div:last-child > span i { width:7px; height:7px; border-radius:50%; background:var(--chart-primary); }
 .previewBottom > div:last-child > span b { font-weight: 650; }

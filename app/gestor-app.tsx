@@ -28,7 +28,7 @@ import ClientPhonesEditor from '@/app/client-phones-editor';
 import ClientRegistrationBilling from '@/app/client-registration-billing';
 import { CustomerDuplicateDialog, CustomerDuplicateReportDialog } from '@/app/customer-duplicate-dialog';
 import { DashboardOverview } from '@/components/dashboard/dashboard-overview';
-import { BrandMark } from '@/components/brand-mark';
+import { BrandLockup } from '@/components/brand-mark';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { useTheme } from '@/components/theme/theme-provider';
 import { saoPauloDateKey } from '@/lib/business-date';
@@ -710,7 +710,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     </form>
   </div>;
 
-  return <div className="gestor-root"><SidebarProvider defaultOpen><Sidebar className="gestor-sidebar" collapsible="offcanvas"><SidebarHeader className="brand-block"><BrandMark /><div><strong>AR GESTOR PRO</strong><span>{currentUser.organizationName}</span></div></SidebarHeader><SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent><SidebarFooter className="sidebar-footer"><span>{currentUser.organizationName}</span><strong>{currentUser.name}</strong></SidebarFooter></Sidebar>
+  return <div className="gestor-root"><SidebarProvider defaultOpen><Sidebar className="gestor-sidebar" collapsible="offcanvas"><SidebarHeader className="brand-block"><BrandLockup subtitle={currentUser.organizationName} /></SidebarHeader><SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent><SidebarFooter className="sidebar-footer"><span>{currentUser.organizationName}</span><strong>{currentUser.name}</strong></SidebarFooter></Sidebar>
     <SidebarInset className="app-shell"><header className="topbar"><SidebarTrigger className="mobile-trigger"><Menu/></SidebarTrigger><div className="topbar-context"><span>Ambiente de gestão</span><strong>{currentUser.organizationName}</strong></div><div className="topbar-actions"><button className="user-chip" onClick={()=>selectView('profile')}><span>{currentUser.name.slice(0,1).toUpperCase()}</span><div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div></button><Button aria-label="Notificações" variant="outline" size="icon-lg" onClick={()=>setNotice(counts.late.length?counts.late.length+' cliente(s) vencido(s).':'Nenhum vencimento pendente.')}><Bell/></Button><ThemeToggle/><Button variant="outline" size="lg" onClick={onLogout}><LogOut/>Sair</Button></div></header>
       {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice}<X/></button>}<main className="dashboard-content">{registeringClient&&!customerOpen?registration:viewContent[view]}</main>
     </SidebarInset>

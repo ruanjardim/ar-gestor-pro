@@ -1,5 +1,5 @@
 :root {
-  --petroleum-deep: #102c37;
+  --petroleum-deep: #0c2834;
   --petroleum: #153844;
   --white: #ffffff;
 
@@ -12,22 +12,22 @@
   --success-on-chrome: #9ad9b9;
 
   --background: var(--petroleum-deep);
-  --foreground: #eef5f7;
-  --card: #173845;
+  --foreground: #f4f8fa;
+  --card: #1a3e4c;
   --card-foreground: var(--foreground);
   --popover: #1b3f4c;
   --popover-foreground: var(--foreground);
-  --primary: #2a5867;
-  --primary-hover: #356a79;
-  --primary-border: #779ba5;
+  --primary: #246777;
+  --primary-hover: #2c7181;
+  --primary-border: #5e9eaa;
   --primary-foreground: var(--white);
   --secondary: #224653;
   --secondary-foreground: var(--foreground);
   --muted: #234551;
-  --muted-foreground: #bed0d6;
+  --muted-foreground: #c4d9df;
   --accent: #2a505c;
   --accent-foreground: var(--foreground);
-  --link: #c0dde4;
+  --link: #afe0e9;
   --border: #426470;
   --input: #77939e;
   --ring: #9cc9d4;
@@ -53,7 +53,14 @@
   --suspended: #ffc5a0;
   --suspended-surface: #402d23;
   --suspended-border: #936447;
-  --chart-primary: #84b0bd;
+  --indicator-brand: #63b9c9;
+  --indicator-danger: #fb7281;
+  --indicator-warning: #f2ad4a;
+  --indicator-upcoming: #bca1f5;
+  --indicator-success: #54d599;
+  --indicator-benefit: #72b8de;
+  --indicator-foreground: var(--petroleum-deep);
+  --chart-primary: var(--indicator-brand);
   --catalog-accent: #e0b87b;
   --catalog-surface: color-mix(in srgb, var(--catalog-accent) 12%, var(--card));
   --catalog-border: color-mix(in srgb, var(--catalog-accent) 38%, var(--border));
@@ -68,7 +75,10 @@
   --sidebar-ring: var(--chrome-accent);
   --header-surface: var(--background);
   --header-control: var(--card);
-  --symbol-surface: var(--primary);
+  --symbol-surface: #215e6d;
+  --symbol-border: #5e9eaa;
+  --brand-title: var(--white);
+  --brand-subtitle: var(--muted-foreground);
 
   --radius: .7rem;
   --header-height: 70px;
@@ -115,12 +125,31 @@
   --suspended: #8a431e;
   --suspended-surface: #fbefe7;
   --suspended-border: #dfbda8;
-  --chart-primary: #2f6878;
+  --indicator-brand: #206776;
+  --indicator-danger: #bf3043;
+  --indicator-warning: #92600d;
+  --indicator-upcoming: #6848a9;
+  --indicator-success: #12794e;
+  --indicator-benefit: #236e98;
+  --indicator-foreground: var(--white);
   --catalog-accent: #775621;
+  --brand-title: var(--petroleum-deep);
   --header-surface: var(--card);
   --shadow-overlay: 0 10px 26px rgb(9 39 49 / 16%);
   color-scheme: light;
 }
+
+:where(.tone-brand, .tone-danger, .tone-warning, .tone-upcoming, .tone-success, .tone-benefit) {
+  --status-surface: color-mix(in srgb, var(--status-fill) 9%, var(--card));
+  --status-border: color-mix(in srgb, var(--status-fill) 45%, var(--border));
+}
+
+:where(.tone-brand) { --status-fill: var(--indicator-brand); --status-text: var(--link); }
+:where(.tone-danger) { --status-fill: var(--indicator-danger); --status-text: var(--destructive); }
+:where(.tone-warning) { --status-fill: var(--indicator-warning); --status-text: var(--warning); }
+:where(.tone-upcoming) { --status-fill: var(--indicator-upcoming); --status-text: var(--upcoming); }
+:where(.tone-success) { --status-fill: var(--indicator-success); --status-text: var(--success); }
+:where(.tone-benefit) { --status-fill: var(--indicator-benefit); --status-text: var(--benefit); }
 
 @media (max-width: 767px) {
   :root { --header-height: 64px; }

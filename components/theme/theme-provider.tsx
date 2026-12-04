@@ -44,8 +44,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const toggleTheme = React.useCallback(() => {
-    setTheme(theme === 'dark' ? 'light' : 'dark');
-  }, [setTheme, theme]);
+    const isLight = document.documentElement.classList.contains('theme-light');
+    setTheme(isLight ? 'dark' : 'light');
+  }, [setTheme]);
 
   const value = React.useMemo(
     () => ({ theme, setTheme, toggleTheme }),

@@ -16,7 +16,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
-import { BrandMark } from '@/components/brand-mark';
+import { BrandLockup, BrandMark } from '@/components/brand-mark';
 import GestorApp, { clientRegistrationPath, type CurrentUser } from './gestor-app';
 
 type AuthMode = 'login' | 'app';
@@ -102,7 +102,7 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
   return (
     <main className="auth-page">
       <section className="auth-story" aria-label="Apresentação do AR Gestor Pro">
-        <Link className="auth-brand" href="/"><BrandMark /><span><strong>AR GESTOR PRO</strong><small>Gestão empresarial</small></span></Link>
+        <Link className="auth-brand" href="/"><BrandLockup subtitle="Gestão empresarial" /></Link>
         <div className="auth-story-copy">
           <span className="auth-kicker"><ShieldCheck /> Ambiente seguro e individual</span>
           <h1>Sua operação começa com uma visão mais clara.</h1>
@@ -119,9 +119,9 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
       </section>
 
       <section className="auth-form-side">
-        <div className="auth-theme"><ThemeToggle showLabel={false} /></div>
+        <div className="auth-theme"><ThemeToggle /></div>
         <div className="auth-form-card">
-          <Link className="auth-brand auth-brand-mobile" href="/"><BrandMark /><strong>AR GESTOR PRO</strong></Link>
+          <Link className="auth-brand auth-brand-mobile" href="/"><BrandLockup /></Link>
           <span className="auth-lock"><LockKeyhole /></span>
           <h2>Bem-vindo de volta</h2>
           <p>Entre com a sua conta individual para continuar.</p>

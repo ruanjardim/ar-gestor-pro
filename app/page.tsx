@@ -12,8 +12,23 @@ import {
   UsersRound,
 } from 'lucide-react';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
-import { BrandMark } from '@/components/brand-mark';
+import { BrandLockup, BrandMark } from '@/components/brand-mark';
 import styles from './landing.module.css';
+
+const previewIndicators = [
+  { label: 'Clientes', tone: 'brand' },
+  { label: 'Vencidos', tone: 'danger' },
+  { label: 'Próximos', tone: 'upcoming' },
+  { label: 'Em dia', tone: 'success' },
+];
+
+const previewBars = [
+  { tone: 'danger', height: 42 },
+  { tone: 'warning', height: 24 },
+  { tone: 'upcoming', height: 54 },
+  { tone: 'success', height: 86 },
+  { tone: 'benefit', height: 36 },
+];
 
 export default function Home() {
   const year = new Date().getFullYear();
@@ -21,8 +36,7 @@ export default function Home() {
     <main className={styles.page}>
       <header className={styles.header}>
         <Link className={styles.brand} href="/" aria-label="AR Gestor Pro — página inicial">
-          <BrandMark />
-          <span><strong>AR GESTOR PRO</strong><small>Gestão empresarial</small></span>
+          <BrandLockup subtitle="Gestão empresarial" />
         </Link>
         <nav className={styles.nav} aria-label="Navegação institucional">
           <a href="#plataforma">Plataforma</a>
@@ -30,7 +44,7 @@ export default function Home() {
           <a href="#sobre">Sobre</a>
         </nav>
         <div className={styles.headerActions}>
-          <ThemeToggle showLabel={false} />
+          <ThemeToggle />
           <Link className={styles.ghostButton} href="/login">Entrar</Link>
           <Link className={styles.primaryButton} href="/login">Acessar plataforma</Link>
         </div>
@@ -59,10 +73,17 @@ export default function Home() {
             <div className={styles.productContent}>
               <div className={styles.productGreeting}><span>Olá! Acompanhe sua operação.</span><i /></div>
               <div className={styles.previewCards}>
-                {['Clientes', 'Vencidos', 'Próximos', 'Em dia'].map((item, index) => <div key={item}><span className={styles[`previewTone${index}`]} /><small>{item}</small><strong>—</strong></div>)}
+                {previewIndicators.map(({ label, tone }) => (
+                  <div className={`tone-${tone}`} key={label}><span /><small>{label}</small><strong>—</strong></div>
+                ))}
               </div>
               <div className={styles.previewBottom}>
-                <div><small>Distribuição por situação</small><div className={styles.chartBars}>{[42, 68, 54, 86, 60, 78, 47].map((height, index) => <i style={{ height: `${height}%` }} key={index} />)}</div></div>
+                <div>
+                  <small>Distribuição por situação</small>
+                  <div className={styles.chartBars} aria-hidden="true">
+                    {previewBars.map(({ tone, height }) => <i className={`tone-${tone}`} style={{ height: `${height}%` }} key={tone} />)}
+                  </div>
+                </div>
                 <div><small>Próximos vencimentos</small>{['Hoje', 'Em 3 dias', 'Em 7 dias'].map(item => <span key={item}><i /><b>{item}</b><em>—</em></span>)}</div>
               </div>
             </div>

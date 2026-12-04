@@ -4,7 +4,7 @@ import { Moon, Sun } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useTheme } from './theme-provider';
 
-export function ThemeToggle({ showLabel = true }: { showLabel?: boolean }) {
+export function ThemeToggle() {
   const { theme, toggleTheme } = useTheme();
   const nextLabel = theme === 'dark' ? 'Ativar tema claro' : 'Ativar tema escuro';
 
@@ -12,13 +12,14 @@ export function ThemeToggle({ showLabel = true }: { showLabel?: boolean }) {
     <Button
       type="button"
       variant="outline"
-      size={showLabel ? 'lg' : 'icon-lg'}
+      size="lg"
+      className="theme-toggle"
       aria-label={nextLabel}
       title={nextLabel}
       onClick={toggleTheme}
     >
       {theme === 'dark' ? <Sun /> : <Moon />}
-      {showLabel && <span>{theme === 'dark' ? 'Claro' : 'Escuro'}</span>}
+      <span>{nextLabel}</span>
     </Button>
   );
 }
