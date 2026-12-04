@@ -661,13 +661,13 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     <Heading icon={UserPlus} title="Cadastrar cliente" />
     <form className="client-registration-form" onSubmit={submitCustomer}>
       <fieldset className="client-registration-grid" disabled={customerSaving}>
-        <ClientRegistrationBilling canManage={manageSubscriptions} />
         <section className="client-registration-card stack-form" aria-labelledby="registration-client-title">
           <h2 id="registration-client-title">Dados do cliente</h2>
           {customerContacts}
           {customerNotes}
         </section>
         <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} />
+        <ClientRegistrationBilling canManage={manageSubscriptions} />
       </fieldset>
       <div className="client-registration-actions">
         {customerError}
