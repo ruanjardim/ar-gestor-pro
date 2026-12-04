@@ -1,5 +1,4 @@
 import type { Metadata } from 'next';
-import AuthGate from '../auth-gate';
 
 export const metadata: Metadata = {
   title: 'Dashboard',
@@ -7,5 +6,5 @@ export const metadata: Metadata = {
 };
 
 export default function DashboardPage() {
-  return <AuthGate mode="app" />;
+  return null;
 }

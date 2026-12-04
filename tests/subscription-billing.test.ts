@@ -6,7 +6,7 @@ import {
   advancePaymentDates, advancePaymentPrice, chargeAllowed, coverageSummary, cycleCharge, legacySubscription, reminderDays, renewalAfter, scheduledReminder,
   type BillingClientState, type Coverage,
 } from '../lib/subscription-billing.ts';
-import { planBillingOperation } from '../lib/subscription-planning.ts';
+import { planBillingOperation, planClientRegistration } from '../lib/subscription-planning.ts';
 
 const today = '2026-12-02';
 const client: BillingClientState = { dueDate: today, amount: 30, blockStatus: 'active' };
@@ -47,6 +47,30 @@ void test('rejeita intervalos fora da faixa e impede usar data específica como 
     assert.throws(() => planBillingOperation(client, monthly, [], today, { action: 'cycle', cycle, reason: 'Teste' }), /1 a 12 meses/);
   }
   assert.throws(() => planBillingOperation(client, monthly, [], today, { ...advance, resumeCycle: 'custom' }), /1 a 12 meses/);
+});
+
+void test('no cadastro, sete meses pagos usam o valor recebido e convivem com um ciclo de cinco meses', () => {
+  const initial = planClientRegistration({ ...client, dueDate: '2027-07-02' }, today,
+    { planName: 'Plano família', cycle: 'fiveMonths' },
+    { amount: '130,00', paidOn: today, method: 'pix', startsOn: today, months: 7 });
+  assert.equal(initial.settings.planName, 'Plano família');
+  assert.equal(initial.settings.nextRegularCycle, 'fiveMonths');
+  assert.equal(initial.dueDate, '2027-07-02');
+  assert.deepEqual(initial.advance?.coverage, { kind: 'paid', startsOn: today, endsBefore: '2027-07-02' });
+  assert.equal(initial.advance?.receipt?.amount, 130);
+  assert.equal(cycleCharge(client.amount, initial.settings), 150);
+  assert.deepEqual(renewalAfter(initial.dueDate, initial.settings), { cycle: 'fiveMonths', nextDueDate: '2027-12-02' });
+});
+
+void test('no cadastro, a data específica respeita a cobertura e pode ser definida sem pagamento', () => {
+  const subscription = { cycle: 'custom', nextRegularCycle: 'eightMonths' };
+  const payment = { amount: '50', paidOn: today, method: 'pix', startsOn: today, months: 2 };
+  const initial = planClientRegistration({ ...client, dueDate: '2027-02-10' }, today, subscription, payment);
+  assert.equal(initial.dueDate, '2027-02-10');
+  assert.equal(initial.advance?.coverage?.endsBefore, '2027-02-02');
+  assert.equal(initial.settings.nextRegularCycle, 'eightMonths');
+  assert.equal(planClientRegistration(client, today, subscription, null).advance, null);
+  assert.throws(() => planClientRegistration({ ...client, dueDate: '2027-02-01' }, today, subscription, payment), /02\/02\/2027/);
 });
 
 void test('registra seis meses com última data inclusiva e vencimento no dia seguinte', () => {

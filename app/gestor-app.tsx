@@ -1,8 +1,9 @@
 'use client';
 
 import { type SyntheticEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
 import {
-  AlarmClock, BarChart3, Bell, Building2, CalendarDays,
+  AlarmClock, ArrowLeft, BarChart3, Bell, Building2, CalendarDays,
   CreditCard, Download, FileText, FileUp, Gem, Gift, KeyRound, Landmark, LayoutDashboard, LogOut, Menu,
   Lock, MessageCircle, MessagesSquare, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings,
   ShieldCheck, StickyNote, Tags, Trash2, Unlock, UserPlus, Users, WalletCards, X,
@@ -24,11 +25,12 @@ import FinancePanel from '@/app/finance-panel';
 import SubscriptionDialog, { type SubscriptionView } from '@/app/subscription-dialog';
 import ClientDevicesEditor from '@/app/client-devices-editor';
 import ClientPhonesEditor from '@/app/client-phones-editor';
+import ClientRegistrationBilling from '@/app/client-registration-billing';
 import { CustomerDuplicateDialog, CustomerDuplicateReportDialog } from '@/app/customer-duplicate-dialog';
 import { DashboardOverview } from '@/components/dashboard/dashboard-overview';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { useTheme } from '@/components/theme/theme-provider';
-import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
+import { saoPauloDateKey } from '@/lib/business-date';
 import { emptyClientDevice, parseLegacyClientDevices, type ClientDeviceInput } from '@/lib/client-device';
 import { emptyClientPhone, type ClientPhoneInput } from '@/lib/client-phone';
 import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
@@ -82,6 +84,7 @@ const views: Array<{key:View; label:string; icon:typeof LayoutDashboard; masterO
 ];
 
 const emptyData:DataState={clients:[],categories:[],notes:[],settings:{}};
+const clientRegistrationPath = '/dashboard/clientes/novo';
 const defaults={
   dueMessage:'Olá {nome}, lembramos que sua cobrança vence em {vencimento}, no valor de {valor}.\n\nPIX: {pix_chave}\nRecebedor: {pix_recebedor}\nBanco: {pix_banco}\nConta: {pix_conta}',
   lateMessage:'Olá {nome}, sua cobrança venceu em {vencimento}, no valor de {valor}.\n\nPIX: {pix_chave}\nRecebedor: {pix_recebedor}\nBanco: {pix_banco}\nConta: {pix_conta}',
@@ -111,8 +114,8 @@ const activityLabels:Record<string,string>={
   send_whatsapp:'Enviou cobrança pelo WhatsApp',send_whatsapp_test:'Enviou teste pelo WhatsApp',run_whatsapp_automation:'Executou automação de cobranças',
 };
 
-function Heading({icon:Icon,title,subtitle}:{icon:typeof LayoutDashboard;title:string;subtitle:string}) {
-  return <div className="page-heading"><div className="page-icon"><Icon/></div><h1>{title}</h1><p>{subtitle}</p></div>;
+function Heading({icon:Icon,title,subtitle}:{icon:typeof LayoutDashboard;title:string;subtitle?:string}) {
+  return <div className="page-heading"><div className="page-icon"><Icon/></div><h1>{title}</h1>{subtitle&&<p>{subtitle}</p>}</div>;
 }
 function Panel({children,className=''}:{children:React.ReactNode;className?:string}) {
   return <Card className={'content-card '+className}><CardContent>{children}</CardContent></Card>;
@@ -159,6 +162,9 @@ function Navigation({view,onSelect,currentUser}:{view:View;onSelect:(key:View)=>
 
 export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUser;onLogout:()=>void}) {
   const {theme,setTheme}=useTheme();
+  const router = useRouter();
+  const registeringClient = usePathname() === clientRegistrationPath;
+  const registrationRequestId = useRef('');
   const [view,setView]=useState<View>('dashboard');
   const [data,setData]=useState<DataState>(emptyData);
   const [customerOpen,setCustomerOpen]=useState(false);
@@ -214,8 +220,20 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     setDuplicateJustification('');
     setCustomerFormError('');
   };
-  const resetCustomerForm=()=>{setEditingClient(null);setClientName('');setClientWhatsapp('');setClientPhones([emptyClientPhone('Principal')]);setClientDevices([emptyClientDevice()]);resetDuplicateState()};
-  const openNewClient=()=>{resetCustomerForm();setCustomerOpen(true)};
+  const resetCustomerForm=()=>{registrationRequestId.current='';setEditingClient(null);setClientName('');setClientWhatsapp('');setClientPhones([emptyClientPhone('Principal')]);setClientDevices([emptyClientDevice()]);resetDuplicateState()};
+  const selectView = (next: View) => {
+    if (registeringClient) {
+      if (customerSaving || duplicateBusy) return;
+      resetCustomerForm();
+      router.replace('/dashboard');
+    }
+    setView(next);
+  };
+  const openNewClient = () => {
+    resetCustomerForm();
+    setView('clients');
+    router.push(clientRegistrationPath);
+  };
   const openEditClient=(client:Client)=>{const devices=clientDisplayDevices(client);resetDuplicateState();setEditingClient(client);setClientName(client.name);setClientWhatsapp(client.whatsapp||'');setClientPhones(client.phones?.length?client.phones.map(({label,phone})=>({label,phone})):[{label:'Principal',phone:client.phone}]);setClientDevices(devices.length?devices.map(({tv,app,macAddress,device,location})=>({tv,app,macAddress,device,location})):[emptyClientDevice()]);setCustomerOpen(true)};
   const openBillingRelief=(client:Client)=>{
     const active=isBillingReliefActive(client);
@@ -235,7 +253,15 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   };
   useEffect(()=>{void load()},[]);
   useEffect(()=>{
-    if(!customerOpen) return;
+    if (!registeringClient) return;
+    const handleBack = () => {
+      if (window.location.pathname !== clientRegistrationPath) resetCustomerForm();
+    };
+    window.addEventListener('popstate', handleBack);
+    return () => window.removeEventListener('popstate', handleBack);
+  }, [registeringClient]);
+  useEffect(()=>{
+    if(!customerOpen && !registeringClient) return;
     const hasName=clientName.trim().length>=3;
     const hasContact=[...clientPhones.map(item=>item.phone),clientWhatsapp].some(value=>value.replace(/\D/g,'').length>=10);
     if(!hasName&&!hasContact)return;
@@ -253,14 +279,14 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
         setDuplicateSelectedId(current=>result.matches.some(match=>match.id===current&&match.risk!=='low')?current:firstActionable?.id??null);
         if(result.requiresResolution&&result.fingerprint!==dismissedDuplicateFingerprint.current)setDuplicateOpen(true);
         if(!result.requiresResolution)setDuplicateOpen(false);
-      } catch(error) {
+      } catch {
         if(!controller.signal.aborted)setCustomerFormError('A consulta prévia está indisponível. A verificação será repetida ao salvar.');
       } finally {
         if(!controller.signal.aborted)setDuplicateChecking(false);
       }
     },550);
     return()=>{window.clearTimeout(timeout);controller.abort()};
-  },[customerOpen,clientName,clientPhones,clientWhatsapp,editingClient?.id]);
+  },[customerOpen,registeringClient,clientName,clientPhones,clientWhatsapp,editingClient?.id]);
   const mutate=async(action:string,payload:Record<string,unknown>)=>{
     const response=await fetch('/api/data',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,...payload})});
     const result=await response.json() as {error?:string};
@@ -299,6 +325,54 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     await load();
     return true;
   };
+  const submitCustomer = async (event: SyntheticEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (customerSaving) return;
+    const resolution = approvedDuplicateResolution ?? undefined;
+    if (duplicateDetection?.requiresResolution && resolution?.fingerprint !== duplicateDetection.fingerprint) {
+      setDuplicateSelectedId(duplicateDetection.matches.find(match => match.risk !== 'low')?.id ?? null);
+      setDuplicateOpen(true);
+      return;
+    }
+
+    const fields = new FormData(event.currentTarget);
+    const wasEditing = Boolean(editingClient);
+    const payload: Record<string, unknown> = {
+      id: editingClient?.id, name: clientName, phone: clientPhones[0]?.phone, phones: clientPhones, whatsapp: clientWhatsapp,
+      telegramChatId: fields.get('telegramChatId'), categoryId: fields.get('categoryId'), observation: fields.get('observation'),
+      dueDate: fields.get('dueDate'), amount: fields.get('amount'), devices: clientDevices,
+    };
+    if (!wasEditing) {
+      registrationRequestId.current ||= crypto.randomUUID();
+      payload.registration = {
+        requestId: registrationRequestId.current,
+        subscription: manageSubscriptions ? {
+          planName: fields.get('planName'), cycle: fields.get('cycle'), nextRegularCycle: fields.get('nextRegularCycle'),
+        } : null,
+        payment: fields.get('paymentReceived') === 'yes' ? {
+          amount: fields.get('paidAmount'), method: fields.get('paymentMethod'), paidOn: fields.get('paidOn'),
+          months: fields.get('paymentMonths'), startsOn: fields.get('coverageStartsOn'), reason: fields.get('paymentReason'),
+        } : null,
+      };
+    }
+
+    setCustomerSaving(true);
+    setCustomerFormError('');
+    try {
+      if (!await saveCustomer(payload, resolution)) return;
+      setCustomerOpen(false);
+      resetCustomerForm();
+      if (!wasEditing) {
+        setView('clients');
+        router.replace('/dashboard');
+      }
+      setNotice(wasEditing ? 'Cliente atualizado com sucesso.' : 'Cliente cadastrado com sucesso.');
+    } catch (error) {
+      setCustomerFormError(error instanceof Error ? error.message : 'Não foi possível salvar o cliente.');
+    } finally {
+      setCustomerSaving(false);
+    }
+  };
   const loadDuplicateReport=async()=>{
     setDuplicateReportOpen(true);setDuplicateReportLoading(true);
     try {
@@ -316,6 +390,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       const existing=await findExistingClient(match.id);
       await recordDuplicateDecision('use_existing',match.id);
       setView('clients');
+      if (registeringClient) router.replace('/dashboard');
       openEditClient(existing);
       setNotice(`Cadastro existente ${match.internalCode} selecionado.`);
     } catch(error) {setCustomerFormError((error as Error).message)}
@@ -360,6 +435,10 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     const match=duplicateMatch();
     if(match)void recordDuplicateDecision('cancelled',match.id).catch(error=>setNotice((error as Error).message));
     setDuplicateOpen(false);setCustomerOpen(false);resetCustomerForm();
+    if (registeringClient) {
+      setView('clients');
+      router.replace('/dashboard');
+    }
   };
   const loadTeam=async()=>{
     if(currentUser.role!=='master') return;
@@ -480,7 +559,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     organizationName={currentUser.organizationName}
     clients={data.clients}
     counts={counts}
-    onNewClient={()=>{setView('clients');openNewClient()}}
+    onNewClient={openNewClient}
     onOpenDue={()=>setView('due')}
     onOpenWhatsApp={()=>setView('whatsapp')}
   />;
@@ -548,69 +627,70 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const profile=<><Heading icon={Settings} title="Gerenciar Perfil" subtitle="Sua conta e preferências"/><div className="team-grid"><Panel><h2>{currentUser.name}</h2><p>{currentUser.email}</p><span className="role-pill">{currentUser.role==='master'?'Master':'Colaborador'}</span><div className="profile-setting"><div><h3>Modo escuro</h3><p>Use a aparência mais confortável.</p></div><button className="profile-theme-switch" type="button" role="switch" aria-label="Ativar ou desativar o modo escuro" aria-checked={theme==='dark'} onClick={()=>setTheme(theme==='dark'?'light':'dark')}><span/></button></div></Panel><Panel><h2>Alterar senha</h2><form className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const response=await fetch('/api/auth',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'changePassword',currentPassword:f.get('currentPassword'),newPassword:f.get('newPassword')})});const result=await response.json() as {error?:string};if(!response.ok)throw new Error(result.error||'Não foi possível alterar a senha.');alert('Senha alterada. Entre novamente com a nova senha.');onLogout()}catch(error){setNotice((error as Error).message)}}}><Field label="Senha atual"><Input name="currentPassword" type="password" required/></Field><Field label="Nova senha"><Input name="newPassword" type="password" minLength={10} required/></Field><Button type="submit"><KeyRound/>Alterar senha</Button></form></Panel></div></>;
   const viewContent:{[K in View]:React.ReactNode}={dashboard,clients,categories,search,due,notes,reports,charts,reminders,export:exportView,whatsapp,messages,pix,finance,billing,team:teamView,organizations:organizationsView,profile};
 
-  return <div className="gestor-root"><SidebarProvider defaultOpen><Sidebar className="gestor-sidebar" collapsible="offcanvas"><SidebarHeader className="brand-block"><div className="brand-mark">AR</div><div><strong>AR GESTOR PRO</strong><span>{currentUser.organizationName}</span></div></SidebarHeader><SidebarContent><Navigation view={view} onSelect={setView} currentUser={currentUser}/></SidebarContent><SidebarFooter className="sidebar-footer"><span>{currentUser.organizationName}</span><strong>{currentUser.name}</strong></SidebarFooter></Sidebar>
-    <SidebarInset className="app-shell"><header className="topbar"><SidebarTrigger className="mobile-trigger"><Menu/></SidebarTrigger><div className="topbar-context"><span>Ambiente de gestão</span><strong>{currentUser.organizationName}</strong></div><div className="topbar-actions"><button className="user-chip" onClick={()=>setView('profile')}><span>{currentUser.name.slice(0,1).toUpperCase()}</span><div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div></button><Button aria-label="Notificações" variant="outline" size="icon-lg" onClick={()=>setNotice(counts.late.length?counts.late.length+' cliente(s) vencido(s).':'Nenhum vencimento pendente.')}><Bell/></Button><ThemeToggle/><Button variant="outline" size="lg" onClick={onLogout}><LogOut/>Sair</Button></div></header>
-      {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice}<X/></button>}<main className="dashboard-content">{viewContent[view]}</main>
+  const customerContacts = <>
+    <div className="client-form-grid">
+      <Field label="Nome completo"><Input name="name" required maxLength={191} placeholder="Nome do cliente" value={clientName} onChange={event=>{setClientName(event.currentTarget.value);clearDuplicatePreview()}} className={duplicateHighlights.includes('name')?'duplicate-input-highlight':''}/></Field>
+      <Field label="WhatsApp (opcional)"><Input name="whatsapp" type="tel" inputMode="numeric" placeholder="(21) 99163-5584" pattern="\([0-9]{2}\) [0-9]{4,5}-[0-9]{4}" title="Informe o DDD e o WhatsApp no formato (21) 99163-5584" value={clientWhatsapp} onChange={event=>{setClientWhatsapp(formatBrazilianPhone(event.currentTarget.value));clearDuplicatePreview()}} className={duplicateHighlights.includes('whatsapp')?'duplicate-input-highlight':''}/></Field>
+      <Field label="Chat ID do Telegram (opcional)"><Input name="telegramChatId" defaultValue={editingClient?.telegramChatId??''}/></Field>
+      <Field label="Categoria"><select name="categoryId" defaultValue={editingClient?.categoryId??''}><option value="">Sem categoria</option>{data.categories.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
+    </div>
+    <div className={duplicateHighlights.includes('phone')?'duplicate-editor-highlight':''}>
+      <ClientPhonesEditor phones={clientPhones} onChange={phones=>{setClientPhones(phones);clearDuplicatePreview()}}/>
+    </div>
+    {(duplicateChecking||duplicateDetection||approvedDuplicateResolution)&&<div className="duplicate-check-status" aria-live="polite">
+      {approvedDuplicateResolution?'Cliente distinto confirmado. A justificativa será registrada ao salvar.':
+        duplicateChecking?'Verificando nomes e contatos semelhantes…':
+        duplicateDetection?.requiresResolution?<Button type="button" size="sm" variant="outline" onClick={()=>setDuplicateOpen(true)}>Rever possíveis duplicidades</Button>:
+        duplicateDetection?.matches.length?'Há nomes parcialmente semelhantes. Você pode salvar normalmente.':'Nenhum conflito moderado ou alto encontrado.'}
+    </div>}
+  </>;
+  const customerNotes = <Field label="Observações do cliente"><Textarea className="client-notes" name="observation" rows={4} defaultValue={editingClient?.observation??''}/></Field>;
+  const customerError = customerFormError && !duplicateOpen && <p className="duplicate-form-error" role="alert">{customerFormError}</p>;
+  const registration = <div className="client-registration">
+    <Button type="button" variant="ghost" size="sm" onClick={() => selectView('clients')} disabled={customerSaving}>
+      <ArrowLeft />Meus Clientes
+    </Button>
+    <Heading icon={UserPlus} title="Cadastrar cliente" />
+    <form className="client-registration-form" onSubmit={submitCustomer}>
+      <fieldset className="client-registration-grid" disabled={customerSaving}>
+        <div className="stack-form">
+          <section className="client-registration-card stack-form" aria-labelledby="registration-client-title">
+            <h2 id="registration-client-title">Dados do cliente</h2>
+            {customerContacts}
+            {customerNotes}
+          </section>
+          <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} />
+        </div>
+        <ClientRegistrationBilling canManage={manageSubscriptions} />
+      </fieldset>
+      <div className="client-registration-actions">
+        {customerError}
+        <Button type="submit" disabled={customerSaving}><UserPlus />{customerSaving?'Salvando…':'Salvar cadastro'}</Button>
+      </div>
+    </form>
+  </div>;
+
+  return <div className="gestor-root"><SidebarProvider defaultOpen><Sidebar className="gestor-sidebar" collapsible="offcanvas"><SidebarHeader className="brand-block"><div className="brand-mark">AR</div><div><strong>AR GESTOR PRO</strong><span>{currentUser.organizationName}</span></div></SidebarHeader><SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent><SidebarFooter className="sidebar-footer"><span>{currentUser.organizationName}</span><strong>{currentUser.name}</strong></SidebarFooter></Sidebar>
+    <SidebarInset className="app-shell"><header className="topbar"><SidebarTrigger className="mobile-trigger"><Menu/></SidebarTrigger><div className="topbar-context"><span>Ambiente de gestão</span><strong>{currentUser.organizationName}</strong></div><div className="topbar-actions"><button className="user-chip" onClick={()=>selectView('profile')}><span>{currentUser.name.slice(0,1).toUpperCase()}</span><div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div></button><Button aria-label="Notificações" variant="outline" size="icon-lg" onClick={()=>setNotice(counts.late.length?counts.late.length+' cliente(s) vencido(s).':'Nenhum vencimento pendente.')}><Bell/></Button><ThemeToggle/><Button variant="outline" size="lg" onClick={onLogout}><LogOut/>Sair</Button></div></header>
+      {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice}<X/></button>}<main className="dashboard-content">{registeringClient&&!customerOpen?registration:viewContent[view]}</main>
     </SidebarInset>
     <Dialog open={customerOpen} onOpenChange={open=>{if(customerSaving||duplicateBusy)return;setCustomerOpen(open);if(!open)resetCustomerForm()}}>
       <DialogContent className="customer-dialog">
-        <DialogHeader><DialogTitle>{editingClient?'Editar Cliente':'Cadastrar Cliente'}</DialogTitle><DialogDescription>{editingClient?'Atualize os dados do cliente e salve as alterações.':'Salve os dados somente na base privada da equipe.'}</DialogDescription></DialogHeader>
-        <form key={editingClient?.id??'new'} className="stack-form" onSubmit={async(e:SyntheticEvent<HTMLFormElement>)=>{
-          e.preventDefault();
-           if(customerSaving)return;
-          const form=e.currentTarget;
-          const f=new FormData(form);
-          try {
-             const payload={
-               id:editingClient?.id,name:clientName,phone:clientPhones[0]?.phone,phones:clientPhones,whatsapp:clientWhatsapp,telegramChatId:f.get('telegramChatId'),
-              categoryId:f.get('categoryId'),observation:f.get('observation'),dueDate:f.get('dueDate'),amount:f.get('amount'),devices:clientDevices,
-             };
-             const resolution=approvedDuplicateResolution??undefined;
-             if(duplicateDetection?.requiresResolution&&resolution?.fingerprint!==duplicateDetection.fingerprint){
-               setDuplicateSelectedId(duplicateDetection.matches.find(match=>match.risk!=='low')?.id??null);
-               setDuplicateOpen(true);
-               return;
-             }
-             const wasEditing=Boolean(editingClient);
-             setCustomerSaving(true);
-             setCustomerFormError('');
-             if(!await saveCustomer(payload,resolution))return;
-            form.reset();
-            setCustomerOpen(false);
-             resetCustomerForm();
-             setNotice(wasEditing?'Cliente atualizado com sucesso.':'Cliente cadastrado com sucesso.');
-           } catch(error) {
-             setCustomerFormError(error instanceof Error?error.message:'Não foi possível salvar o cliente.');
-           } finally {
-             setCustomerSaving(false);
-           }
-        }}>
-          <div className="client-form-grid">
-             <Field label="Nome completo"><Input name="name" required maxLength={191} placeholder="Nome do cliente" value={clientName} onChange={event=>{setClientName(event.currentTarget.value);clearDuplicatePreview()}} className={duplicateHighlights.includes('name')?'duplicate-input-highlight':''}/></Field>
-             <Field label="WhatsApp (opcional)"><Input name="whatsapp" type="tel" inputMode="numeric" placeholder="(21) 99163-5584" pattern="\([0-9]{2}\) [0-9]{4,5}-[0-9]{4}" title="Informe o DDD e o WhatsApp no formato (21) 99163-5584" value={clientWhatsapp} onChange={event=>{setClientWhatsapp(formatBrazilianPhone(event.currentTarget.value));clearDuplicatePreview()}} className={duplicateHighlights.includes('whatsapp')?'duplicate-input-highlight':''}/></Field>
-            <Field label="Chat ID do Telegram (opcional)"><Input name="telegramChatId" defaultValue={editingClient?.telegramChatId??''}/></Field>
-            <Field label="Categoria"><select name="categoryId" defaultValue={editingClient?.categoryId??''}><option value="">Sem categoria</option>{data.categories.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
-          </div>
-           <div className={duplicateHighlights.includes('phone')?'duplicate-editor-highlight':''}>
-             <ClientPhonesEditor phones={clientPhones} onChange={phones=>{setClientPhones(phones);clearDuplicatePreview()}}/>
-           </div>
-           {(duplicateChecking||duplicateDetection||approvedDuplicateResolution)&&<div className="duplicate-check-status" aria-live="polite">
-             {approvedDuplicateResolution?'Cliente distinto confirmado. A justificativa será registrada ao salvar.':
-               duplicateChecking?'Verificando nomes e contatos semelhantes…':
-               duplicateDetection?.requiresResolution?<Button type="button" size="sm" variant="outline" onClick={()=>setDuplicateOpen(true)}>Rever possíveis duplicidades</Button>:
-               duplicateDetection?.matches.length?'Há nomes parcialmente semelhantes. Você pode salvar normalmente.':'Nenhum conflito moderado ou alto encontrado.'}
-           </div>}
+        <DialogHeader><DialogTitle>Editar Cliente</DialogTitle><DialogDescription>Atualize os dados do cliente e salve as alterações.</DialogDescription></DialogHeader>
+        {editingClient && <form key={editingClient.id} className="stack-form" onSubmit={submitCustomer}>
+          {customerContacts}
           <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices}/>
-          <Field label="Observações do cliente"><Textarea className="client-notes" name="observation" rows={4} placeholder="Informações gerais sobre atendimento, preferências ou pendências. TVs e dispositivos ficam nos campos acima." defaultValue={editingClient?.observation??''}/></Field>
+          {customerNotes}
           <div className="client-form-grid">
-            <Field label="Data de vencimento"><Input type="date" name="dueDate" required readOnly={Boolean(editingClient)} defaultValue={editingClient?.dueDate??addDaysToDateKey(saoPauloDateKey(),30)}/>{editingClient&&manageSubscriptions&&<small>Altere em Gerenciar assinatura.</small>}</Field>
-            <Field label="Valor mensal (R$)"><Input type="number" name="amount" min="0" step="0.01" required readOnly={Boolean(editingClient)&&!manageSubscriptions} defaultValue={editingClient?.amount??30}/></Field>
+            <Field label="Data de vencimento"><Input type="date" name="dueDate" required readOnly defaultValue={editingClient.dueDate}/>{manageSubscriptions&&<small>Altere em Gerenciar assinatura.</small>}</Field>
+            <Field label="Valor mensal (R$)"><Input type="number" name="amount" min="0" step="0.01" required readOnly={!manageSubscriptions} defaultValue={editingClient.amount}/></Field>
           </div>
-          {editingClient&&<div className="billing-access-card"><div><span>Cobrança e acesso</span><strong>{clientDisplayStatus(editingClient).label}</strong>{editingClient.billingReason&&<small>{editingClient.billingReason}</small>}</div>{manageSubscriptions&&<Button type="button" variant="outline" onClick={()=>{setCustomerOpen(false);setSubscription({client:editingClient,view:'overview'})}}><CreditCard/>Gerenciar assinatura</Button>}</div>}
-           {customerFormError&&!duplicateOpen&&<p className="duplicate-form-error" role="alert">{customerFormError}</p>}
-           <Button type="submit" disabled={customerSaving}><Pencil/>{customerSaving?'Salvando…':editingClient?'Salvar alterações':'Salvar Cliente'}</Button>
-        </form>
+          <div className="billing-access-card"><div><span>Cobrança e acesso</span><strong>{clientDisplayStatus(editingClient).label}</strong>{editingClient.billingReason&&<small>{editingClient.billingReason}</small>}</div>{manageSubscriptions&&<Button type="button" variant="outline" onClick={()=>{setCustomerOpen(false);setSubscription({client:editingClient,view:'overview'})}}><CreditCard/>Gerenciar assinatura</Button>}</div>
+          {customerError}
+          <Button type="submit" disabled={customerSaving}><Pencil/>{customerSaving?'Salvando…':'Salvar alterações'}</Button>
+        </form>}
       </DialogContent>
+    </Dialog>
     <CustomerDuplicateDialog
       open={duplicateOpen}
       detection={duplicateDetection}
@@ -639,7 +719,6 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       onConfirmDistinct={confirmDistinctDuplicate}
       onCancel={cancelDuplicate}
     />
-    </Dialog>
     <CustomerDuplicateReportDialog
       open={duplicateReportOpen}
       loading={duplicateReportLoading}

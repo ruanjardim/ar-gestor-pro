@@ -1,8 +1,8 @@
 import { addDaysToDateKey, addMonthsToDateKey, isDateKey } from './business-date.ts';
 import {
-  advancePaymentDates, advancePaymentPrice, coverageBoundaries, creditLabels, cycleCharge, cycleMonths, legacyReliefActive, MAX_ADVANCE_MONTHS,
+  advancePaymentDates, advancePaymentPrice, coverageBoundaries, creditLabels, cycleCharge, cycleMonths, legacyReliefActive, legacySubscription, MAX_ADVANCE_MONTHS,
   paymentMethods, periodConflicts, renewalAfter,
-  type BillingClientState, type Coverage, type CreditKind, type PaymentMethod,
+  type BillingClientState, type BillingCycle, type Coverage, type CreditKind, type PaymentMethod,
   type RegularCycle, type SubscriptionSettings,
 } from './subscription-billing.ts';
 
@@ -49,6 +49,35 @@ function regularCycle(value: unknown) {
   const result = input(value);
   if (!Object.hasOwn(cycleMonths, result)) throw new SubscriptionError('Selecione um intervalo de cobrança de 1 a 12 meses.');
   return result as RegularCycle;
+}
+
+function configuredCycle(body: Record<string, unknown>, fallback: RegularCycle): Pick<SubscriptionSettings, 'cycle' | 'nextRegularCycle'> {
+  const cycle: BillingCycle = input(body.cycle) === 'custom' ? 'custom' : regularCycle(body.cycle);
+  const nextRegularCycle = cycle === 'custom' ? regularCycle(body.nextRegularCycle ?? fallback) : cycle;
+  return { cycle, nextRegularCycle };
+}
+
+function verifiedPlanName(value: unknown) {
+  const name = input(value);
+  if (name.length > 191) throw new SubscriptionError('O nome do plano deve ter até 191 caracteres.');
+  return name;
+}
+
+export function planClientRegistration(client: BillingClientState, today: string,
+  subscription: Record<string, unknown> | null, payment: Record<string, unknown> | null) {
+  const defaults = legacySubscription(client.dueDate);
+  const settings = subscription
+    ? { ...defaults, ...configuredCycle(subscription, defaults.nextRegularCycle), planName: verifiedPlanName(subscription.planName) }
+    : defaults;
+  if (!payment) return { settings, dueDate: client.dueDate, advance: null };
+
+  const startsOn = date(payment.startsOn, 'o início da cobertura');
+  const advance = planBillingOperation({ ...client, dueDate: startsOn }, settings, [], today, {
+    action: 'advance', paidOn: payment.paidOn, amount: payment.amount, method: payment.method,
+    months: payment.months, startsOn, reason: payment.reason,
+    dateMode: settings.cycle === 'custom' ? 'custom' : 'automatic', nextDueDate: client.dueDate,
+  });
+  return { settings: advance.settings, dueDate: advance.nextDueDate, advance };
 }
 
 export function planBillingOperation(client: BillingClientState, settings: SubscriptionSettings, periods: readonly Coverage[],
@@ -116,16 +145,12 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
   } else if (action === 'due' || action === 'cycle') {
     if (!reason) throw new SubscriptionError('Informe o motivo da alteração.');
     if (action === 'cycle') {
-      const cycle = input(body.cycle) === 'custom' ? 'custom' : regularCycle(body.cycle);
+      const schedule = configuredCycle(body, settings.nextRegularCycle);
       if ('planName' in body) {
-        const planName = input(body.planName);
-        if (planName.length > 191) throw new SubscriptionError('O nome do plano deve ter até 191 caracteres.');
-        result.settings.planName = planName;
+        result.settings.planName = verifiedPlanName(body.planName);
       }
-      result.settings.cycle = cycle;
-      result.settings.nextRegularCycle = cycle === 'custom'
-        ? regularCycle(body.nextRegularCycle ?? settings.nextRegularCycle) : cycle;
-      if (cycle === 'custom') result.nextDueDate = date(body.nextDueDate, 'a próxima cobrança personalizada');
+      Object.assign(result.settings, schedule);
+      if (schedule.cycle === 'custom') result.nextDueDate = date(body.nextDueDate, 'a próxima cobrança personalizada');
     } else {
       result.nextDueDate = date(body.nextDueDate, 'o novo vencimento');
     }

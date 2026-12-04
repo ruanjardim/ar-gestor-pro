@@ -27,6 +27,7 @@ const actions: Record<BillingOperation, string> = {
   credit: 'Conceder cortesia ou prorrogar assinatura', renew: 'Receber e renovar',
 };
 const eventLabels: Record<string, string> = {
+  create: 'Assinatura cadastrada',
   advance: 'Pagamento antecipado', cycle: 'Alteração de periodicidade', due: 'Alteração de vencimento',
   credit: 'Benefício concedido', renew: 'Recebimento e renovação', relief: 'Alteração de isenção', cancel_charge: 'Cobrança planejada cancelada',
 };
@@ -53,7 +54,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   return <label className="field-label"><span>{label}</span>{children}</label>;
 }
 
-function CycleOptions({ custom = false }: { custom?: boolean }) {
+export function CycleOptions({ custom = false }: { custom?: boolean }) {
   return <>
     {(Object.keys(cycleMonths) as RegularCycle[]).map(cycle => <option key={cycle} value={cycle}>{cycleLabel(cycle)}</option>)}
     {custom && <option value="custom">{cycleLabel('custom')}</option>}

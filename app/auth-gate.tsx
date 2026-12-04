@@ -1,6 +1,6 @@
 'use client';
 
-import { type SyntheticEvent, useEffect, useState } from 'react';
+import { type ReactNode, type SyntheticEvent, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -20,7 +20,7 @@ import GestorApp, { type CurrentUser } from './gestor-app';
 
 type AuthMode = 'login' | 'app';
 
-export default function AuthGate({ mode }: { mode: AuthMode }) {
+export default function AuthGate({ mode, children }: { mode: AuthMode; children?: ReactNode }) {
   const router = useRouter();
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [loading, setLoading] = useState(true);
@@ -84,7 +84,7 @@ export default function AuthGate({ mode }: { mode: AuthMode }) {
     return <main className="auth-loading"><span className="auth-brand-mark">AR</span><LoaderCircle className="spin" /><p>Preparando seu ambiente...</p></main>;
   }
 
-  if (mode === 'app' && user) return <GestorApp currentUser={user} onLogout={logout} />;
+  if (mode === 'app' && user) return <><GestorApp currentUser={user} onLogout={logout} />{children}</>;
 
   if (mode === 'app') {
     return <main className="auth-loading"><LockKeyhole /><h1>Acesso não confirmado</h1><p>{error}</p><Link className="auth-back-link" href="/login">Voltar para o login</Link></main>;

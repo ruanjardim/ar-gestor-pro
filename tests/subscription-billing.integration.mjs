@@ -389,6 +389,52 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.equal((await withOwner(route, confirmation(repeatNearDate, repeatPlan, { confirmNewReceipt: true }))).status, 409);
     t.diagnostic('Reprodução da assinatura mensal de cinco meses. A baixa do dia anterior foi vinculada, a cobertura persistiu e a receita permaneceu com um lançamento.');
 
+    const enrollment = {
+      action: 'createClient', name: 'Aurora Ferreira de Barros', observation: 'Instalação teste', amount: '30', dueDate: fiveMonths,
+      phones: [{ label: 'Principal', phone: '22977778901' }],
+      devices: [{ tv: 'Samsung', app: 'Fun Play', location: 'Sala', macAddress: '02:00:00:00:00:01' }],
+      registration: { requestId: randomUUID(), subscription: { planName: 'Plano família', cycle: 'eightMonths' },
+        payment: { amount: '130,00', paidOn: today, method: 'pix', months: 5, startsOn: today, reason: 'Valor negociado' } },
+    };
+    const wrongDue = await withOwner('/api/data', { ...enrollment, dueDate: accessUntil });
+    assert.equal(wrongDue.status, 400, JSON.stringify(wrongDue.body));
+    assert.equal((await conn.query('SELECT id FROM clients WHERE name = ?', [enrollment.name]))[0].length, 0);
+    assert.equal((await request('/api/data', { cookie: member, body: enrollment })).status, 403);
+
+    const registrations = await Promise.all(Array.from({ length: 3 }, () => withOwner('/api/data', enrollment)));
+    assert.ok(registrations.every(result => result.status === 200), JSON.stringify(registrations));
+    const enrollmentId = registrations[0].body.id;
+    assert.ok(registrations.every(result => result.body.id === enrollmentId));
+    assert.equal(registrations.filter(result => result.body.repeated).length, 2);
+    const enrolled = await readClient(enrollmentId);
+    assert.equal(enrolled.planName, 'Plano família');
+    assert.equal(enrolled.cycle, 'eightMonths');
+    assert.equal(enrolled.cycleAmount, 240);
+    assert.equal(enrolled.dueDate, fiveMonths);
+    assert.deepEqual(enrolled.activeAdvance, { amount: 130, paidOn: today, months: 5, startsOn: today, paidUntil: accessUntil });
+    assert.deepEqual(enrolled.receipts.map(row => [row.status, row.amount]), [['realized', 130]]);
+    const savedClient = (await withOwner('/api/data')).body.clients.find(row => row.id === enrollmentId);
+    assert.equal(savedClient.phones[0].phone.replace(/\D/g, ''), '22977778901');
+    assert.equal(savedClient.devices[0].macAddress, '02:00:00:00:00:01');
+    const futureEnrollmentFinance = await withOwner(`/api/finance?scope=year&period=${fiveMonths.slice(0, 4)}`);
+    assert.deepEqual(futureEnrollmentFinance.body.accounts.receivable.filter(row => row.clientId === enrollmentId)
+      .map(row => [row.dueDate, row.amount]), [[fiveMonths, 240]]);
+    const alteredRetry = await withOwner('/api/data', { ...enrollment, observation: 'Outro texto com a mesma confirmação' });
+    assert.equal(alteredRetry.status, 409);
+
+    const unpaid = await withOwner('/api/data', {
+      action: 'createClient', name: 'Bento do Vale Sampaio', amount: '30', dueDate: fiveMonths,
+      registration: { requestId: randomUUID(), subscription: { cycle: 'custom', nextRegularCycle: 'fourMonths' } },
+    });
+    assert.equal(unpaid.status, 200, JSON.stringify(unpaid.body));
+    const unpaidDetails = await readClient(unpaid.body.id);
+    assert.equal(unpaidDetails.cycle, 'custom');
+    assert.equal(unpaidDetails.nextRegularCycle, 'fourMonths');
+    assert.equal(unpaidDetails.dueDate, fiveMonths);
+    assert.equal(unpaidDetails.lastPaidAt, null);
+    assert.deepEqual(unpaidDetails.receipts, []);
+    t.diagnostic('Cadastro salvou contatos, dispositivos, assinatura e pagamento juntos. Reenvios não duplicaram o cliente ou o recebimento.');
+
     await configureMock(conn);
     const runs = await Promise.all(Array.from({ length: 3 }, () => withOwner('/api/whatsapp', { action: 'runAutomationNow' })));
     assert.ok(runs.every(result => result.status === 200), JSON.stringify(runs));

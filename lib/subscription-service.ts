@@ -8,9 +8,10 @@ import {
   coverageBoundaries, coverageSummary, currentCoverage, cycleCharge, isSubscriptionCharge, legacySubscription,
   type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
 } from '@/lib/subscription-billing';
-import { planBillingOperation, SubscriptionError, type BillingProposal } from '@/lib/subscription-planning';
+import { planBillingOperation, SubscriptionError, type BillingProposal, type planClientRegistration } from '@/lib/subscription-planning';
 
 type BillingReader = Pick<Database, 'select'>;
+type BillingWriter = Pick<Database, 'insert'>;
 type ClientRow = NonNullable<Awaited<ReturnType<typeof selectClient>>>;
 type TransactionRow = typeof financialTransactions.$inferSelect;
 type EventRow = typeof subscriptionEvents.$inferSelect;
@@ -199,11 +200,41 @@ export async function subscriptionDetails(organizationId: number, clientId: numb
   }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
 }
 
-const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_key, item: unknown) => {
+export const subscriptionRequestHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_key, item: unknown) => {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
   const record = item as Record<string, unknown>;
   return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
 })).digest('hex');
+
+async function insertSubscriptionReceipt(db: BillingWriter, user: SessionUser, client: Pick<ClientRow, 'id' | 'name'>,
+  proposal: BillingProposal, now: string) {
+  if (!proposal.receipt) return null;
+  const { amount, paidOn } = proposal.receipt;
+  const advance = proposal.action === 'advance';
+  const [entry] = await db.insert(financialTransactions).values({
+    organizationId: user.organizationId, clientId: client.id, createdBy: user.id, type: 'income',
+    category: advance ? 'Assinatura antecipada' : 'Mensalidade de cliente',
+    description: (advance ? `Pagamento antecipado de ${client.name}` : `Recebimento de ${client.name}`).slice(0, 300),
+    amount, transactionDate: paidOn, settledDate: paidOn, status: 'realized',
+    source: advance ? 'subscription_advance' : 'client_payment', createdAt: now,
+  }).$returningId();
+  return entry.id;
+}
+
+export async function recordClientRegistration(db: BillingWriter, user: SessionUser, client: Pick<ClientRow, 'id' | 'name'>,
+  billing: ReturnType<typeof planClientRegistration>, request: { requestId: string; requestHash: string }, now: string) {
+  const { advance, settings, dueDate } = billing;
+  const transactionId = advance ? await insertSubscriptionReceipt(db, user, client, advance, now) : null;
+  await db.insert(clientSubscriptions).values({ clientId: client.id, organizationId: user.organizationId, ...settings });
+  await db.insert(subscriptionEvents).values({
+    organizationId: user.organizationId, clientId: client.id, actorId: user.id, action: advance ? 'advance' : 'create',
+    reason: advance?.reason || 'Configuração inicial no cadastro do cliente',
+    startsOn: advance?.coverage?.startsOn, endsBefore: advance?.coverage?.endsBefore, coverageKind: advance?.coverage?.kind,
+    financialTransactionId: transactionId, ...request, createdAt: now, beforeState: '{}',
+    afterState: JSON.stringify({ ...settings, dueDate, receipt: advance?.receipt,
+      advancePrice: advance?.advancePrice, dateAdjustment: advance?.dateAdjustment }),
+  });
+}
 
 export type PendingCharge = Pick<TransactionRow, 'id' | 'description' | 'amount' | 'transactionDate'>;
 export type BillingPreview = {
@@ -267,7 +298,7 @@ async function loadPreview(db: BillingReader, organizationId: number, client: Cl
   }
   const current = displayData(client, settings, periods, today);
   const preview: BillingPreview = {
-    token: digest({ organizationId, client, settings, periods, proposal, pending, matchingReceipts, alreadyRecordedReceipts, today }),
+    token: subscriptionRequestHash({ organizationId, client, settings, periods, proposal, pending, matchingReceipts, alreadyRecordedReceipts, today }),
     proposal, current, pending, matchingReceipts, alreadyRecordedReceipts, nextCycleAmount: cycleCharge(client.amount, proposal.settings),
   };
   return { preview, transactions };
@@ -310,7 +341,7 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) {
     throw new SubscriptionError('Identificador de confirmação inválido. Gere uma nova prévia.');
   }
-  const requestHash = digest(body);
+  const requestHash = subscriptionRequestHash(body);
   return withClientBillingLock(organizationId, clientId, db => db.transaction(async tx => {
     const client = await selectClient(tx, organizationId, clientId, true);
     if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
@@ -347,18 +378,7 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
     }
 
     const now = new Date().toISOString();
-    let transactionId = existingReceipt?.id ?? null;
-    if (proposal.receipt && !transactionId) {
-      const { amount, paidOn } = proposal.receipt;
-      const [entry] = await tx.insert(financialTransactions).values({
-        organizationId, clientId, createdBy: user.id, type: 'income',
-        category: proposal.action === 'advance' ? 'Assinatura antecipada' : 'Mensalidade de cliente',
-        description: (proposal.action === 'advance' ? `Pagamento antecipado de ${client.name}` : `Recebimento de ${client.name}`).slice(0, 300),
-        amount, transactionDate: paidOn, settledDate: paidOn, status: 'realized',
-        source: proposal.action === 'advance' ? 'subscription_advance' : 'client_payment', createdAt: now,
-      }).$returningId();
-      transactionId = entry.id;
-    }
+    const transactionId = existingReceipt?.id ?? await insertSubscriptionReceipt(tx, user, client, proposal, now);
     for (const [transaction, decision] of decisions) {
       if (decision === 'keep') continue;
       if (decision === 'cancel') {

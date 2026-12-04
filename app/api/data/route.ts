@@ -28,11 +28,11 @@ import { CustomerDuplicateDetectionService } from '@/lib/customer-duplicate-dete
 import { formatBrazilianPhone, isValidBrazilianPhone } from '@/lib/phone';
 import { chargeAllowed, coverageSummary, currentCoverage, cycleCharge, legacySubscription } from '@/lib/subscription-billing';
 import {
-  canManageSubscriptions, commitSubscription, loadClientBilling, loadOrganizationBilling, previewSubscription,
-  requireSubscriptionPermission, requireSubscriptionSchema, selectClient, subscriptionClientScope, subscriptionErrorResponse,
+  canManageSubscriptions, commitSubscription, loadClientBilling, loadOrganizationBilling, previewSubscription, recordClientRegistration,
+  requireSubscriptionPermission, requireSubscriptionSchema, selectClient, subscriptionClientScope, subscriptionErrorResponse, subscriptionRequestHash,
   validSubscriptionId,
 } from '@/lib/subscription-service';
-import { SubscriptionError } from '@/lib/subscription-planning';
+import { planClientRegistration, SubscriptionError } from '@/lib/subscription-planning';
 
 export const dynamic = 'force-dynamic';
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -168,11 +168,19 @@ export async function GET(request: Request) {
   }
 }
 
+function registrationObject(value: unknown): Record<string, unknown> | null {
+  if (value == null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new SubscriptionError('Revise os dados da assinatura inicial.');
+  return value as Record<string, unknown>;
+}
+
 async function saveClient(user: SessionUser, body: Record<string, unknown>, updating: boolean) {
   const clientId = updating ? Number(body.id) : null;
+  const registration = updating ? null : registrationObject(body.registration);
+  const today = saoPauloDateKey();
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   const requestedDueDate = textValue(body.dueDate).trim();
-  const dueDate = requestedDueDate || (updating ? '' : addDaysToDateKey(saoPauloDateKey(), 30));
+  const dueDate = requestedDueDate || (updating ? '' : addDaysToDateKey(today, 30));
   const amountValue = body.amount;
   const amount = amountValue == null || (typeof amountValue === 'string' && !amountValue.trim())
     ? (updating ? 0 : 30)
@@ -187,6 +195,23 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   }
   if (categoryId !== null && (!Number.isSafeInteger(categoryId) || categoryId <= 0)) {
     return json({ error: 'Categoria inválida para esta empresa.' }, 400);
+  }
+
+  const subscription = registrationObject(registration?.subscription);
+  const payment = registrationObject(registration?.payment);
+  let registrationRequest: { requestId: string; requestHash: string } | null = null;
+  if (registration) {
+    const requestId = textValue(registration.requestId);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) {
+      throw new SubscriptionError('Identificador do cadastro inválido. Abra um novo formulário de cadastro.');
+    }
+    if (!isDateKey(dueDate)) throw new SubscriptionError('Informe uma data válida para a próxima cobrança.');
+    if (subscription || payment) requireSubscriptionPermission(user);
+    registrationRequest = {
+      requestId: requestId.toLowerCase(),
+      requestHash: subscriptionRequestHash({ actorId: user.id, fields: { ...body, duplicateResolution: undefined } }),
+    };
+    await requireSubscriptionSchema();
   }
 
   let phones: ReturnType<typeof parseClientPhones>;
@@ -205,7 +230,7 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   if ((replaceDevices && devices.length && !devicesReady) || !await ensureClientPhonesSchema()) {
     return json({ error: 'Não foi possível preparar os contatos ou dispositivos. Tente novamente.' }, 503);
   }
-  const createInitialPayment = !updating && amount > 0;
+  const createInitialPayment = !updating && !registrationRequest && amount > 0;
   if (createInitialPayment && !await ensureFinancialPlanningSchema()) {
     return json({ error: 'Não foi possível preparar o lançamento da primeira mensalidade agora. Tente novamente.' }, 503);
   }
@@ -214,6 +239,20 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   }
   const { organizationId } = user;
   return withCustomerDuplicateLock(organizationId, (db) => db.transaction(async (tx) => {
+    if (registrationRequest) {
+      const [saved] = await tx.select({ clientId: subscriptionEvents.clientId, requestHash: subscriptionEvents.requestHash })
+        .from(subscriptionEvents).where(and(eq(subscriptionEvents.organizationId, organizationId),
+          eq(subscriptionEvents.requestId, registrationRequest.requestId))).limit(1);
+      if (saved) {
+        if (saved.requestHash !== registrationRequest.requestHash) {
+          throw new SubscriptionError('Este formulário já salvou um cadastro com outros dados. Abra o cliente em Meus Clientes para alterá-lo.', 409);
+        }
+        if (!await selectClient(tx, organizationId, saved.clientId)) throw new SubscriptionError('O cliente deste cadastro não está disponível.', 409);
+        return json({ ok: true, id: saved.clientId, repeated: true });
+      }
+    }
+    const initialBilling = registrationRequest
+      ? planClientRegistration({ dueDate, amount }, today, subscription, payment) : null;
     const clientScope = and(eq(clients.id, clientId ?? 0), eq(clients.organizationId, organizationId));
     let whatsapp = requestedWhatsapp ?? '';
     let previousAmount: number | undefined;
@@ -253,14 +292,16 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
 
     const createdAt = new Date().toISOString();
     const clientValues = {
-      name, phone: phones[0]?.phone ?? '', whatsapp, dueDate, amount, categoryId,
+      name, phone: phones[0]?.phone ?? '', whatsapp, dueDate: initialBilling?.dueDate ?? dueDate, amount, categoryId,
       telegramChatId: textValue(body.telegramChatId).trim() || null,
       observation: textValue(body.observation).trim(),
     };
     let savedId: number;
     if (clientId === null) {
+      const paidOn = initialBilling?.advance?.receipt?.paidOn;
+      const lastPaidAt = paidOn && paidOn !== today ? `${paidOn}T15:00:00.000Z` : paidOn || createInitialPayment ? createdAt : null;
       const [created] = await tx.insert(clients).values({
-        ...clientValues, organizationId, createdAt, lastPaidAt: createInitialPayment ? createdAt : null,
+        ...clientValues, organizationId, createdAt, lastPaidAt,
       }).$returningId();
       savedId = created.id;
     } else {
@@ -285,8 +326,10 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
         ...item, organizationId, clientId: savedId, macAddress: item.macAddress || null, sortOrder, createdAt,
       })));
     }
-    if (createInitialPayment) {
-      const transactionDate = saoPauloDateKey();
+    if (registrationRequest && initialBilling) {
+      await recordClientRegistration(tx, user, { id: savedId, name }, initialBilling, registrationRequest, createdAt);
+    } else if (createInitialPayment) {
+      const transactionDate = today;
       await tx.insert(financialTransactions).values({
         organizationId, clientId: savedId, createdBy: user.id,
         type: 'income', category: 'Mensalidade de cliente', description: `Primeira mensalidade de ${name}`,
