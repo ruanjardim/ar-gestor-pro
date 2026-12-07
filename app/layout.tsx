@@ -9,9 +9,13 @@ export const metadata: Metadata = {
     template: '%s | AR Gestor Pro',
   },
   description: 'Clientes, vencimentos, cobranças e financeiro em uma plataforma empresarial segura e organizada.',
+  applicationName: 'AR Gestor Pro',
   icons: {
-    icon: { url: '/favicon.png', type: 'image/png', sizes: '96x96' },
+    icon: { url: '/favicon.png?v=2', type: 'image/png', sizes: '32x32' },
+    apple: { url: '/apple-touch-icon.png', type: 'image/png', sizes: '180x180' },
   },
+  appleWebApp: { capable: true, title: 'AR Gestor Pro' },
+  other: { 'apple-mobile-web-app-capable': 'yes' },
 };
 
 export default function RootLayout({
