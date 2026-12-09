@@ -1,0 +1,78 @@
+import { createECDH, createHash, hkdfSync, timingSafeEqual } from 'node:crypto';
+import webPush from 'web-push';
+
+const publicPushHosts = new Set(['fcm.googleapis.com', 'updates.push.services.mozilla.com']);
+
+export type DeviceSubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
+type PushPayload = { title: string; body: string; tag: string };
+
+export function parsePushEndpoint(input: unknown) {
+  if (typeof input !== 'string' || !input.length || input.length > 4096) return null;
+  try {
+    const url = new URL(input);
+    const accepted = publicPushHosts.has(url.hostname) || url.hostname.endsWith('.push.apple.com')
+      || url.hostname.endsWith('.notify.windows.com');
+    return accepted && url.protocol === 'https:' && !url.port && !url.username && !url.password && !url.hash ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export function pushEndpointHash(endpoint: string) {
+  return createHash('sha256').update(endpoint).digest('hex');
+}
+
+function decodeKey(value: unknown, size: number) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value) || value.length !== Math.ceil(size * 4 / 3)) return null;
+  const raw = Buffer.from(value, 'base64url');
+  return raw.length === size && raw.toString('base64url') === value ? raw : null;
+}
+
+export function parseDeviceSubscription(input: unknown): DeviceSubscription | null {
+  if (!input || typeof input !== 'object') return null;
+  const data = input as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+  const endpoint = parsePushEndpoint(data.endpoint);
+  const p256dh = decodeKey(data.keys?.p256dh, 65);
+  const auth = decodeKey(data.keys?.auth, 16);
+  if (!endpoint || !p256dh || p256dh[0] !== 4 || !auth) return null;
+  return { endpoint, keys: { p256dh: p256dh.toString('base64url'), auth: auth.toString('base64url') } };
+}
+
+export function billingVapidDetails() {
+  const configured = process.env.WEB_PUSH_VAPID_PRIVATE_KEY;
+  const credentialsKey = process.env.CREDENTIALS_KEY;
+  const seed = configured ? decodeKey(configured, 32) : credentialsKey && credentialsKey.length >= 32
+    ? Buffer.from(hkdfSync('sha256', credentialsKey, 'AR Gestor Pro', 'billing-web-push-vapid:v1', 32)) : null;
+  if (!seed) return null;
+  const key = createECDH('prime256v1');
+  try {
+    key.setPrivateKey(seed);
+  } catch {
+    return null;
+  }
+  return {
+    subject: 'https://argestorpro.com.br',
+    publicKey: key.getPublicKey().toString('base64url'),
+    privateKey: seed.toString('base64url'),
+  };
+}
+
+export function validBillingCronSecret(received: string | null) {
+  const expected = process.env.AUTOMATION_SECRET;
+  if (!expected || !received) return false;
+  const provided = Buffer.from(received);
+  const configured = Buffer.from(expected);
+  return provided.length === configured.length && timingSafeEqual(provided, configured);
+}
+
+export function sendBillingPush(subscription: DeviceSubscription, payload: PushPayload, ttl = 600) {
+  const vapidDetails = billingVapidDetails();
+  if (!vapidDetails || !parseDeviceSubscription(subscription)) throw new Error('Web Push indisponível.');
+  return webPush.sendNotification(subscription, JSON.stringify(payload), {
+    vapidDetails, TTL: ttl, timeout: 6_000, topic: payload.tag,
+  });
+}
+
+export function pushErrorStatus(error: unknown) {
+  return error && typeof error === 'object' && 'statusCode' in error && typeof error.statusCode === 'number' ? error.statusCode : 0;
+}

@@ -1,6 +1,7 @@
 import mysql from 'mysql2/promise';
 import { applyCustomerDuplicateSchema, schemaMigrationsLock as lockName } from './customer-duplicate-schema.mjs';
 import { applySubscriptionBillingSchema, subscriptionMigrationName } from './subscription-billing-schema.mjs';
+import { applyBillingPushSchema, billingPushMigrationName } from './billing-push-schema.mjs';
 
 const clientDevicesMigrationName = '0004_client_devices';
 const deviceLocationMigrationName = '0005_client_device_location';
@@ -225,6 +226,12 @@ async function run() {
       [subscriptionMigrationName, new Date().toISOString()],
     );
     console.log(`[migrations] ${subscriptionMigrationName} disponível.`);
+    await applyBillingPushSchema(connection);
+    await connection.query(
+      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+      [billingPushMigrationName, new Date().toISOString()],
+    );
+    console.log(`[migrations] ${billingPushMigrationName} disponível.`);
   } finally {
     if (lockAcquired) await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
     await connection.end();

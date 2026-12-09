@@ -5,6 +5,7 @@ import { parseLegacyClientDevices } from '@/lib/client-device';
 import { runWithCustomerDuplicateLock } from '@/lib/customer-duplicate-lock';
 import { applyCustomerDuplicateSchema, readCustomerDuplicateSchema, schemaMigrationsLock } from '../scripts/customer-duplicate-schema.mjs';
 import { applySubscriptionBillingSchema, hasSubscriptionBillingSchema } from '../scripts/subscription-billing-schema.mjs';
+import { applyBillingPushSchema, hasBillingPushSchema } from '../scripts/billing-push-schema.mjs';
 import * as schema from './schema';
 
 export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
@@ -19,6 +20,7 @@ const globalDatabase = globalThis as unknown as {
   arGestorCustomerDuplicateSchema?: Promise<boolean>;
   arGestorClientWhatsappAvailable?: boolean;
   arGestorSubscriptionBillingSchema?: Promise<boolean>;
+  arGestorBillingPushSchema?: Promise<boolean>;
 };
 
 const clientDevicesSchemaSql = `
@@ -90,6 +92,40 @@ export type Database = MySql2Database<typeof schema>;
 
 export function getDb(): Database {
   return drizzle(getPool(), { schema, mode: 'default' });
+}
+
+export function ensureBillingPushSchema() {
+  globalDatabase.arGestorBillingPushSchema ??= (async () => {
+    const pool = getPool();
+    if (await hasBillingPushSchema(pool)) return true;
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 5) AS acquired', [schemaMigrationsLock]);
+      if (Number(rows[0]?.acquired) !== 1) return false;
+      await applyBillingPushSchema(connection);
+      return true;
+    } finally {
+      connection.destroy();
+    }
+  })().catch(() => {
+    console.error('[billing-push] Não foi possível preparar as tabelas de notificações.');
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorBillingPushSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorBillingPushSchema;
+}
+
+export async function withBillingPushJobLock<T>(work: (db: Database) => Promise<T>) {
+  const connection = await getPool().getConnection();
+  try {
+    const [rows] = await connection.query<LockRow[]>("SELECT GET_LOCK(CONCAT('ar_billing_push:', SHA1(DATABASE())), 0) AS acquired");
+    if (Number(rows[0]?.acquired) !== 1) return null;
+    return await work(drizzle(connection, { schema, mode: 'default' }));
+  } finally {
+    connection.destroy();
+  }
 }
 
 export async function clientWhatsappSelection() {

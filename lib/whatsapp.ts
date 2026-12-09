@@ -63,8 +63,10 @@ export function renderBillingMessage(
   const key = kind === 'due' ? 'dueMessage' : kind === 'late' ? 'lateMessage' : 'renewMessage';
   const replacements: Record<string, string> = {
     nome: client.name,
+    nome_cliente: client.name,
     valor: money(client.amount),
     vencimento: dateBr(client.dueDate),
+    data_vencimento: dateBr(client.dueDate),
     empresa: organizationName,
     pix_chave: values.pixKey || 'não informado',
     pix_tipo: values.pixType || '',
@@ -166,6 +168,27 @@ export async function prepareClientBillingMessage(organizationId: number, organi
     const values = await getOrganizationSettings(organizationId, db);
     const message = renderBillingMessage(client.dueDate < today ? 'late' : 'due', { ...client, amount }, organizationName, values);
     return { phone, message };
+  });
+}
+
+export async function confirmAssistedBillingMessage(organizationId: number, clientId: number, confirmationId: string, phone: string, message: string) {
+  const whatsapp = await clientWhatsappSelection();
+  return withClientBillingLock(organizationId, clientId, async db => {
+    const [client] = await db.select({ dueDate: clients.dueDate, phone: clients.phone, whatsapp }).from(clients)
+      .where(and(eq(clients.id, clientId), eq(clients.organizationId, organizationId))).limit(1);
+    if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
+    const providerMessageId = `manual:${confirmationId}`;
+    const [existing] = await db.select({ id: messageLogs.id }).from(messageLogs).where(and(
+      eq(messageLogs.organizationId, organizationId), eq(messageLogs.clientId, clientId), eq(messageLogs.providerMessageId, providerMessageId),
+    )).limit(1);
+    if (existing) return false;
+    if (normalizePhone(client.whatsapp || client.phone) !== phone) {
+      throw new SubscriptionError('O telefone do cliente mudou. Abra a cobrança novamente.', 409);
+    }
+    await insertLog({ organizationId, clientId, recipient: phone, messagePreview: message.slice(0, 500),
+      kind: client.dueDate < saoPauloDateKey() ? 'late' : 'due', status: 'manual_confirmed', providerMessageId,
+      createdAt: new Date().toISOString() }, db);
+    return true;
   });
 }
 

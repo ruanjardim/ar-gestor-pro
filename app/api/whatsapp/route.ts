@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import { getDb } from '@/db';
 import { whatsappConnections } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireMaster, requireUser, writeAudit } from '@/lib/auth';
-import { getEvolutionQrCode, getWhatsappSummary, prepareClientBillingMessage, saveConnection, sendClientBillingMessage, sendTestMessage, testConnection } from '@/lib/whatsapp';
+import { confirmAssistedBillingMessage, getEvolutionQrCode, getWhatsappSummary, prepareClientBillingMessage, saveConnection, sendClientBillingMessage, sendTestMessage, testConnection } from '@/lib/whatsapp';
 import { runOrganizationAutomation } from '@/lib/automation';
 import { subscriptionErrorResponse, validSubscriptionId } from '@/lib/subscription-service';
 
@@ -33,6 +33,19 @@ export async function POST(request: Request) {
     const body = await request.json() as Record<string, unknown>;
     const action = bodyText(body.action);
     const user = await requireUser(request);
+
+    if (action === 'confirmAssisted') {
+      const clientId = validSubscriptionId(body.clientId);
+      const confirmationId = bodyText(body.confirmationId);
+      const phone = bodyText(body.phone);
+      const message = bodyText(body.message).trim();
+      if (!/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(confirmationId)
+        || !/^\d{12,15}$/.test(phone) || !message || message.length > 5000) return json({ error: 'Confirmação de cobrança inválida.' }, 400);
+      if (await confirmAssistedBillingMessage(user.organizationId, clientId, confirmationId, phone, message)) {
+        await writeAudit(user, 'confirm_whatsapp_manual', 'client', clientId);
+      }
+      return json({ ok: true });
+    }
 
     if (action === 'sendClient') {
       const clientId = Number(body.clientId);

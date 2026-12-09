@@ -18,6 +18,65 @@ export const organizations = mysqlTable('organizations', {
   createdAt: varchar('created_at', { length: 35 }).notNull(),
 }, (table) => [uniqueIndex('idx_organizations_slug').on(table.slug)]);
 
+export const billingPushPreferences = mysqlTable('billing_push_preferences', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  userId: int('user_id').notNull(),
+  enabled: boolean('enabled').notNull().default(false),
+  sendAt: varchar('send_at', { length: 5 }).notNull().default('08:00'),
+  late: boolean('include_late').notNull().default(true),
+  today: boolean('include_today').notNull().default(true),
+  tomorrow: boolean('include_tomorrow').notNull().default(true),
+  lastEvaluatedOn: varchar('last_evaluated_on', { length: 10 }),
+}, (table) => [
+  uniqueIndex('idx_billing_push_pref_owner').on(table.organizationId, table.userId),
+  index('idx_billing_push_pref_schedule').on(table.enabled, table.lastEvaluatedOn, table.sendAt),
+]);
+
+export const billingPushSubscriptions = mysqlTable('billing_push_subscriptions', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  userId: int('user_id').notNull(),
+  endpointHash: varchar('endpoint_hash', { length: 64 }).notNull(),
+  endpoint: text('endpoint').notNull(),
+  p256dh: varchar('p256dh', { length: 100 }).notNull(),
+  authSecret: varchar('auth_secret', { length: 32 }).notNull(),
+  revokedAt: varchar('revoked_at', { length: 35 }),
+  lastTestAt: varchar('last_test_at', { length: 35 }),
+}, (table) => [
+  uniqueIndex('idx_billing_push_endpoint').on(table.endpointHash),
+  index('idx_billing_push_sub_owner').on(table.organizationId, table.userId, table.revokedAt),
+]);
+
+export const billingPushNotifications = mysqlTable('billing_push_notifications', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  userId: int('user_id').notNull(),
+  billingDay: varchar('billing_day', { length: 10 }).notNull(),
+  late: int('late').notNull(),
+  today: int('due_today').notNull(),
+  tomorrow: int('due_tomorrow').notNull(),
+  overdueCents: double('overdue_cents').notNull(),
+  createdAt: varchar('created_at', { length: 35 }).notNull(),
+  readAt: varchar('read_at', { length: 35 }),
+}, (table) => [
+  uniqueIndex('idx_billing_push_daily').on(table.organizationId, table.userId, table.billingDay),
+  index('idx_billing_push_unread').on(table.organizationId, table.userId, table.readAt),
+]);
+
+export const billingPushDeliveries = mysqlTable('billing_push_deliveries', {
+  id: int('id').autoincrement().primaryKey(),
+  notificationId: int('notification_id').notNull(),
+  subscriptionId: int('subscription_id').notNull(),
+  billingDay: varchar('billing_day', { length: 10 }).notNull(),
+  state: varchar('state', { length: 16 }).notNull().default('pending'),
+  attempts: int('attempts').notNull().default(0),
+  nextAttemptAt: varchar('next_attempt_at', { length: 35 }).notNull(),
+}, (table) => [
+  uniqueIndex('idx_billing_push_delivery').on(table.notificationId, table.subscriptionId),
+  index('idx_billing_push_queue').on(table.state, table.billingDay, table.nextAttemptAt),
+]);
+
 export const categories = mysqlTable('categories', {
   id: int('id').autoincrement().primaryKey(),
   organizationId: int('organization_id').notNull(),

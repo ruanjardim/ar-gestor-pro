@@ -3,7 +3,7 @@
 import { type SyntheticEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  AlarmClock, ArrowLeft, BarChart3, Bell, Building2, CalendarDays,
+  AlarmClock, ArrowLeft, BarChart3, Building2, CalendarDays,
   CreditCard, Download, FileText, FileUp, Gem, Gift, KeyRound, Landmark, LayoutDashboard, LogOut, Menu,
   Lock, MessageCircle, MessagesSquare, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings,
   ShieldCheck, StickyNote, Tags, Trash2, Unlock, UserPlus, Users, WalletCards, X,
@@ -28,6 +28,8 @@ import ClientPhonesEditor from '@/app/client-phones-editor';
 import ClientRegistrationBilling from '@/app/client-registration-billing';
 import { CustomerDuplicateDialog, CustomerDuplicateReportDialog } from '@/app/customer-duplicate-dialog';
 import { DashboardOverview } from '@/components/dashboard/dashboard-overview';
+import { BillingNotificationCenter } from '@/components/dashboard/billing-notification-center';
+import { BillingWhatsAppDialog, type BillingWhatsAppDraft } from '@/app/billing-whatsapp-dialog';
 import { BrandLockup } from '@/components/brand-mark';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { useTheme } from '@/components/theme/theme-provider';
@@ -37,6 +39,7 @@ import { emptyClientPhone, type ClientPhoneInput } from '@/lib/client-phone';
 import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
 import { formatBrazilianPhone } from '@/lib/phone';
 import { dashboardBuckets, dashboardFilterLabels, type DashboardFilter } from '@/lib/dashboard-metrics';
+import { billingAlertText, billingAlertType, billingPendingPath, summarizeBillingAlerts } from '@/lib/billing-alerts';
 import type {
   CustomerDuplicateDetection,
   CustomerDuplicateMatch,
@@ -113,6 +116,7 @@ const activityLabels:Record<string,string>={
   create_organization:'Criou empresa',set_organization_status:'Alterou status da empresa',set_organization_plan:'Alterou plano da empresa',
   save_whatsapp_connection:'Configurou WhatsApp',test_whatsapp_connection:'Testou conexão do WhatsApp',remove_whatsapp_connection:'Removeu conexão do WhatsApp',
   send_whatsapp:'Enviou cobrança pelo WhatsApp',send_whatsapp_test:'Enviou teste pelo WhatsApp',run_whatsapp_automation:'Executou automação de cobranças',
+  confirm_whatsapp_manual:'Confirmou envio manual pelo WhatsApp',
 };
 
 function Heading({icon:Icon,title,subtitle,id}:{icon:typeof LayoutDashboard;title:string;subtitle?:string;id?:string}) {
@@ -166,7 +170,10 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const router = useRouter();
   const registeringClient = usePathname() === clientRegistrationPath;
   const registrationRequestId = useRef('');
-  const [view,setView]=useState<View>('dashboard');
+  const fromBillingAlert = typeof window !== 'undefined' && window.location.pathname + window.location.search === billingPendingPath;
+  const [view,setView]=useState<View>(fromBillingAlert ? 'due' : 'dashboard');
+  const [pendingOnly,setPendingOnly]=useState(fromBillingAlert);
+  const [whatsappDraft,setWhatsappDraft]=useState<BillingWhatsAppDraft|null>(null);
   const [clientFilter, setClientFilter] = useState<DashboardFilter>('all');
   const focusClientResults = useRef(false);
   useEffect(() => {
@@ -237,6 +244,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       router.replace('/dashboard');
     }
     if (next === 'clients') setClientFilter('all');
+    if (next === 'due') setPendingOnly(false);
     setView(next);
   };
   const openNewClient = () => {
@@ -541,6 +549,13 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     client=>diffDays(client.dueDate),
     hasAccessBenefit,
   ),[data.clients]);
+  const billingToday = dateKey();
+  const pendingClients = useMemo(() => data.clients.filter(client =>
+    billingAlertType(client.dueDate, billingToday, client.canSendCharge === true, client.cycleAmount ?? client.amount),
+  ).sort((left, right) => left.dueDate.localeCompare(right.dueDate)), [data.clients, billingToday]);
+  const pendingSummary = summarizeBillingAlerts(pendingClients.map(client => ({
+    dueDate: client.dueDate, eligible: true, amount: client.cycleAmount ?? client.amount,
+  })), billingToday);
   const filtered=useMemo(()=>data.clients.filter(c=>{
     const deviceText=clientDisplayDevices(c).map(device=>deviceDescription(device)).join(' ');
     const phoneText=(c.phones?.length?c.phones.map(item=>`${item.label} ${item.phone}`).join(' '):c.phone);
@@ -550,17 +565,12 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const filteredAudit=team.audit.filter(entry=>activityFilter==='all'||(activityFilter==='clients'&&entry.entityType==='client')||(activityFilter==='team'&&(entry.entityType==='user'||entry.entityType==='session')));
   const saveSettings=async(values:Record<string,string|boolean>)=>{try{await mutate('saveSettings',{values});setNotice('Configurações salvas.')}catch(e){setNotice((e as Error).message)}};
   const openAssistedWhatsapp=async(client:BillingClient)=>{
-    const popup=window.open('about:blank','_blank');
-    if(popup) popup.opener=null;
     try {
       const response=await fetch(`/api/whatsapp?action=prepareClient&clientId=${client.id}`,{cache:'no-store'});
       const body=await response.json() as { phone?:string; message?:string; error?:string };
       if(!response.ok||!body.phone||!body.message) throw new Error(body.error||'Não foi possível preparar a cobrança.');
-      const url=`https://wa.me/${body.phone}?text=${encodeURIComponent(body.message)}`;
-      if(popup) popup.location.assign(url); else window.location.assign(url);
-      setNotice(`Cobrança de ${client.name} preparada. Confirme o envio no WhatsApp.`);
+      setWhatsappDraft({clientId:client.id,clientName:client.name,phone:body.phone,message:body.message,confirmationId:crypto.randomUUID()});
     } catch(error) {
-      if(popup) popup.close();
       setNotice((error as Error).message);
     }
   };
@@ -584,12 +594,14 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       setView('clients');
     }}
     onNewClient={openNewClient}
-    onOpenDue={()=>setView('due')}
+    onOpenDue={()=>selectView('due')}
     onOpenWhatsApp={()=>setView('whatsapp')}
   />;
 
-  const clientActions=(client:Client,hasBillingRelief:boolean,status:ReturnType<typeof clientDisplayStatus>)=><div className="client-name-actions">
+  const clientActions=(client:Client,hasBillingRelief:boolean,status:ReturnType<typeof clientDisplayStatus>,showBillingActions:boolean)=><div className="client-name-actions">
     <Button size="sm" variant="outline" onClick={()=>openEditClient(client)}><Pencil/>Editar</Button>
+    {showBillingActions && <Button size="sm" variant="outline" disabled={!client.whatsapp&&!client.phone} onClick={()=>void openAssistedWhatsapp(client)}><MessageCircle/>WhatsApp</Button>}
+    {showBillingActions && manageSubscriptions && <Button size="sm" variant="outline" onClick={()=>setSubscription({client,view:'renew'})}><CreditCard/>Receber e renovar</Button>}
     <DropdownMenu><DropdownMenuTrigger className="client-more-trigger" aria-label={`Mais ações para ${client.name}`}><MoreHorizontal/>Mais</DropdownMenuTrigger><DropdownMenuContent className="client-actions-dropdown" align="start">
       {manageSubscriptions&&<>
         <DropdownMenuItem onClick={()=>setSubscription({client,view:'overview'})}><CreditCard/>Gerenciar assinatura</DropdownMenuItem>
@@ -603,13 +615,21 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       <DropdownMenuItem variant="destructive" onClick={()=>{if(confirm(`Excluir ${client.name}?`))void mutate('deleteClient',{id:client.id})}}><Trash2/>Excluir cliente</DropdownMenuItem>
     </DropdownMenuContent></DropdownMenu>
   </div>;
-  const clientTable=(rows:Client[], emptyMessage = 'Nenhum cliente cadastrado ainda.')=><Panel><Table className="responsive-table client-table"><colgroup><col className="client-col-name"/><col className="client-col-technical"/><col className="client-col-phone"/><col className="client-col-category"/><col className="client-col-due"/><col className="client-col-value"/><col className="client-col-status"/></colgroup><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Cadastro técnico</TableHead><TableHead>Telefone</TableHead><TableHead>Categoria</TableHead><TableHead>Vencimento</TableHead><TableHead>Valor do ciclo</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
+  const clientTable=(rows:Client[], emptyMessage = 'Nenhum cliente cadastrado ainda.', showBillingActions = false)=><Panel><Table className="responsive-table client-table"><colgroup><col className="client-col-name"/><col className="client-col-technical"/><col className="client-col-phone"/><col className="client-col-category"/><col className="client-col-due"/><col className="client-col-value"/><col className="client-col-status"/></colgroup><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Cadastro técnico</TableHead><TableHead>Telefone</TableHead><TableHead>Categoria</TableHead><TableHead>Vencimento</TableHead><TableHead>{showBillingActions ? 'Valor pendente' : 'Valor do ciclo'}</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
     <TableBody>{rows.length?rows.map(c=>{
       const status=clientDisplayStatus(c);
       const hasBillingRelief=status.key==='courtesy'||status.key==='exempt';
       const displayDevices=clientDisplayDevices(c);
       const phones=c.phones?.length?c.phones:[{id:0,label:'Principal',phone:c.phone}];
-      return <TableRow key={c.id}><TableCell data-label="Nome"><strong>{c.name}</strong>{!displayDevices.length&&c.observation&&<small className="client-observation-preview" title={c.observation}>{c.observation}</small>}{clientActions(c,hasBillingRelief,status)}</TableCell><TableCell className="client-technical-cell" data-label="Cadastro técnico" title={clientDeviceTitle(c)}><ClientTechnicalDetails client={c}/></TableCell><TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}{c.whatsapp&&<span><strong>WhatsApp</strong>{formatBrazilianPhone(c.whatsapp)}</span>}</div></TableCell><TableCell data-label="Categoria">{c.categoryName||'Sem categoria'}</TableCell><TableCell data-label="Vencimento">{new Date(c.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor do ciclo">{money(c.cycleAmount??c.amount)}</TableCell><TableCell data-label="Status"><span className={'status status-'+status.key} title={status.isAutomaticBlock?'Bloqueio automático após o período de carência':c.billingReason||undefined}>{status.label}</span></TableCell></TableRow>;
+      return <TableRow key={c.id}>
+        <TableCell data-label="Nome"><strong>{c.name}</strong>{!displayDevices.length&&c.observation&&<small className="client-observation-preview" title={c.observation}>{c.observation}</small>}{clientActions(c,hasBillingRelief,status,showBillingActions)}</TableCell>
+        <TableCell className="client-technical-cell" data-label="Cadastro técnico" title={clientDeviceTitle(c)}><ClientTechnicalDetails client={c}/></TableCell>
+        <TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}{c.whatsapp&&<span><strong>WhatsApp</strong>{formatBrazilianPhone(c.whatsapp)}</span>}</div></TableCell>
+        <TableCell data-label="Categoria">{c.categoryName||'Sem categoria'}</TableCell>
+        <TableCell data-label="Vencimento">{new Date(c.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}{showBillingActions && status.overdueDays > 0 && <small className="billing-overdue-days">{status.overdueDays} {status.overdueDays === 1 ? 'dia' : 'dias'} em atraso</small>}</TableCell>
+        <TableCell data-label={showBillingActions ? 'Valor pendente' : 'Valor do ciclo'}>{money(c.cycleAmount??c.amount)}</TableCell>
+        <TableCell data-label="Status"><span className={'status status-'+status.key} title={status.isAutomaticBlock?'Bloqueio automático após o período de carência':c.billingReason||undefined}>{status.label}</span></TableCell>
+      </TableRow>;
     }):<TableRow><TableCell colSpan={7} className="empty-cell">{emptyMessage}</TableCell></TableRow>}</TableBody>
   </Table></Panel>;
 
@@ -634,7 +654,17 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   </>;
   const categories=<><Heading icon={Tags} title="Categorias" subtitle="Organize seus clientes por serviço ou grupo"/><Panel><form className="inline-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createCategory',{name:f.get('name')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="name" placeholder="Nome da categoria" required/><Button type="submit"><Plus/>Criar categoria</Button></form><div className="chip-list">{data.categories.length?data.categories.map(c=><span className="category-chip" key={c.id}>{c.name}<button aria-label={'Excluir '+c.name} onClick={()=>void mutate('deleteCategory',{id:c.id})}><X/></button></span>):<p className="empty-copy">Nenhuma categoria criada ainda.</p>}</div></Panel></>;
   const search=<><Heading icon={Search} title="Busca Avançada" subtitle="Encontre clientes rapidamente com filtros"/><Panel><div className="filter-grid"><Field label="Nome, telefone, TV, app, MAC, chave ou observação"><Input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Digite para buscar"/></Field><Field label="Status"><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option>Todos</option><option>Cortesia</option><option>Isento</option><option>Pago</option><option>Cobertura paga</option><option>Pago antecipadamente</option><option>Carência 1/5</option><option>Carência 2/5</option><option>Carência 3/5</option><option>Carência 4/5</option><option>Carência 5/5</option><option>Bloqueio temporário</option><option>Bloqueio definitivo</option><option>Hoje</option><option>Próximo</option><option>Em dia</option></select></Field></div></Panel>{clientTable(filtered)}</>;
-  const due=<><Heading icon={CalendarDays} title="Vencimentos" subtitle="Clientes vencidos, vencendo hoje e nos próximos 7 dias"/>{clientTable([...counts.late,...counts.today,...counts.next])}</>;
+  const due=<>
+    <Heading icon={CalendarDays} title={pendingOnly ? 'Cobranças pendentes' : 'Vencimentos'}
+      subtitle={pendingOnly ? 'Vencidos e cobranças de hoje ou amanhã, em ordem de vencimento' : 'Clientes vencidos, vencendo hoje e nos próximos 7 dias'}/>
+    <Panel><div className="section-toolbar">
+      <Button variant={pendingOnly ? 'outline' : 'default'} aria-pressed={!pendingOnly} onClick={()=>setPendingOnly(false)}>Todos os vencimentos</Button>
+      <Button variant={pendingOnly ? 'default' : 'outline'} aria-pressed={pendingOnly} onClick={()=>setPendingOnly(true)}>Cobranças pendentes</Button>
+      {pendingOnly && <Button variant="ghost" onClick={()=>selectView('messages')}>Editar modelo de cobrança</Button>}
+    </div>{pendingOnly && pendingClients.length > 0 && <p>{billingAlertText(pendingSummary)} · Em atraso {money(pendingSummary.overdueCents / 100)}</p>}</Panel>
+    {pendingOnly ? clientTable(pendingClients, 'Nenhuma cobrança pendente até amanhã.', true)
+      : clientTable([...counts.late].sort((left,right)=>left.dueDate.localeCompare(right.dueDate)).concat(counts.today,counts.next))}
+  </>;
 
   const notes=<><Heading icon={StickyNote} title="Bloco de Notas" subtitle="Notas particulares da equipe"/><Panel><form className="stack-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createNote',{title:f.get('title'),content:f.get('content')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="title" placeholder="Nome da nota" required/><Textarea name="content" placeholder="Escreva sua nota" required/><Button type="submit"><Plus/>Criar e salvar nota</Button></form></Panel><div className="note-grid">{data.notes.length?data.notes.map(n=><Panel key={n.id}><div className="card-title-row"><h3>{n.title}</h3><Button size="icon-sm" variant="destructive" onClick={()=>void mutate('deleteNote',{id:n.id})}><Trash2/></Button></div><p className="note-content">{n.content}</p></Panel>):<Panel><p className="empty-copy">Nenhuma nota salva ainda.</p></Panel>}</div></>;
 
@@ -711,9 +741,13 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   </div>;
 
   return <div className="gestor-root"><SidebarProvider defaultOpen><Sidebar className="gestor-sidebar" collapsible="offcanvas"><SidebarHeader className="brand-block"><BrandLockup subtitle={currentUser.organizationName} /></SidebarHeader><SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent><SidebarFooter className="sidebar-footer"><span>{currentUser.organizationName}</span><strong>{currentUser.name}</strong></SidebarFooter></Sidebar>
-    <SidebarInset className="app-shell"><header className="topbar"><SidebarTrigger className="mobile-trigger"><Menu/></SidebarTrigger><div className="topbar-context"><span>Ambiente de gestão</span><strong>{currentUser.organizationName}</strong></div><div className="topbar-actions"><button className="user-chip" onClick={()=>selectView('profile')}><span>{currentUser.name.slice(0,1).toUpperCase()}</span><div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div></button><Button aria-label="Notificações" variant="outline" size="icon-lg" onClick={()=>setNotice(counts.late.length?counts.late.length+' cliente(s) vencido(s).':'Nenhum vencimento pendente.')}><Bell/></Button><ThemeToggle/><Button variant="outline" size="lg" onClick={onLogout}><LogOut/>Sair</Button></div></header>
+    <SidebarInset className="app-shell"><header className="topbar"><SidebarTrigger className="mobile-trigger"><Menu/></SidebarTrigger><div className="topbar-context"><span>Ambiente de gestão</span><strong>{currentUser.organizationName}</strong></div><div className="topbar-actions"><button className="user-chip" onClick={()=>selectView('profile')}><span>{currentUser.name.slice(0,1).toUpperCase()}</span><div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div></button>
+      <BillingNotificationCenter onOpenPending={()=>{selectView('due');setPendingOnly(true)}}/>
+      <ThemeToggle/><Button variant="outline" size="lg" onClick={onLogout}><LogOut/>Sair</Button></div></header>
       {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice}<X/></button>}<main className="dashboard-content">{registeringClient&&!customerOpen?registration:viewContent[view]}</main>
     </SidebarInset>
+    {whatsappDraft && <BillingWhatsAppDialog key={whatsappDraft.confirmationId} draft={whatsappDraft} onClose={()=>setWhatsappDraft(null)}
+      onConfirmed={()=>{setWhatsappDraft(null);setNotice('Envio manual confirmado no histórico de cobranças.')}}/>}
     <Dialog open={customerOpen} onOpenChange={open=>{if(customerSaving||duplicateBusy)return;setCustomerOpen(open);if(!open)resetCustomerForm()}}>
       <DialogContent className="customer-dialog">
         <DialogHeader><DialogTitle>Editar Cliente</DialogTitle><DialogDescription>Atualize os dados do cliente e salve as alterações.</DialogDescription></DialogHeader>

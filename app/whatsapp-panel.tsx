@@ -98,7 +98,7 @@ const formText = (form: FormData, key: string, fallback = '') => {
 };
 const resultCount = (value: unknown) => typeof value === 'number' ? value : 0;
 const deliveryStatusLabel = (status: string) => ({
-  sent: 'Enviada', delivered: 'Entregue', read: 'Lida', failed: 'Falhou', processing: 'Processando',
+  sent: 'Enviada', delivered: 'Entregue', read: 'Lida', failed: 'Falhou', processing: 'Processando', manual_confirmed: 'Envio manual confirmado',
 } as Record<string, string>)[status] || status;
 
 function Panel({ children, className = '' }: { children: React.ReactNode; className?: string }) {

@@ -2,6 +2,7 @@
 
 import { type ReactNode, type SyntheticEvent, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { billingPendingPath } from '@/lib/billing-alerts';
 import Link from 'next/link';
 import {
   BarChart3,
@@ -23,7 +24,7 @@ type AuthMode = 'login' | 'app';
 
 function pathAfterLogin() {
   const next = new URLSearchParams(window.location.search).get('next');
-  return next === clientRegistrationPath ? clientRegistrationPath : '/dashboard';
+  return next === clientRegistrationPath || next === billingPendingPath ? next : '/dashboard';
 }
 
 export default function AuthGate({ mode, children }: { mode: AuthMode; children?: ReactNode }) {
@@ -43,8 +44,10 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
         setUser(authenticatedUser);
         if (mode === 'login' && authenticatedUser) router.replace(pathAfterLogin());
         if (mode === 'app' && !authenticatedUser) {
-          const onRegistrationPage = window.location.pathname === clientRegistrationPath;
-          router.replace(onRegistrationPage ? `/login?next=${encodeURIComponent(clientRegistrationPath)}` : '/login');
+          const requestedPath = window.location.pathname + window.location.search;
+          const next = window.location.pathname === clientRegistrationPath ? clientRegistrationPath
+            : requestedPath === billingPendingPath ? billingPendingPath : null;
+          router.replace(next ? `/login?next=${encodeURIComponent(next)}` : '/login');
         }
       })
       .catch((caught: unknown) => {
