@@ -9,6 +9,9 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  outputFileTracingIncludes: {
+    '/api/automation/billing-push': ['./scripts/run-billing-push.mjs'],
+  },
   async headers() {
     return [{ source: '/(.*)', headers: securityHeaders }];
   },
