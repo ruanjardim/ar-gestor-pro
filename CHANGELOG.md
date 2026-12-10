@@ -1,5 +1,12 @@
 # Histórico de atualizações
 
+## [0.2.1] - 2026-12-09
+
+### Corrigido
+
+- Favicon, Apple Touch Icon e ícones do PWA com o fundo preto institucional e a silhueta original do Core.
+- Referências dos ícones e cores de abertura do app alinhadas à identidade Enterprise.
+
 ## [0.2.0] - 2026-12-09
 
 ### Adicionado

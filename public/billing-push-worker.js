@@ -17,7 +17,7 @@ self.addEventListener('push', event => {
     || !/^billing-(\d+|push-test)$/.test(payload.tag)) return;
   event.waitUntil(self.registration.showNotification(payload.title, {
     body: payload.body,
-    icon: '/pwa/core-192.png',
+    icon: '/pwa/core-192.png?v=3',
     tag: payload.tag,
     renotify: false,
   }));
