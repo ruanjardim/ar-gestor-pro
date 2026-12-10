@@ -12,6 +12,7 @@ import mysql from 'mysql2/promise';
 import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '../lib/business-date.ts';
 import { accountsBalances, preparedFinance } from '../lib/finance-analytics.ts';
 import { financialResult } from '../lib/enterprise-finance.ts';
+import { appRecovery, licenseEnd } from '../lib/app-license.ts';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const mock = new URL('./fixtures/subscription-whatsapp.mjs', import.meta.url).href;
@@ -605,6 +606,125 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       assert.equal(accountsBalances(reversedTransfer.cash, today).get(cash), 0);
       assert.equal(accountsBalances(reversedTransfer.cash, today).get(bank), 96000);
       assert.deepEqual(financialResult(reversedTransfer.cash), financialResult(model.cash));
+    });
+
+    await t.test('licenças por dispositivo usam o livro financeiro sem interferir na mensalidade', async () => {
+      const finance = '/api/finance/enterprise';
+      const adminAction = async (action, fields, cookie = owner) => {
+        return request(finance, { cookie, body: { action, requestId: randomUUID(), ...fields } });
+      };
+      const read = async (path, cookie = owner) => {
+        const result = await request(path, { cookie });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        return result.body;
+      };
+      const newAccount = await adminAction('account', { name: 'Banco dos aplicativos', kind: 'bank', amount: '0', transactionDate: today });
+      assert.equal(newAccount.status, 200, JSON.stringify(newAccount.body));
+      const before = await read(finance);
+      const accountId = before.accounts.find(row => row.name === 'Banco dos aplicativos').id;
+      const existingDevice = { tv: 'LG', app: 'Aplicativo antigo', macAddress: '', device: 'legado', location: 'Sala' };
+      const legacy = await withOwner('/api/data', { action: 'createClient', name: 'Cliente antigo de aplicativos QA',
+        dueDate: addDaysToDateKey(today, 19), amount: '30', devices: [existingDevice] });
+      assert.equal(legacy.status, 200, JSON.stringify(legacy.body));
+      const legacyBefore = (await read('/api/data')).clients.find(row => row.id === legacy.body.id);
+      assert.equal(legacyBefore.devices[0].license, undefined);
+      const unchanged = { action: 'updateClient', id: legacyBefore.id, name: legacyBefore.name, amount: legacyBefore.amount,
+        dueDate: legacyBefore.dueDate, devices: [{ ...legacyBefore.devices[0], location: 'Recepção' }] };
+      assert.equal((await withOwner('/api/data', unchanged)).status, 200);
+      const legacyAfter = (await read('/api/data')).clients.find(row => row.id === legacyBefore.id);
+      assert.deepEqual([legacyAfter.devices[0].id, legacyAfter.devices[0].license], [legacyBefore.devices[0].id, undefined]);
+
+      const daySoon = addDaysToDateKey(today, 4);
+      const expired = addDaysToDateKey(today, -1);
+      const starts = addMonthsToDateKey(daySoon, -12);
+      const draft = (overrides = {}) => ({
+        action: 'configure', requestId: randomUUID(), expectedId: null, mode: 'paid', status: 'pending',
+        amount: '12,00', activatedOn: today, expiresOn: licenseEnd(today), dueOn: today,
+        accountId: String(accountId), paidOn: today, paymentMethod: 'pix', ...overrides,
+      });
+      const payload = { action: 'createClient', name: 'Licenças independentes QA', dueDate: addDaysToDateKey(today, 23), amount: '31',
+        registration: { requestId: randomUUID(), subscription: { cycle: 'monthly', nextRegularCycle: 'monthly' } },
+        devices: [
+          { id: null, app: 'Pago QA', tv: 'LG', location: 'Sala', appBilling: draft({ status: 'paid', activatedOn: starts, expiresOn: daySoon }) },
+          { id: null, app: 'Pendente QA', tv: 'Samsung', location: 'Quarto', appBilling: draft({ amount: '10,00' }) },
+          { id: null, app: 'Isento QA', tv: 'TCL', appBilling: draft({ mode: 'exempt', activatedOn: addMonthsToDateKey(expired, -12), expiresOn: expired }) },
+        ],
+      };
+      const created = await Promise.all([withOwner('/api/data', payload), withOwner('/api/data', payload)]);
+      assert.ok(created.every(item => item.status === 200), JSON.stringify(created));
+      const clientId = created[0].body.id;
+      assert.equal(created[1].body.id, clientId);
+      assert.equal(created.filter(row => row.body.repeated === true).length, 1);
+      const loaded = async () => (await read('/api/data')).clients.find(row => row.id === clientId);
+      const client = await loaded();
+      assert.deepEqual(client.devices.map(row => [row.license.status, row.license.amountCents]), [['paid', 1200], ['pending', 1000], ['exempt', 0]]);
+      assert.equal(client.devices[0].license.accountId, accountId);
+      assert.equal(client.devices[2].license.titleId, null);
+      const due = client.devices[1].license.titleId;
+      const appsOnly = row => row.clientId === clientId && row.source === 'finance_app_license';
+      const edit = { action: 'updateClient', id: client.id, name: client.name, amount: client.amount,
+        dueDate: client.dueDate, devices: client.devices.map(({ license: _license, ...row }) => row) };
+      assert.equal((await withOwner('/api/data', edit)).status, 200);
+      assert.deepEqual((await loaded()).devices.map(row => row.id), client.devices.map(row => row.id));
+      let data = await read(finance);
+      assert.equal(data.entries.filter(appsOnly).length, 2);
+      assert.equal(accountsBalances(preparedFinance(data).cash, today).get(accountId), 1200);
+      const monthly = (await read(route + '?clientId=' + clientId));
+      assert.equal(monthly.dueDate, payload.dueDate);
+      assert.deepEqual(monthly.receipts, []);
+      assert.deepEqual(data.subscriptionDues.filter(row => row.clientId === clientId).map(row => row.amount), [31]);
+
+      const alerts = (await read('/api/billing-notifications')).appLicenses.filter(row => row.clientId === clientId);
+      assert.deepEqual(alerts.map(row => [row.app, row.expired]), [['Isento QA', true], ['Pago QA', false]]);
+      assert.ok(!(await read('/api/billing-notifications', other)).appLicenses.some(row => row.clientId === clientId));
+      assert.equal((await adminAction('settle', { id: due, principal: '10', transactionDate: today, accountId, paymentMethod: 'pix' }, other)).status, 404);
+      const proposed = edit.devices.map((row, index) => index === 1 ? { ...row, appBilling: draft({
+        action: 'receive', expectedId: client.devices[1].license.id, amount: '10,00', status: 'paid',
+      }) } : row);
+      assert.equal((await request('/api/data', { cookie: member, body: { ...edit, devices: proposed } })).status, 403);
+      const paid = await adminAction('settle', { id: due, principal: '10', accountId, transactionDate: today, paymentMethod: 'card' });
+      assert.equal(paid.status, 200, JSON.stringify(paid.body));
+      const afterPayment = await loaded();
+      assert.equal(afterPayment.devices[1].license.status, 'paid');
+      assert.equal(afterPayment.devices[1].license.paymentMethod, 'card');
+      data = await read(finance);
+      assert.equal(accountsBalances(preparedFinance(data).cash, today).get(accountId), 2200);
+      const received = data.entries.find(row => row.details?.obligationId === due);
+      assert.equal((await adminAction('reverse', { id: received.id, transactionDate: today, reason: 'Estorno QA de aplicativo' })).status, 200);
+      assert.equal((await loaded()).devices[1].license.status, 'pending');
+
+      const renew = { ...edit, devices: edit.devices.map((row, index) => index === 0 ? { ...row, appBilling: draft({
+        action: 'renew', expectedId: client.devices[0].license.id, activatedOn: daySoon, expiresOn: licenseEnd(daySoon),
+        dueOn: daySoon, amount: '13,00',
+      }) } : row) };
+      const renewed = await withOwner('/api/data', renew);
+      assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
+      assert.equal((await withOwner('/api/data', renew)).status, 200);
+      const newLicense = (await loaded()).devices[0].license;
+      assert.equal(newLicense.expiresOn, licenseEnd(daySoon));
+      assert.equal(newLicense.openCents, 1300);
+      assert.equal((await adminAction('cancel', { id: newLicense.titleId, reason: 'Renovação cancelada no teste QA' })).status, 200);
+      assert.equal((await loaded()).devices[0].license.status, 'cancelled');
+
+      for (const [type, amount, description] of [['investment', '150', 'Painel já contabilizado QA'], ['expense', '2', 'Suporte QA']]) {
+        assert.equal((await adminAction('postMovement', {
+          type, amount, description, issueDate: today, competenceDate: today, transactionDate: today, category: 'Anterior',
+        })).status, 200);
+      }
+      data = await read(finance);
+      const existing = data.entries.find(row => row.description === 'Painel já contabilizado QA');
+      const support = data.entries.find(row => row.description === 'Suporte QA');
+      assert.equal((await adminAction('linkAppExpense', { id: existing.id, purpose: 'investment' })).status, 200);
+      assert.equal((await adminAction('linkAppExpense', { id: existing.id, purpose: 'investment' })).status, 200);
+      assert.equal((await adminAction('linkAppExpense', { id: support.id, purpose: 'cost' })).status, 200);
+      data = await read(finance);
+      const model = preparedFinance(data);
+      const recovery = appRecovery(data, model.cash, model.titles, model.names);
+      assert.deepEqual([recovery.investment, recovery.received, recovery.pending, recovery.costs, recovery.recovered, recovery.remaining, recovery.result],
+        [15000, 1200, 1000, 200, 1000, 14000, -14000]);
+      assert.equal(accountsBalances(model.cash, today).get(accountId), 1200);
+      assert.equal(data.entries.filter(appsOnly).length, 3);
+      assert.equal(data.entries.filter(row => row.description === existing.description).length, 1);
     });
   } catch (error) {
     if (log) t.diagnostic(log);

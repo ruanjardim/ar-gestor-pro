@@ -116,9 +116,23 @@ async function checkEnterpriseDesktop(chromium, executablePath, origin, password
     await page.getByRole('button', { name: 'Cadastrar Cliente', exact: true }).click();
     await page.getByRole('heading', { name: 'Cadastrar cliente' }).waitFor();
     await capturePage(page, 'cadastro-light.png');
+    const device = page.locator('.client-device-card').first();
+    await device.getByRole('button', { name: 'Selecionar aplicativo', exact: true }).click();
+    await page.getByPlaceholder('Buscar aplicativo...').fill('9XTREAM');
+    await page.getByRole('option', { name: /9XTREAM 4K/i }).first().click();
+    await device.getByRole('button', { name: 'Configurar cobrança anual' }).click();
+    const appAmount = device.getByLabel('Valor anual do aplicativo (R$)', { exact: true });
+    assert.equal(await appAmount.inputValue(), '12,00');
+    await device.getByLabel('Data de ativação', { exact: true }).fill('2028-02-29');
+    assert.equal(await device.getByLabel('Vencimento da licença', { exact: true }).inputValue(), '2029-02-28');
+    await device.getByLabel('Modalidade de cobrança', { exact: true }).selectOption('exempt');
+    assert.ok(await appAmount.isDisabled());
+    await capturePage(page, 'cadastro-licenca-light.png');
+    await device.getByRole('button', { name: 'Descartar alteração da licença' }).click();
 
     await page.getByRole('button', { name: 'Financeiro', exact: true }).click();
     await page.getByRole('heading', { name: 'Movimentação realizada por período' }).waitFor();
+    await page.getByRole('heading', { name: 'Aplicativos e licenças', exact: true }).waitFor();
     await page.getByText(/Aumento.*25%/).waitFor();
     await capturePage(page, 'financeiro-light.png');
     await page.getByRole('button', { name: /Saldo disponível/ }).press('Enter');

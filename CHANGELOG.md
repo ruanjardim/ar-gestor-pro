@@ -1,5 +1,14 @@
 # Histórico de atualizações
 
+## [0.4.0] - 2026-12-10
+
+### Adicionado
+
+- Cobrança anual de aplicativos por dispositivo com valor editável, isenção, recebimento, vencimento e renovação manual.
+- Integração das licenças com contas a receber, contas bancárias, baixas, estornos e auditoria do Financeiro.
+- Indicadores de recuperação do investimento com vínculo de lançamentos existentes e dedução de custos associados.
+- Alertas internos de licenças vencidas e a vencer na Central de Notificações.
+
 ## [0.3.0] - 2026-12-09
 
 ### Adicionado

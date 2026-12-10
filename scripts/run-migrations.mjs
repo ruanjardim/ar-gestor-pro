@@ -3,6 +3,7 @@ import { applyCustomerDuplicateSchema, schemaMigrationsLock as lockName } from '
 import { applySubscriptionBillingSchema, subscriptionMigrationName } from './subscription-billing-schema.mjs';
 import { applyBillingPushSchema, billingPushMigrationName } from './billing-push-schema.mjs';
 import { applyEnterpriseFinanceSchema, enterpriseFinanceMigrationName } from './enterprise-finance-schema.mjs';
+import { applyAppLicenseSchema, appLicenseMigrationName } from './app-license-schema.mjs';
 
 const clientDevicesMigrationName = '0004_client_devices';
 const deviceLocationMigrationName = '0005_client_device_location';
@@ -239,6 +240,12 @@ async function run() {
       [enterpriseFinanceMigrationName, new Date().toISOString()],
     );
     console.log(`[migrations] ${enterpriseFinanceMigrationName} disponível.`);
+    await applyAppLicenseSchema(connection);
+    await connection.query(
+      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+      [appLicenseMigrationName, new Date().toISOString()],
+    );
+    console.log(`[migrations] ${appLicenseMigrationName} disponível.`);
   } finally {
     if (lockAcquired) await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
     await connection.end();

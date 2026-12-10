@@ -32,6 +32,9 @@ import {
   CommandList,
 } from '@/components/ui/command';
 import { Input } from '@/components/ui/input';
+import AppLicenseFields from '@/app/app-license-fields';
+import { sameLicenseApp } from '@/lib/app-license';
+import type { FinanceAccount } from '@/lib/enterprise-finance';
 import {
   Popover,
   PopoverContent,
@@ -995,18 +998,21 @@ function LocationPicker({
 export default function ClientDevicesEditor({
   devices,
   onChange,
+  licenseAccounts,
 }: {
   devices: ClientDeviceInput[];
   onChange: (devices: ClientDeviceInput[]) => void;
+  licenseAccounts?: FinanceAccount[] | null;
 }) {
   const update = (
     index: number,
-    field: keyof ClientDeviceInput,
+    field: 'tv' | 'app' | 'macAddress' | 'device' | 'location',
     value: string,
   ) =>
     onChange(
       devices.map((item, itemIndex) =>
-        itemIndex === index ? { ...item, [field]: value } : item,
+        itemIndex === index ? { ...item, [field]: value,
+          appBilling: field === 'app' && !sameLicenseApp(item.app, value) ? undefined : item.appBilling } : item,
       ),
     );
   const remove = (index: number) =>
@@ -1128,6 +1134,10 @@ export default function ClientDevicesEditor({
                 />
               </Field>
             </div>
+            {licenseAccounts && <AppLicenseFields app={item.app} accounts={licenseAccounts}
+              license={item.license && sameLicenseApp(item.license.app, item.app) ? item.license : undefined}
+              draft={item.appBilling} onChange={appBilling => onChange(devices.map((device, position) =>
+                position === index ? { ...device, appBilling } : device))}/>}
           </article>
         ))}
       </div>

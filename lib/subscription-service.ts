@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, count, desc, eq, gte, inArray, isNotNull, lt, or } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, isNotNull, lt, notInArray, or } from 'drizzle-orm';
 import { ClientBillingLockTimeoutError, ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb, withClientBillingLock, type Database } from '@/db';
 import { clients, clientSubscriptions, financialTransactions, subscriptionEvents, users } from '@/db/schema';
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, dateKeyDifference, isDateKey, saoPauloDateKey } from '@/lib/business-date';
+import { appLicenseLedgerSources } from '@/lib/enterprise-finance';
 import {
   coverageBoundaries, coverageSummary, currentCoverage, cycleCharge, isSubscriptionCharge, legacySubscription,
   type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
@@ -178,7 +179,8 @@ export async function subscriptionDetails(organizationId: number, clientId: numb
         eq(subscriptionEvents.action, cancelledChargeAction),
       )).where(and(
         eq(financialTransactions.organizationId, organizationId), eq(financialTransactions.clientId, clientId),
-        eq(financialTransactions.type, 'income'), beforeReceiptId ? lt(financialTransactions.id, beforeReceiptId) : undefined,
+        eq(financialTransactions.type, 'income'), notInArray(financialTransactions.source, appLicenseLedgerSources),
+        beforeReceiptId ? lt(financialTransactions.id, beforeReceiptId) : undefined,
       )).orderBy(desc(financialTransactions.id)).limit(limit + 1),
       db.select({ total: count() }).from(subscriptionEvents).where(and(
         eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId), eq(subscriptionEvents.action, 'credit'),
@@ -290,7 +292,7 @@ async function loadPreview(db: BillingReader, organizationId: number, client: Cl
   const proposal = planBillingOperation(client, settings, periods, today, body);
   const query = db.select().from(financialTransactions).where(and(
     eq(financialTransactions.organizationId, organizationId), eq(financialTransactions.clientId, client.id),
-    eq(financialTransactions.type, 'income'),
+    eq(financialTransactions.type, 'income'), notInArray(financialTransactions.source, appLicenseLedgerSources),
   )).orderBy(asc(financialTransactions.id));
   const rows = await (lock ? query.for('update') : query);
   const linked = await db.select({ id: subscriptionEvents.financialTransactionId, action: subscriptionEvents.action,

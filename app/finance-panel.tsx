@@ -9,6 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { OperationalTable, compareTableText } from '@/components/operational-table';
 import { AccountOptions, FinanceDialog, type FinanceEditor } from '@/components/finance/finance-dialog';
 import { BusinessIntelligence, FinanceChart, FinanceComparisonChart } from '@/components/finance/finance-charts';
+import { AppLicenseRecovery } from '@/components/finance/app-license-recovery';
 import {
   centsMoney, dateLabel, displayType, downloadFinanceCsv, EmptyFinance, FinanceCard, FinanceField, lineExport,
   monthLabel, MovementsTable, percentLabel, titleExport, TitlesTable, TitleStatus,
@@ -35,6 +36,7 @@ const actionLabels: Record<string, string> = {
   settle: 'Baixa', cancel: 'Cancelamento', reverse: 'Estorno', transfer: 'Transferência',
   reconcile: 'Conciliação', attach: 'Comprovante anexado', reclassify: 'Reclassificação',
   adjustBalance: 'Ajuste de saldo', account: 'Cadastro de conta',
+  appLicense: 'Cobrança de aplicativo', linkAppExpense: 'Vínculo com a operação de aplicativos',
 };
 
 function LedgerDetail({ data, model, detail, onClose, edit, onOpen }: {
@@ -79,7 +81,7 @@ function LedgerDetail({ data, model, detail, onClose, edit, onOpen }: {
         {title && title.openCents > 0 && !entry.protected && <>
           <Button onClick={() => edit({ mode: 'settle', title })}>Registrar baixa</Button>
           {title.openCents === title.cents && <>
-            {!related.length && <Button variant="outline" onClick={() => edit({ mode: 'revise', entry })}>Editar título</Button>}
+            {!related.length && entry.source !== financeSources.appLicense && <Button variant="outline" onClick={() => edit({ mode: 'revise', entry })}>Editar título</Button>}
             <Button variant="outline" onClick={() => edit({ mode: 'cancel', title })}>Cancelar título</Button>
           </>}
         </>}
@@ -421,7 +423,10 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
         max={scope === 'year' ? 2199 : undefined}/></FinanceField>
     </div>}
     {shared && <>
-      {section === 'overview' && <Executive {...shared} bounds={bounds} onTitle={openTitle} onLine={openLine}/>}
+      {section === 'overview' && <>
+        <Executive {...shared} bounds={bounds} onTitle={openTitle} onLine={openLine}/>
+        {shared.data.appLicenseCounts && <AppLicenseRecovery data={shared.data} model={shared.model} edit={edit}/>}
+      </>}
       {(section === 'payable' || section === 'receivable') && <TitlesSection key={section} {...shared} payable={section === 'payable'} onOpen={openTitle}/>}
       {(section === 'movements' || section === 'reconciliation') && <MovementsSection key={section} {...shared}
         bounds={bounds} reconciliation={section === 'reconciliation'} onOpen={openLine}/>}

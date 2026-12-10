@@ -6,6 +6,10 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { billingAlertText, billingAlertTypes, defaultBillingPreferences, type BillingInbox, type BillingPreferences } from '@/lib/billing-alerts';
+import { appLicenseAlertDays, type AppLicenseAlert } from '@/lib/app-license';
+import { dateLabel } from '@/components/finance/finance-ui';
+
+type Inbox = BillingInbox & { appLicenses?: AppLicenseAlert[] };
 
 type Permission = NotificationPermission | 'unsupported' | 'checking';
 const permissionLabels: Record<Permission, string> = {
@@ -29,9 +33,9 @@ function publicKeyBytes(value: string) {
   return Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
 }
 
-export function BillingNotificationCenter({ onOpenPending }: { onOpenPending: () => void }) {
+export function BillingNotificationCenter({ onOpenPending, onOpenLicense }: { onOpenPending: () => void; onOpenLicense: (clientId: number) => void }) {
   const sendAtId = useId();
-  const [inbox, setInbox] = useState<BillingInbox | null>(null);
+  const [inbox, setInbox] = useState<Inbox | null>(null);
   const [open, setOpen] = useState(false);
   const [settings, setSettings] = useState<BillingPreferences>(defaultBillingPreferences);
   const [permission, setPermission] = useState<Permission>('checking');
@@ -41,7 +45,7 @@ export function BillingNotificationCenter({ onOpenPending }: { onOpenPending: ()
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean } | null>(null);
 
   const refresh = useCallback(async () => {
-    const data = await request<BillingInbox>();
+    const data = await request<Inbox>();
     setInbox(data);
     return data;
   }, []);
@@ -127,10 +131,14 @@ export function BillingNotificationCenter({ onOpenPending }: { onOpenPending: ()
   const openPending = () => { setOpen(false); onOpenPending(); };
   const busy = working !== null;
   const unread = inbox?.unread ?? 0;
+  const licenseAlerts = inbox?.appLicenses ?? [];
+  const badge = unread + licenseAlerts.length;
 
   return <>
-    <Button className="billing-notification-bell" aria-label={unread ? `Notificações, ${unread} não lidas` : 'Notificações'} variant="outline" size="icon-lg" onClick={show}>
-      <Bell />{unread > 0 && <span aria-hidden="true">{unread > 99 ? '99+' : unread}</span>}
+    <Button className="billing-notification-bell" aria-label={['Notificações', unread ? String(unread) + ' não lidas' : '',
+      licenseAlerts.length ? String(licenseAlerts.length) + ' alertas de licenças' : ''].filter(Boolean).join(', ')}
+      variant="outline" size="icon-lg" onClick={show}>
+      <Bell />{badge > 0 && <span aria-hidden="true">{badge > 99 ? '99+' : badge}</span>}
     </Button>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="billing-notification-dialog">
@@ -143,6 +151,16 @@ export function BillingNotificationCenter({ onOpenPending }: { onOpenPending: ()
           <Button variant="outline" disabled={busy || !unread} onClick={() => mark()}><CheckCheck />Marcar todas como lidas</Button>
         </div>
         {feedback && <p role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>}
+        <section className="billing-notification-history" aria-label="Vencimentos de licenças">
+          <h3>Vencimentos de licenças</h3>
+          {!licenseAlerts.length && <p>Nenhuma licença vencida ou a vencer em até {appLicenseAlertDays} dias.</p>}
+          {licenseAlerts.map(license => <article key={license.id}>
+            <div><strong>{license.app} · {license.clientName}</strong>
+              <p>{license.expired ? 'Vencida' : 'Próximo vencimento'} · {dateLabel(license.expiresOn)}{license.device ? ' · ' + license.device : ''}</p>
+            </div>
+            <Button type="button" size="sm" variant="outline" onClick={() => { setOpen(false); onOpenLicense(license.clientId); }}>Abrir cliente</Button>
+          </article>)}
+        </section>
         <section className="billing-notification-settings">
           <h3><Clock3 /> Horário e tipos de alerta</h3>
           <form className="stack-form" onSubmit={event => {

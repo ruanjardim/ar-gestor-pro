@@ -6,26 +6,29 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import {
-  cashDate, financialTypes, generalAccount, isFinancialType, ledgerCents, maxReceiptBytes, readCents, suggestedCategories,
-  type ClassificationKind, type FinanceAccount, type FinanceClassification, type FinanceEntry, type FinanceSnapshot, type FinanceTitle,
+  cashDate, financeSources, financialTypes, generalAccount, isFinancialType, ledgerCents, maxReceiptBytes, readCents, suggestedCategories,
+  type ClassificationKind, type FinanceAccount, type FinanceClassification, type FinanceEntry, type FinanceSnapshot, type FinanceTitle, type FinancialType,
 } from '@/lib/enterprise-finance';
+import { paymentMethods } from '@/lib/subscription-billing';
+import { appInvestmentCategory } from '@/lib/app-license';
 import { centsMoney, dateLabel, FinanceField } from './finance-ui';
 
 type EditorMode<Mode extends string, Fields = object> = { [Key in Mode]: { mode: Key } & Fields }[Mode];
 export type FinanceEditor =
-  | EditorMode<'schedule' | 'postMovement' | 'revise', { entry?: FinanceEntry; type?: 'income' | 'expense' }>
+  | EditorMode<'schedule' | 'postMovement' | 'revise', { entry?: FinanceEntry; type?: FinancialType; appInvestmentAmount?: string }>
   | EditorMode<'settle' | 'cancel', { title: FinanceTitle }>
   | EditorMode<'reverse' | 'reconcile' | 'attach' | 'reclassify', { entry: FinanceEntry }>
   | EditorMode<'transfer' | 'adjustBalance'>
   | { mode: 'account'; account?: FinanceAccount }
-  | { mode: 'classification'; kind: ClassificationKind; classification?: FinanceClassification };
+  | { mode: 'classification'; kind: ClassificationKind; classification?: FinanceClassification }
+  | { mode: 'linkAppExpense'; candidates: FinanceEntry[] };
 
 export const classificationHeaders = { category: 'Categoria financeira', cost_center: 'Centro de custo', supplier: 'Fornecedor' };
 const editorNames = {
   schedule: 'Cadastrar título', postMovement: 'Registrar movimentação', revise: 'Editar título', settle: 'Registrar baixa',
   cancel: 'Cancelar título', reverse: 'Estornar movimentação', reconcile: 'Conciliar movimentação', attach: 'Anexar comprovante',
   transfer: 'Transferir entre contas', adjustBalance: 'Ajustar saldo pelo extrato', account: 'Conta bancária ou caixa',
-  classification: 'Manter classificação', reclassify: 'Editar classificação',
+  classification: 'Manter classificação', reclassify: 'Editar classificação', linkAppExpense: 'Vincular lançamento existente',
 };
 
 export function AccountOptions({ accounts }: { accounts: FinanceAccount[] }) {
@@ -47,6 +50,7 @@ function RecordFields({ data, model }: {
   data: FinanceSnapshot; model: Extract<FinanceEditor, { mode: 'schedule' | 'postMovement' | 'revise' | 'reclassify' }>;
 }) {
   const item = model.entry;
+  const panelInvestment = 'appInvestmentAmount' in model && model.appInvestmentAmount !== undefined;
   const classificationOnly = model.mode === 'reclassify';
   const movement = model.mode === 'postMovement' || (classificationOnly && item?.status === 'realized');
   const [type, setType] = useState(item && isFinancialType(item.type) ? item.type : ('type' in model && model.type) || 'expense');
@@ -54,6 +58,7 @@ function RecordFields({ data, model }: {
   const [schedule, setSchedule] = useState('single');
   const suggestions = useId();
   const typeOptions = Object.entries(financialTypes).filter(([key]) => {
+    if (panelInvestment) return key === 'investment';
     if (movement) return true;
     if (model.mode === 'schedule' && model.type === 'income') return key === 'income';
     return key !== 'contribution' && key !== 'withdrawal' && !(model.mode === 'schedule' && model.type === 'expense' && key === 'income');
@@ -68,13 +73,14 @@ function RecordFields({ data, model }: {
         const value = event.target.value;
         if (isFinancialType(value)) { setType(value); setCategory(''); }
       }}>{typeOptions.map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select></FinanceField>
-      <Currency name="amount" label="Valor (R$)" value={item ? item.amount.toFixed(2) : undefined}/>
+      <Currency name="amount" label="Valor (R$)" value={item ? item.amount.toFixed(2) : 'appInvestmentAmount' in model ? model.appInvestmentAmount : undefined}/>
     </>}
-    <FinanceField label="Categoria cadastrada"><select name="categoryId" value={category} onChange={event => setCategory(event.target.value)}>
+    {!panelInvestment && <FinanceField label="Categoria cadastrada"><select name="categoryId" value={category} onChange={event => setCategory(event.target.value)}>
       <option value="">{classificationOnly ? 'Usar categoria original' : 'Informar categoria'}</option>
       {categories.map(row => <option key={row.id} value={row.id}>{row.parentId ? names.get(row.parentId) + ' / ' : ''}{row.name}</option>)}
-    </select></FinanceField>
-    {!category && !classificationOnly && <FinanceField label="Nome da categoria"><Input name="category" list={suggestions} required
+    </select></FinanceField>}
+    {panelInvestment && <FinanceField label="Categoria"><Input name="category" value={appInvestmentCategory} readOnly/></FinanceField>}
+    {!panelInvestment && !category && !classificationOnly && <FinanceField label="Nome da categoria"><Input name="category" list={suggestions} required
       defaultValue={item?.category} maxLength={100}/>
       <datalist id={suggestions}>{suggestedCategories[type].map(name => <option key={name} value={name}>{name}</option>)}</datalist>
     </FinanceField>}
@@ -119,6 +125,9 @@ function SettlementFields({ title, data }: { title: FinanceTitle; data: FinanceS
     <Currency name="discount" label="Desconto (R$)" value="0,00" required={false} onChange={value => update(3, value)}/>
     <Day name="transactionDate" label="Data da baixa" value={data.today} max={data.today} min={title.entry?.details?.issueDate ?? undefined}/>
     <FinanceField label="Conta de caixa"><select name="accountId"><AccountOptions accounts={data.accounts}/></select></FinanceField>
+    {title.entry?.source === financeSources.appLicense && <FinanceField label="Forma de pagamento"><select name="paymentMethod" required>
+      <option value="">Selecione</option>{Object.entries(paymentMethods).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+    </select></FinanceField>}
     <p className="finance-form-full">Valor líquido em caixa <strong aria-live="polite">{centsMoney(principal + interest + penalty - discount)}</strong></p>
   </>;
 }
@@ -213,6 +222,16 @@ export function FinanceDialog({ model, data, onClose, onSaved }: {
         <fieldset className="enterprise-finance-form" disabled={busy}>
           {(mode === 'schedule' || mode === 'postMovement' || mode === 'revise' || mode === 'reclassify') && <RecordFields data={data} model={model}/>}
           {mode === 'settle' && <SettlementFields title={model.title} data={data}/>}
+          {mode === 'linkAppExpense' && <>
+            <FinanceField label="Lançamento realizado"><select name="id" required defaultValue="">
+              <option value="">Selecione</option>{model.candidates.map(row => <option key={row.id} value={row.id}>
+                {dateLabel(cashDate(row))} · {centsMoney(ledgerCents(row.amount))} · {row.description}
+              </option>)}
+            </select></FinanceField>
+            <FinanceField label="Finalidade"><select name="purpose" defaultValue="investment">
+              <option value="investment">Investimento no painel</option><option value="cost">Custo associado</option>
+            </select></FinanceField>
+          </>}
           {(mode === 'reverse' || mode === 'cancel' || mode === 'adjustBalance') && <FinanceField label="Motivo">
             <Textarea name="reason" required maxLength={250} rows={2}/>
           </FinanceField>}

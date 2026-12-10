@@ -282,6 +282,23 @@ export const financeAccounts = mysqlTable('finance_accounts', {
   kind: varchar('kind', { length: 12 }).notNull(),
 }, (table) => [uniqueIndex('idx_finance_account_name').on(table.organizationId, table.name)]);
 
+// Device and customer IDs are historical references even when the operational record is removed.
+export const deviceAppLicenses = mysqlTable('device_app_licenses', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  clientId: int('client_id').notNull(),
+  deviceId: int('device_id').notNull(),
+  app: varchar('app', { length: 191 }).notNull(),
+  activatedOn: varchar('activated_on', { length: 10 }).notNull(),
+  expiresOn: varchar('expires_on', { length: 10 }).notNull(),
+  titleId: int('title_id').references(() => financialTransactions.id),
+  paymentMethod: varchar('payment_method', { length: 16 }).notNull().default(''),
+  createdAt: varchar('created_at', { length: 35 }).notNull(),
+}, (table) => [
+  index('idx_app_license_device').on(table.organizationId, table.deviceId, table.activatedOn),
+  uniqueIndex('idx_app_license_title').on(table.titleId),
+]);
+
 export const financeClassifications = mysqlTable('finance_classifications', {
   id: int('id').autoincrement().primaryKey(),
   organizationId: int('organization_id').notNull(),

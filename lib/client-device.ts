@@ -1,11 +1,16 @@
+import type { AppLicense, AppLicenseDraft } from './app-license.ts';
+
 export const MAX_CLIENT_DEVICES = 20;
 
 export type ClientDeviceInput = {
+  id?: number | null;
   tv: string;
   app: string;
   macAddress: string;
   device: string;
   location: string;
+  license?: AppLicense;
+  appBilling?: AppLicenseDraft;
 };
 
 export const emptyClientDevice = (): ClientDeviceInput => ({
@@ -24,7 +29,9 @@ export function formatMacAddress(value: string) {
     : formatted;
 }
 
-export function parseClientDevices(value: unknown): ClientDeviceInput[] {
+export type ParsedClientDevice = Omit<ClientDeviceInput, 'license' | 'appBilling'> & { appBilling?: unknown };
+
+export function parseClientDevices(value: unknown): ParsedClientDevice[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error('A lista de TVs e dispositivos é inválida.');
   if (value.length > MAX_CLIENT_DEVICES) {
@@ -37,6 +44,8 @@ export function parseClientDevices(value: unknown): ClientDeviceInput[] {
     }
 
     const row = entry as Record<string, unknown>;
+    const id = row.id;
+    if (id != null && (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1)) throw new Error('Dispositivo inválido.');
     const readText = (field: unknown) => {
       if (field === undefined || field === null) return '';
       if (typeof field !== 'string') throw new Error('Os dados de TV e dispositivo devem ser textos.');
@@ -60,8 +69,9 @@ export function parseClientDevices(value: unknown): ClientDeviceInput[] {
       throw new Error('Informe o MAC completo no formato AA:BB:CC:DD:EE:FF.');
     }
 
+    if (row.appBilling && !app) throw new Error('Selecione o aplicativo da licença.');
     return tv || app || macAddress || device || location
-      ? [{ tv, app, macAddress, device, location }]
+      ? [{ id, tv, app, macAddress, device, location, appBilling: row.appBilling }]
       : [];
   });
 

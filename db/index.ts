@@ -7,6 +7,7 @@ import { applyCustomerDuplicateSchema, readCustomerDuplicateSchema, schemaMigrat
 import { applySubscriptionBillingSchema, hasSubscriptionBillingSchema } from '../scripts/subscription-billing-schema.mjs';
 import { applyBillingPushSchema, hasBillingPushSchema } from '../scripts/billing-push-schema.mjs';
 import { applyEnterpriseFinanceSchema, hasEnterpriseFinanceSchema } from '../scripts/enterprise-finance-schema.mjs';
+import { applyAppLicenseSchema, hasAppLicenseSchema } from '../scripts/app-license-schema.mjs';
 import * as schema from './schema';
 
 export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
@@ -23,6 +24,7 @@ const globalDatabase = globalThis as unknown as {
   arGestorSubscriptionBillingSchema?: Promise<boolean>;
   arGestorBillingPushSchema?: Promise<boolean>;
   arGestorEnterpriseFinanceSchema?: Promise<boolean>;
+  arGestorAppLicenseSchema?: Promise<boolean>;
 };
 
 const clientDevicesSchemaSql = `
@@ -329,6 +331,27 @@ export function ensureEnterpriseFinanceSchema() {
     return ready;
   });
   return globalDatabase.arGestorEnterpriseFinanceSchema;
+}
+
+export function ensureAppLicenseSchema() {
+  globalDatabase.arGestorAppLicenseSchema ??= (async () => {
+    const pool = getPool();
+    if (await hasAppLicenseSchema(pool)) return true;
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 10) AS acquired', [schemaMigrationsLock]);
+      if (Number(rows[0]?.acquired) !== 1) return false;
+      await applyAppLicenseSchema(connection);
+      return true;
+    } finally { connection.destroy(); }
+  })().catch(() => {
+    console.error('[database] Não foi possível preparar as licenças de aplicativos.');
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorAppLicenseSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorAppLicenseSchema;
 }
 
 export class ClientBillingLockTimeoutError extends Error {

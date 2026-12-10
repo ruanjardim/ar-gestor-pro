@@ -119,7 +119,7 @@ export function lineLabel(row: FinanceLine) {
   }
   if (row.type === 'adjustment') return 'Ajuste de conciliação';
   if (row.entry.source === financeSources.opening) return 'Saldo inicial';
-  return row.entry.source === financeSources.reversal ? 'Estorno · ' + financialTypes[row.type] : financialTypes[row.type];
+  return row.entry.details?.reversesId ? 'Estorno · ' + financialTypes[row.type] : financialTypes[row.type];
 }
 
 export function lineExport(name: string, rows: FinanceLine[], accounts: FinanceAccount[], names: Map<number, string>) {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, like, ne } from 'drizzle-orm';
+import { and, asc, eq, inArray, like, ne, notInArray } from 'drizzle-orm';
 import {
   CustomerDuplicateLockTimeoutError,
   clientWhatsappSelection,
@@ -14,10 +14,14 @@ import {
   withCustomerDuplicateLock,
   withClientBillingLock,
 } from '@/db';
-import { categories, clientDevices, clientPhones, clients, clientSubscriptions, financialTransactions, notes, settings, subscriptionEvents } from '@/db/schema';
+import { categories, clientDevices, clientPhones, clients, clientSubscriptions, financeAccounts, financialTransactions, notes, settings, subscriptionEvents } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireUser, writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, isDateKey, saoPauloDateKey } from '@/lib/business-date';
-import { parseClientDevices } from '@/lib/client-device';
+import { parseClientDevices, type ParsedClientDevice } from '@/lib/client-device';
+import { parseAppLicenseDraft, type AppLicense } from '@/lib/app-license';
+import { applyAppLicense, ensureAppLicenseBilling, readCurrentAppLicenses } from '@/lib/app-license-service';
+import { FinanceError, lockFinanceOrganization } from '@/lib/finance-actions';
+import type { FinanceTx } from '@/lib/finance-ledger';
 import { parseClientPhones } from '@/lib/client-phone';
 import { isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBlockStatus } from '@/lib/client-status';
 import {
@@ -125,7 +129,20 @@ export async function GET(request: Request) {
         console.error('[data] Clientes carregados somente com o telefone principal:', error instanceof Error ? error.message : error);
       }
     }
-    const devicesByClient = new Map<number, Array<{ id:number; tv:string; app:string; macAddress:string; device:string; location:string }>>();
+    let licenseAccounts: Array<{ id: number; name: string; kind: string }> | null = null;
+    let licenses = new Map<number, AppLicense>();
+    if (devicesReady && (user.financeAccess || user.platformAdmin) && await ensureAppLicenseBilling()) {
+      try {
+        const [licenseRows, accounts] = await Promise.all([
+          readCurrentAppLicenses(user.organizationId),
+          db.select({ id: financeAccounts.id, name: financeAccounts.name, kind: financeAccounts.kind }).from(financeAccounts)
+            .where(eq(financeAccounts.organizationId, user.organizationId)).orderBy(asc(financeAccounts.name)),
+        ]);
+        licenses = new Map(licenseRows.map(row => [row.deviceId, row]));
+        licenseAccounts = accounts;
+      } catch { console.error('[data] Clientes carregados sem a situação das licenças.'); }
+    }
+    const devicesByClient = new Map<number, Array<{ id:number; tv:string; app:string; macAddress:string; device:string; location:string; license?:AppLicense }>>();
     for (const row of deviceRows) {
       const devices = devicesByClient.get(row.clientId) ?? [];
       devices.push({
@@ -135,6 +152,7 @@ export async function GET(request: Request) {
         macAddress: row.macAddress ?? '',
         device: row.device,
         location: row.location,
+        license: licenses.get(row.id),
       });
       devicesByClient.set(row.clientId, devices);
     }
@@ -160,6 +178,7 @@ export async function GET(request: Request) {
         };
       }),
       categories: categoryRows,
+      licenseAccounts,
       notes: noteRows,
       settings: Object.fromEntries(settingRows.map((row) => [row.key.slice(row.key.indexOf(':') + 1), row.value])),
     });
@@ -172,6 +191,51 @@ function registrationObject(value: unknown): Record<string, unknown> | null {
   if (value == null) return null;
   if (typeof value !== 'object' || Array.isArray(value)) throw new SubscriptionError('Revise os dados da assinatura inicial.');
   return value as Record<string, unknown>;
+}
+
+async function saveDevices(tx: FinanceTx, user: SessionUser, clientId: number, devices: ParsedClientDevice[],
+  drafts: Array<ReturnType<typeof parseAppLicenseDraft> | null>, createdAt: string) {
+  const org = user.organizationId;
+  const scope = and(eq(clientDevices.organizationId, org), eq(clientDevices.clientId, clientId));
+  const previous = await tx.select().from(clientDevices).where(scope).for('update');
+  const assigned = new Set<number>();
+  const assign = (id: number) => {
+    if (assigned.has(id)) throw new FinanceError('O mesmo dispositivo foi enviado mais de uma vez.');
+    assigned.add(id);
+    return id;
+  };
+  const ids = devices.map(item => {
+    if (!item.id) return null;
+    if (!previous.some(row => row.id === item.id)) throw new FinanceError('Dispositivo inválido para este cliente.', 409);
+    return assign(item.id);
+  });
+  for (const [index, item] of devices.entries()) {
+    if (item.id !== undefined) continue; // Older callers have no ID, while new rows send null.
+    const same = previous.find(row => !assigned.has(row.id) && (item.macAddress
+      ? row.macAddress === item.macAddress : row.app === item.app && row.tv === item.tv && row.device === item.device && row.location === item.location));
+    if (same) ids[index] = assign(same.id);
+  }
+  if (previous.length) {
+    await tx.delete(clientDevices).where(and(scope, assigned.size ? notInArray(clientDevices.id, [...assigned]) : undefined));
+    const replacedMacs = previous.filter(row => row.macAddress && assigned.has(row.id)
+      && devices[ids.indexOf(row.id)].macAddress !== row.macAddress).map(row => row.id);
+    if (replacedMacs.length) {
+      await tx.update(clientDevices).set({ macAddress: null }).where(and(scope, inArray(clientDevices.id, replacedMacs)));
+    }
+  }
+  for (const [sortOrder, item] of devices.entries()) {
+    const { tv, app, device, location } = item;
+    const values = { tv, app, device, location, sortOrder, macAddress: item.macAddress || null };
+    let id = ids[sortOrder];
+    if (id) {
+      await tx.update(clientDevices).set(values).where(and(scope, eq(clientDevices.id, id)));
+    } else {
+      const [created] = await tx.insert(clientDevices).values({ ...values, organizationId: org, clientId, createdAt }).$returningId();
+      id = created.id;
+    }
+    const draft = drafts[sortOrder];
+    if (draft) await applyAppLicense(tx, user, clientId, id, app, draft);
+  }
 }
 
 async function saveClient(user: SessionUser, body: Record<string, unknown>, updating: boolean) {
@@ -217,16 +281,24 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
 
   let phones: ReturnType<typeof parseClientPhones>;
   let devices: ReturnType<typeof parseClientDevices>;
+  let licenseDrafts: Array<ReturnType<typeof parseAppLicenseDraft> | null>;
   let requestedWhatsapp: string | undefined;
   try {
     phones = parseClientPhones(body.phones, textValue(body.phone).trim(), { required: false });
     devices = parseClientDevices(body.devices);
+    licenseDrafts = devices.map(item => item.appBilling == null ? null : parseAppLicenseDraft(item.appBilling, today));
     requestedWhatsapp = body.whatsapp === undefined ? undefined : parseOptionalWhatsapp(body.whatsapp);
   } catch (error) {
     return json({ error: error instanceof Error ? error.message : 'Revise os dados do cliente.' }, 400);
   }
 
   const replaceDevices = !updating || body.devices !== undefined;
+  const withLicenses = licenseDrafts.some(Boolean);
+  if (withLicenses) {
+    if (!user.financeAccess && !user.platformAdmin) return json({ error: 'A cobrança de aplicativos requer acesso ao Financeiro.' }, 403);
+    if (!updating && !registrationRequest) return json({ error: 'Abra o formulário Cadastrar cliente para salvar o cadastro com licenças.' }, 400);
+    if (!await ensureAppLicenseBilling()) return json({ error: 'O Financeiro de aplicativos está temporariamente indisponível.' }, 503);
+  }
   const devicesReady = replaceDevices && (updating || devices.length > 0) ? await ensureClientDevicesSchema() : false;
   if ((replaceDevices && devices.length && !devicesReady) || !await ensureClientPhonesSchema()) {
     return json({ error: 'Não foi possível preparar os contatos ou dispositivos. Tente novamente.' }, 503);
@@ -240,6 +312,7 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   }
   const { organizationId } = user;
   return withCustomerDuplicateLock(organizationId, (db) => db.transaction(async (tx) => {
+    if (withLicenses) await lockFinanceOrganization(tx, organizationId);
     if (registrationRequest) {
       const [saved] = await tx.select({ clientId: subscriptionEvents.clientId, requestHash: subscriptionEvents.requestHash })
         .from(subscriptionEvents).where(and(eq(subscriptionEvents.organizationId, organizationId),
@@ -310,11 +383,6 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
       await tx.delete(clientPhones).where(and(
         eq(clientPhones.organizationId, organizationId), eq(clientPhones.clientId, clientId),
       ));
-      if (replaceDevices && devicesReady) {
-        await tx.delete(clientDevices).where(and(
-          eq(clientDevices.organizationId, organizationId), eq(clientDevices.clientId, clientId),
-        ));
-      }
       savedId = clientId;
     }
     if (phones.length) {
@@ -322,11 +390,7 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
         ...item, organizationId, clientId: savedId, sortOrder, createdAt,
       })));
     }
-    if (replaceDevices && devices.length) {
-      await tx.insert(clientDevices).values(devices.map((item, sortOrder) => ({
-        ...item, organizationId, clientId: savedId, macAddress: item.macAddress || null, sortOrder, createdAt,
-      })));
-    }
+    if (replaceDevices && devicesReady) await saveDevices(tx, user, savedId, devices, licenseDrafts, createdAt);
     if (registrationRequest && initialBilling) {
       await recordClientRegistration(tx, user, { id: savedId, name }, initialBilling, registrationRequest, createdAt);
     } else if (createInitialPayment) {
@@ -506,6 +570,7 @@ export async function POST(request: Request) {
     return json({ ok: true });
   } catch (error) {
     if (error instanceof CustomerDuplicateLockTimeoutError) return json({ error: error.message }, 503);
+    if (error instanceof FinanceError) return json({ error: error.message }, error.status);
     return authErrorResponse(error) ?? subscriptionErrorResponse(error)
       ?? json({ error: error instanceof Error ? error.message : 'Falha ao salvar.' }, 500);
   }

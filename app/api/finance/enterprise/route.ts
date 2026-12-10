@@ -1,9 +1,10 @@
 import { and, eq } from 'drizzle-orm';
-import { ensureEnterpriseFinanceSchema, ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb } from '@/db';
+import { ensureAppLicenseSchema, ensureClientDevicesSchema, ensureEnterpriseFinanceSchema, ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb } from '@/db';
 import { financeReceipts } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireFinanceAccess } from '@/lib/auth';
 import { FinanceError, runFinanceAction } from '@/lib/finance-actions';
 import { financeSnapshot } from '@/lib/finance-ledger';
+import { readCurrentAppLicenses } from '@/lib/app-license-service';
 
 export const dynamic = 'force-dynamic';
 const privateHeaders = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
@@ -32,7 +33,17 @@ export async function GET(request: Request) {
   try {
     const user = await requireFinance(request);
     const requested = new URL(request.url).searchParams.get('receipt');
-    if (requested === null) return json(await financeSnapshot(user));
+    if (requested === null) {
+      const snapshot = await financeSnapshot(user);
+      if (await ensureAppLicenseSchema() && await ensureClientDevicesSchema()) {
+        const licenses = await readCurrentAppLicenses(user.organizationId).catch(() => null);
+        if (licenses) snapshot.appLicenseCounts = {
+          paid: licenses.filter(row => row.status === 'paid').length,
+          exempt: licenses.filter(row => row.status === 'exempt').length,
+        };
+      }
+      return json(snapshot);
+    }
     const id = Number(requested);
     if (!/^\d+$/.test(requested) || !Number.isInteger(id) || id < 1 || id > 2_147_483_647) {
       return json({ error: 'Comprovante inválido.' }, 400);

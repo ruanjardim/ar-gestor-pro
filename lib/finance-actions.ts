@@ -2,14 +2,15 @@ import { createHash } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import { getDb } from '@/db';
 import {
-  clients, financeAccounts, financeClassifications, financeEntryDetails, financeOperations, financeReceipts,
+  clients, deviceAppLicenses, financeAccounts, financeClassifications, financeEntryDetails, financeOperations, financeReceipts,
   financialTransactions, organizations, subscriptionEvents,
 } from '@/db/schema';
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { isDateKey, saoPauloDateKey } from '@/lib/business-date';
-import { isSubscriptionCharge } from '@/lib/subscription-billing';
+import { isSubscriptionCharge, paymentMethods } from '@/lib/subscription-billing';
+import { appCostCategory, appInvestmentCategory, appRevenueCategory, licensePaymentMethod } from '@/lib/app-license';
 import {
-  buildSchedule, cashLines, financeSources, generalAccount, isFinancialType, ledgerCents, maxFinanceCents,
+  allocationSign, buildSchedule, cashLines, financeSources, generalAccount, isFinancialType, ledgerCents, maxFinanceCents,
   maxReceiptBytes, readCents, type FinanceDetail,
 } from '@/lib/enterprise-finance';
 import { loadFinanceLedger, type FinanceTx } from '@/lib/finance-ledger';
@@ -128,7 +129,7 @@ async function allocationHistory(ctx: Context, obligationId: number): Promise<Al
   }).from(financeEntryDetails).innerJoin(financialTransactions, eq(financeEntryDetails.transactionId, financialTransactions.id))
     .where(and(eq(financeEntryDetails.organizationId, ctx.user.organizationId), eq(financeEntryDetails.obligationId, obligationId),
       eq(financialTransactions.organizationId, ctx.user.organizationId), eq(financialTransactions.status, 'realized')));
-  return records.map(row => ({ date: row.date || row.due, principal: row.principal * (row.source === financeSources.reversal ? -1 : 1) }));
+  return records.map(row => ({ date: row.date || row.due, principal: row.principal * allocationSign(row) }));
 }
 
 function verifyAllocation(history: Allocation[], allocation: Allocation, titleCents: number) {
@@ -143,7 +144,7 @@ function verifyAllocation(history: Allocation[], allocation: Allocation, titleCe
   }
 }
 
-async function record(ctx: Context, body: Form, action: string) {
+async function record(ctx: Context, body: Form, action: string, appLicense = false) {
   const type = str(body.type);
   const planned = action !== 'postMovement';
   if (!isFinancialType(type) || (planned && !['income', 'expense', 'cost', 'investment'].includes(type))) {
@@ -162,7 +163,9 @@ async function record(ctx: Context, body: Form, action: string) {
     )).limit(1);
     if (!client || type !== 'income') throw new FinanceError('Vincule apenas receitas a clientes desta empresa.');
   }
-  const { category, fields } = await classifyValues(ctx, body, type);
+  const preferredCategory = action === 'postMovement' && type === 'investment' && !body.categoryId && body.category === appInvestmentCategory
+    ? await appCategory(ctx, appInvestmentCategory, type) : null;
+  const { category, fields } = await classifyValues(ctx, preferredCategory ? { ...body, categoryId: preferredCategory } : body, type);
   if (clientId && isSubscriptionCharge({ source: 'manual', category })) {
     throw new FinanceError('Registre mensalidades na assinatura do cliente para aplicar a cobertura e evitar duplicidade.');
   }
@@ -179,6 +182,7 @@ async function record(ctx: Context, body: Form, action: string) {
   const accountId = planned ? null : await account(ctx, body.accountId);
   if (action === 'revise') {
     const { row, subscription } = await entry(ctx, body.id);
+    if (row.source === financeSources.appLicense && !appLicense) throw new FinanceError('Edite a cobrança da licença no dispositivo do cliente.', 409);
     if (row.status !== 'planned' || subscription || (await allocationHistory(ctx, row.id)).length) {
       throw new FinanceError('Somente títulos em aberto e sem histórico de baixas podem ser editados.', 409);
     }
@@ -188,15 +192,16 @@ async function record(ctx: Context, body: Form, action: string) {
     await ctx.tx.update(financeEntryDetails).set({ ...fields, issueDate, competenceDate }).where(detailScope(ctx.user.organizationId, row.id));
     return row.id;
   }
+  let titleId: number | null = null;
   for (const [index, item] of schedule.entries()) {
-    await append(ctx, {
+    titleId = await append(ctx, {
       clientId, type, category, description: count > 1 ? description + ' · ' + (index + 1) + '/' + count : description,
       amount: item.cents / 100, transactionDate: dateField(item.dueDate, 'Vencimento'),
       settledDate: planned ? null : date, status: planned ? 'planned' : 'realized',
-      source: planned ? financeSources.obligation : financeSources.movement,
+      source: appLicense ? financeSources.appLicense : planned ? financeSources.obligation : financeSources.movement,
     }, { ...fields, accountId, issueDate: item.issueDate, competenceDate: item.competenceDate });
   }
-  return null;
+  return appLicense ? titleId : null;
 }
 
 async function settleOrCancel(ctx: Context, body: Form, cancel: boolean) {
@@ -225,11 +230,19 @@ async function settleOrCancel(ctx: Context, body: Form, cancel: boolean) {
   if (cents < 0 || cents > maxFinanceCents) throw new FinanceError('O valor líquido da baixa está fora do intervalo permitido.');
   verifyAllocation(history, { date, principal: principalCents }, ledgerCents(row.amount));
   const accountId = await account(ctx, body.accountId);
+  if (row.source === financeSources.appLicense) {
+    const method = licensePaymentMethod(body.paymentMethod);
+    if (!method) throw new FinanceError('Selecione a forma de pagamento da licença.');
+    await ctx.tx.update(deviceAppLicenses).set({ paymentMethod: method }).where(and(
+      eq(deviceAppLicenses.organizationId, ctx.user.organizationId), eq(deviceAppLicenses.titleId, row.id),
+    ));
+  }
   await ensureDetails(ctx, row.id);
   return append(ctx, {
     type: row.type, category: row.category, clientId: row.clientId,
     description: ('Baixa · ' + row.description).slice(0, 300), amount: cents / 100,
-    transactionDate: date, settledDate: date, status: 'realized', source: financeSources.settlement,
+    transactionDate: date, settledDate: date, status: 'realized',
+    source: row.source === financeSources.appLicense ? financeSources.appLicenseSettlement : financeSources.settlement,
   }, {
     accountId, categoryId: details?.categoryId, costCenterId: details?.costCenterId, supplierId: details?.supplierId,
     obligationId: row.id, principalCents, interestCents, penaltyCents, discountCents,
@@ -270,7 +283,8 @@ async function reverse(ctx: Context, body: Form) {
   await ensureDetails(ctx, row.id);
   return append(ctx, {
     type: row.type, category: row.category, clientId: row.clientId, description: 'Estorno · ' + reason,
-    amount: row.amount, transactionDate: date, settledDate: date, status: 'realized', source: financeSources.reversal,
+    amount: row.amount, transactionDate: date, settledDate: date, status: 'realized',
+    source: row.source === financeSources.appLicenseSettlement ? financeSources.appLicenseReversal : financeSources.reversal,
   }, {
     accountId: details?.accountId, categoryId: details?.categoryId, costCenterId: details?.costCenterId, supplierId: details?.supplierId,
     obligationId: details?.obligationId, principalCents: details?.principalCents, interestCents: details?.interestCents,
@@ -409,45 +423,99 @@ async function reclassify(ctx: Context, body: Form) {
   return row.id;
 }
 
+async function appCategory(ctx: Context, name: string, type: string) {
+  const fields = { organizationId: ctx.user.organizationId, kind: 'category', financialType: type, parentId: 0, name };
+  const [existing] = await ctx.tx.select({ id: financeClassifications.id }).from(financeClassifications).where(and(
+    eq(financeClassifications.organizationId, fields.organizationId), eq(financeClassifications.kind, fields.kind),
+    eq(financeClassifications.financialType, type), eq(financeClassifications.parentId, 0), eq(financeClassifications.name, name),
+  )).limit(1);
+  if (existing) return existing.id;
+  const [created] = await ctx.tx.insert(financeClassifications).values(fields).$returningId();
+  return created.id;
+}
+
+export async function saveAppLicenseTitle(ctx: Context, input: {
+  titleId?: number; clientId: number; description: string; amountCents: number; activatedOn: string; dueOn: string; paidOn: string | null;
+}) {
+  const categoryId = await appCategory(ctx, appRevenueCategory, 'income');
+  const issueDate = [input.activatedOn, input.dueOn, input.paidOn ?? ctx.today, ctx.today].sort((a, b) => a.localeCompare(b))[0];
+  return record(ctx, {
+    id: input.titleId, type: 'income', categoryId, clientId: input.clientId, description: input.description,
+    amount: input.amountCents / 100, issueDate, competenceDate: input.activatedOn, transactionDate: input.dueOn,
+  }, input.titleId ? 'revise' : 'schedule', true);
+}
+
+export async function settleAppLicenseTitle(ctx: Context, id: number, principalCents: number, date: string, accountId: string, method: string) {
+  return settleOrCancel(ctx, { id, principal: principalCents / 100, transactionDate: date, accountId, paymentMethod: method }, false);
+}
+
+export async function cancelAppLicenseTitle(ctx: Context, id: number) {
+  return settleOrCancel(ctx, { id, reason: 'Licença alterada para isenta no cadastro.' }, true);
+}
+
+async function linkAppExpense(ctx: Context, body: Form) {
+  const { row, details } = await entry(ctx, body.id);
+  if (row.status !== 'realized' || !['investment', 'cost', 'expense'].includes(row.type)
+    || row.source === financeSources.adjustment || details?.reversesId
+    || (body.purpose !== 'investment' && body.purpose !== 'cost')) {
+    throw new FinanceError('Selecione uma movimentação realizada de investimento, custo ou despesa.');
+  }
+  const targetId = details?.obligationId ?? row.id;
+  const targetDetails = targetId === row.id ? details : (await entry(ctx, targetId)).details;
+  const categoryId = await appCategory(ctx, body.purpose === 'investment' ? appInvestmentCategory : appCostCategory, row.type);
+  return reclassify(ctx, { id: targetId, categoryId, costCenterId: targetDetails?.costCenterId, supplierId: targetDetails?.supplierId });
+}
+
 const handlers: Record<string, (context: Context, body: Form) => Promise<number | null>> = {
   schedule: (ctx, body) => record(ctx, body, 'schedule'),
   revise: (ctx, body) => record(ctx, body, 'revise'),
   postMovement: (ctx, body) => record(ctx, body, 'postMovement'),
   settle: (ctx, body) => settleOrCancel(ctx, body, false),
   cancel: (ctx, body) => settleOrCancel(ctx, body, true),
-  reverse, account: manageAccount, classification: manageClassification, transfer, reconcile, adjustBalance, attach, reclassify,
+  reverse, account: manageAccount, classification: manageClassification, transfer, reconcile, adjustBalance, attach, reclassify, linkAppExpense,
 };
 
-export async function runFinanceAction(user: SessionUser, body: Form) {
+export async function lockFinanceOrganization(tx: FinanceTx, organizationId: number) {
+  await tx.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, organizationId)).for('update');
+}
+
+// Call after the organization's financial lock, including when the customer form owns the transaction.
+export async function saveFinanceOperation(tx: FinanceTx, user: SessionUser, body: Form, run: (ctx: Context) => Promise<number | null>) {
   const requestId = str(body.requestId);
   const action = str(body.action);
-  if (!Object.hasOwn(handlers, action) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)) {
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)) {
     throw new FinanceError('Operação inválida. Atualize a página e tente novamente.');
   }
   const requestHash = createHash('sha256').update(JSON.stringify(Object.entries(body).sort(([a], [b]) => a.localeCompare(b)))).digest('hex');
   const at = new Date().toISOString();
+  const [previous] = await tx.select().from(financeOperations).where(and(
+    eq(financeOperations.organizationId, user.organizationId), eq(financeOperations.requestId, requestId),
+  )).limit(1);
+  if (previous) {
+    if (previous.requestHash !== requestHash) throw new FinanceError('Identificador já usado em outra operação.', 409);
+    return { operationId: previous.id, replayed: true };
+  }
+  const [created] = await tx.insert(financeOperations).values({
+    organizationId: user.organizationId, requestId, requestHash, action, createdAt: at,
+  }).$returningId();
+  const target = await run({ tx, user, operationId: created.id, today: saoPauloDateKey(), at });
+  if (target && !['account', 'classification'].includes(action)) {
+    await tx.update(financeOperations).set({ targetTransactionId: target }).where(eq(financeOperations.id, created.id));
+  }
+  const detail = str(body.reason) || str(body.reference) || str(body.description) || str(body.name);
+  const method = licensePaymentMethod(body.paymentMethod);
+  await writeAudit(user, 'finance_' + action, 'finance_operation', created.id,
+    [target ? '#' + target : '', detail, method ? paymentMethods[method] : ''].filter(Boolean).join(' · '), tx);
+  return { operationId: created.id, replayed: false };
+}
+
+export async function runFinanceAction(user: SessionUser, body: Form) {
+  const action = str(body.action);
+  if (!Object.hasOwn(handlers, action)) throw new FinanceError('Operação financeira inválida.');
   try {
     return await getDb().transaction(async tx => {
-      // Serializes writes for this enterprise ledger without locking other organizations.
-      await tx.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, user.organizationId)).for('update');
-      const [previous] = await tx.select().from(financeOperations).where(and(
-        eq(financeOperations.organizationId, user.organizationId), eq(financeOperations.requestId, requestId),
-      )).limit(1);
-      if (previous) {
-        if (previous.requestHash !== requestHash) throw new FinanceError('Identificador já usado em outra operação.', 409);
-        return { operationId: previous.id, replayed: true };
-      }
-      const [created] = await tx.insert(financeOperations).values({
-        organizationId: user.organizationId, requestId, requestHash, action, createdAt: at,
-      }).$returningId();
-      const target = await handlers[action]({ tx, user, operationId: created.id, today: saoPauloDateKey(), at }, body);
-      if (target && !['account', 'classification'].includes(action)) {
-        await tx.update(financeOperations).set({ targetTransactionId: target }).where(eq(financeOperations.id, created.id));
-      }
-      const detail = str(body.reason) || str(body.reference) || str(body.description) || str(body.name);
-      await writeAudit(user, 'finance_' + action, 'finance_operation', created.id,
-        (target ? '#' + target + ' · ' : '') + detail, tx);
-      return { operationId: created.id, replayed: false };
+      await lockFinanceOrganization(tx, user.organizationId);
+      return saveFinanceOperation(tx, user, body, ctx => handlers[action](ctx, body));
     });
   } catch (error) {
     const cause = error && typeof error === 'object' && 'cause' in error ? error.cause : error;

@@ -43,7 +43,7 @@ import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdue
 import { formatBrazilianPhone } from '@/lib/phone';
 import { dashboardBuckets, dashboardFilterLabels, type DashboardFilter } from '@/lib/dashboard-metrics';
 import { billingAlertText, billingAlertType, billingPendingPath, summarizeBillingAlerts } from '@/lib/billing-alerts';
-import { financeSections, type FinanceSection } from '@/lib/enterprise-finance';
+import { financeSections, type FinanceAccount, type FinanceSection } from '@/lib/enterprise-finance';
 import type {
   CustomerDuplicateDetection,
   CustomerDuplicateMatch,
@@ -66,7 +66,7 @@ type Client = BillingClient & {
 };
 type BillingReliefMode = 'exempt_until'|'exempt_indefinite';
 type Note = { id:number; title:string; content:string; createdAt:string };
-type DataState = { clients:Client[]; categories:Category[]; notes:Note[]; settings:Record<string,string> };
+type DataState = { clients:Client[]; categories:Category[]; notes:Note[]; settings:Record<string,string>; licenseAccounts?:FinanceAccount[]|null };
 type ApprovedDuplicateResolution = { fingerprint:string; justification:string; conflictIds:number[] };
 type Organization = { id:number; name:string; slug:string; status:string; plan:string; createdAt:string; users:number; clients:number };
 type WebMcpTool = {
@@ -317,7 +317,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     setView('clients');
     router.push(clientRegistrationPath);
   };
-  const openEditClient=(client:Client)=>{const devices=clientDisplayDevices(client);resetDuplicateState();setEditingClient(client);setClientName(client.name);setClientWhatsapp(client.whatsapp||'');setClientPhones(client.phones?.length?client.phones.map(({label,phone})=>({label,phone})):[{label:'Principal',phone:client.phone}]);setClientDevices(devices.length?devices.map(({tv,app,macAddress,device,location})=>({tv,app,macAddress,device,location})):[emptyClientDevice()]);setCustomerOpen(true)};
+  const openEditClient=(client:Client)=>{const devices=clientDisplayDevices(client);resetDuplicateState();setEditingClient(client);setClientName(client.name);setClientWhatsapp(client.whatsapp||'');setClientPhones(client.phones?.length?client.phones.map(({label,phone})=>({label,phone})):[{label:'Principal',phone:client.phone}]);setClientDevices(devices.length?devices.map(item=>({...item})):[emptyClientDevice()]);setCustomerOpen(true)};
   const openBillingRelief=(client:Client)=>{
     const active=isBillingReliefActive(client);
     setBillingReliefMode(active&&client.billingStatus==='exempt'&&!client.billingEndsAt?'exempt_indefinite':'exempt_until');
@@ -427,7 +427,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     const payload: Record<string, unknown> = {
       id: editingClient?.id, name: clientName, phone: clientPhones[0]?.phone, phones: clientPhones, whatsapp: clientWhatsapp,
       telegramChatId: fields.get('telegramChatId'), categoryId: fields.get('categoryId'), observation: fields.get('observation'),
-      dueDate: fields.get('dueDate'), amount: fields.get('amount'), devices: clientDevices,
+      dueDate: fields.get('dueDate'), amount: fields.get('amount'),
+      devices: clientDevices.map(({ id, tv, app, macAddress, device, location, appBilling })=>({ id:id??null, tv, app, macAddress, device, location, appBilling })),
     };
     if (!wasEditing) {
       registrationRequestId.current ||= crypto.randomUUID();
@@ -455,6 +456,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     setCustomerFormError('');
     try {
       if (!await saveCustomer(payload, resolution)) return;
+      if (clientDevices.some(device=>device.appBilling)) setFinanceRevision(value=>value+1);
       setCustomerOpen(false);
       resetCustomerForm();
       if (!wasEditing) {
@@ -750,7 +752,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const reports=<><Heading icon={FileText} title="Relatórios PDF" subtitle="Gere relatórios da sua base privada"/><div className="summary-strip"><span><strong>{data.clients.length}</strong>Total de Clientes</span><span><strong>{counts.late.length}</strong>Clientes Vencidos</span><span><strong>{money(total)}</strong>Valor Total</span><span><strong>{new Date().toLocaleDateString('pt-BR',{month:'long',year:'numeric'})}</strong>Mês Atual</span></div><div className="three-grid">{reportCards.map(([title,sub,items])=><Panel key={title as string}><div className="panel-icon"><FileText/></div><h3>{title as string}</h3><p>{sub as string}</p><ul>{(items as string[]).map(i=><li key={i}>✓ {i}</li>)}</ul><Button onClick={()=>window.print()}><FileText/>Gerar PDF</Button></Panel>)}</div></>;
   const financeAllowed=currentUser.platformAdmin||currentUser.financeAccess;
   const financialWorkspace=(section:FinanceSection|'bi')=>financeAllowed?<FinancePanel section={section} revision={financeRevision}
-    onNotice={setNotice} onSubscription={clientId=>{
+    onNotice={message=>{setNotice(message);void load();}} onSubscription={clientId=>{
       const client=data.clients.find(item=>item.id===clientId);
       if(client)setSubscription({client,view:'overview'});
       else setNotice('Atualize a lista de clientes para abrir esta assinatura.');
@@ -818,7 +820,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
           {customerContacts}
           {customerNotes}
         </section>
-        <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} />
+        <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} licenseAccounts={data.licenseAccounts}/>
         <ClientRegistrationBilling canManage={manageSubscriptions} />
       </fieldset>
       <div className="client-registration-actions">
@@ -854,7 +856,10 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
               <span aria-hidden="true">{currentUser.name.slice(0,1).toUpperCase()}</span>
               <div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div>
             </button>
-            <BillingNotificationCenter onOpenPending={()=>{selectView('due');setPendingOnly(true)}}/>
+            <BillingNotificationCenter onOpenPending={()=>{selectView('due');setPendingOnly(true)}} onOpenLicense={clientId=>{
+              const client=data.clients.find(item=>item.id===clientId);
+              if(client){selectView('clients');openEditClient(client);}
+            }}/>
             <ThemeToggle/>
             <Button variant="outline" size="lg" aria-label="Sair" onClick={onLogout}><LogOut aria-hidden="true"/><span className="logout-text">Sair</span></Button>
           </div>
@@ -883,7 +888,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
         <DialogHeader><DialogTitle>Editar Cliente</DialogTitle><DialogDescription>Atualize os dados do cliente e salve as alterações.</DialogDescription></DialogHeader>
         {editingClient && <form key={editingClient.id} className="stack-form" onSubmit={submitCustomer}>
           {customerContacts}
-          <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices}/>
+          <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} licenseAccounts={data.licenseAccounts}/>
           {customerNotes}
           <div className="client-form-grid">
             <Field label="Data de vencimento"><Input type="date" name="dueDate" required readOnly defaultValue={editingClient.dueDate}/>{manageSubscriptions&&<small>Altere em Gerenciar assinatura.</small>}</Field>

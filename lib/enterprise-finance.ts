@@ -9,9 +9,12 @@ export type FinanceRegime = 'cash' | 'accrual';
 export type ClassificationKind = 'category' | 'cost_center' | 'supplier';
 export const financeSources = {
   obligation: 'finance_obligation', settlement: 'finance_settlement', movement: 'finance_movement',
+  appLicense: 'finance_app_license',
+  appLicenseSettlement: 'finance_license_settlement', appLicenseReversal: 'finance_license_reversal',
   reversal: 'finance_reversal', transferIn: 'finance_transfer_in', transferOut: 'finance_transfer_out',
   opening: 'finance_opening', adjustment: 'balance_adjustment',
 } as const;
+export const appLicenseLedgerSources = [financeSources.appLicense, financeSources.appLicenseSettlement, financeSources.appLicenseReversal];
 
 export const financeSections = {
   overview: 'Visão geral financeira', payable: 'Contas a pagar', receivable: 'Contas a receber',
@@ -64,6 +67,7 @@ export type FinanceSnapshot = {
   classifications: FinanceClassification[];
   receipts: Array<{ id: number; transactionId: number; name: string }>;
   history: Array<{ id: number; target: number | null; action: string; at: string; actor: string | null; detail: string | null }>;
+  appLicenseCounts?: { paid: number; exempt: number };
 };
 
 export function readCents(value: unknown, signed = false) {
@@ -113,7 +117,8 @@ export function isObligation(entry: FinanceEntry) {
   return entry.status === 'planned' || entry.source === financeSources.obligation || Boolean(entry.details?.cancelledOn);
 }
 
-export const allocationSign = (entry: Pick<FinanceEntry, 'source'>) => entry.source === financeSources.reversal ? -1 : 1;
+export const allocationSign = (entry: Pick<FinanceEntry, 'source'>) =>
+  entry.source === financeSources.reversal || entry.source === financeSources.appLicenseReversal ? -1 : 1;
 
 export function settlementsByTitle(entries: FinanceEntry[]) {
   const groups = new Map<number, FinanceEntry[]>();
