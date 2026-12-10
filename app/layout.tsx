@@ -1,7 +1,18 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
+import localFont from 'next/font/local';
 import { ThemeProvider } from '@/components/theme/theme-provider';
 import './globals.css';
 import './modern.css';
+
+const plex = localFont({
+  src: './fonts/ibm-plex-sans-roman.woff2',
+  weight: '100 700',
+  style: 'normal',
+  display: 'swap',
+  variable: '--ibm-plex-sans',
+});
+
+export const viewport: Viewport = { viewportFit: 'cover' };
 
 export const metadata: Metadata = {
   title: {
@@ -24,7 +35,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="pt-BR" suppressHydrationWarning>
+    <html lang="pt-BR" className={plex.variable} suppressHydrationWarning>
       <head>
         <script
           dangerouslySetInnerHTML={{

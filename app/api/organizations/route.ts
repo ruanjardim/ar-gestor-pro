@@ -1,3 +1,4 @@
+import { requestText } from '@/lib/request-text';
 import { desc, eq } from 'drizzle-orm';
 import { getDb } from '@/db';
 import { clients, organizations, sessions, users } from '@/db/schema';
@@ -33,14 +34,14 @@ export async function POST(request: Request) {
     ensureSameOrigin(request);
     const admin = await requirePlatformAdmin(request);
     const body = await request.json() as Record<string, unknown>;
-    const action = String(body.action ?? '');
+    const action = requestText(body.action);
     const db = getDb();
 
     if (action === 'createOrganization') {
-      const name = String(body.name ?? '').trim();
-      const masterName = String(body.masterName ?? '').trim();
-      const masterEmail = String(body.masterEmail ?? '').trim().toLowerCase();
-      const password = String(body.password ?? '');
+      const name = requestText(body.name).trim();
+      const masterName = requestText(body.masterName).trim();
+      const masterEmail = requestText(body.masterEmail).trim().toLowerCase();
+      const password = requestText(body.password);
       if (name.length < 2 || masterName.length < 2 || !masterEmail.includes('@') || password.length < 10) {
         return json({ error: 'Informe empresa, responsável, e-mail válido e senha de pelo menos 10 caracteres.' }, 400);
       }

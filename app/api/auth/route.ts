@@ -1,3 +1,4 @@
+import { requestText } from '@/lib/request-text';
 import { and, eq, lt } from 'drizzle-orm';
 import { getDb } from '@/db';
 import { loginAttempts, organizations, sessions, users } from '@/db/schema';
@@ -18,12 +19,12 @@ export async function POST(request: Request) {
   try {
     ensureSameOrigin(request);
     const body = await request.json() as Record<string, unknown>;
-    const action = String(body.action ?? 'login');
+    const action = requestText(body.action ?? 'login');
     const db = getDb();
 
     if (action === 'login') {
-      const email = String(body.email ?? '').trim().toLowerCase();
-      const password = String(body.password ?? '');
+      const email = requestText(body.email).trim().toLowerCase();
+      const password = requestText(body.password);
       if (!email || !password) return json({ error: 'Informe seu e-mail e sua senha.' }, 400);
 
       const ip = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
@@ -74,8 +75,8 @@ export async function POST(request: Request) {
 
     if (action === 'changePassword') {
       const user = await requireUser(request);
-      const currentPassword = String(body.currentPassword ?? '');
-      const newPassword = String(body.newPassword ?? '');
+      const currentPassword = requestText(body.currentPassword);
+      const newPassword = requestText(body.newPassword);
       if (newPassword.length < 10) return json({ error: 'A nova senha precisa ter pelo menos 10 caracteres.' }, 400);
       const rows = await db.select().from(users).where(eq(users.id, user.id)).limit(1);
       if (!rows[0] || !(await verifyPassword(currentPassword, rows[0].passwordHash))) {

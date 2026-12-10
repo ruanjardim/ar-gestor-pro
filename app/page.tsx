@@ -1,127 +1,79 @@
 import Link from 'next/link';
-import {
-  BarChart3,
-  Building2,
-  CalendarCheck2,
-  Check,
-  CircleDollarSign,
-  LockKeyhole,
-  MessageCircleMore,
-  ShieldCheck,
-  Sparkles,
-  UsersRound,
-} from 'lucide-react';
+import { ArrowRight, BarChart3, Bell, CalendarCheck2, Building2, MessageCircleMore, ShieldCheck, UsersRound, WalletCards } from 'lucide-react';
+import { BrandLockup } from '@/components/brand-mark';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
-import { BrandLockup, BrandMark } from '@/components/brand-mark';
 import styles from './landing.module.css';
 
-const previewIndicators = [
-  { label: 'Clientes', tone: 'brand' },
-  { label: 'Vencidos', tone: 'danger' },
-  { label: 'Próximos', tone: 'upcoming' },
-  { label: 'Em dia', tone: 'success' },
+const modules = [
+  { title: 'Clientes', detail: 'Cadastros, contatos, dispositivos e assinaturas', Icon: UsersRound },
+  { title: 'Cobranças', detail: 'Vencimentos, renovações e histórico', Icon: CalendarCheck2 },
+  { title: 'Financeiro', detail: 'Receitas, despesas e fluxo de caixa', Icon: WalletCards },
+  { title: 'Análises', detail: 'Indicadores e relatórios da operação', Icon: BarChart3 },
 ];
 
-const previewBars = [
-  { tone: 'danger', height: 42 },
-  { tone: 'warning', height: 24 },
-  { tone: 'upcoming', height: 54 },
-  { tone: 'success', height: 86 },
-  { tone: 'benefit', height: 36 },
+const capabilities = [
+  { title: 'Carteira de clientes', detail: 'Concentre cadastros, etapas da assinatura e períodos de acesso em uma única operação.', Icon: UsersRound },
+  { title: 'Central de cobranças', detail: 'Acompanhe pendências e receba alertas de vencimento no dispositivo autorizado.', Icon: Bell },
+  { title: 'Mensagens de cobrança', detail: 'Prepare, revise e envie cobranças manualmente pelo WhatsApp.', Icon: MessageCircleMore },
+  { title: 'Gestão financeira', detail: 'Consulte lançamentos realizados e planejados, contas a pagar e contas a receber.', Icon: WalletCards },
+  { title: 'Equipe e empresas', detail: 'Organize o acesso individual por perfil e mantenha os dados separados por empresa.', Icon: Building2 },
+  { title: 'Relatórios e gráficos', detail: 'Acompanhe a situação da carteira e use os relatórios existentes para consultar ou exportar informações.', Icon: BarChart3 },
 ];
 
 export default function Home() {
-  const year = new Date().getFullYear();
   return (
-    <main className={styles.page}>
+    <div className={styles.page}>
+      <a className="skip-link" href="#conteudo">Ir para o conteúdo</a>
       <header className={styles.header}>
-        <Link className={styles.brand} href="/" aria-label="AR Gestor Pro — página inicial">
-          <BrandLockup subtitle="Gestão empresarial" />
-        </Link>
-        <nav className={styles.nav} aria-label="Navegação institucional">
-          <a href="#plataforma">Plataforma</a>
-          <a href="#recursos">Recursos</a>
-          <a href="#sobre">Sobre</a>
-        </nav>
-        <div className={styles.headerActions}>
-          <ThemeToggle />
-          <Link className={styles.ghostButton} href="/login">Entrar</Link>
-          <Link className={styles.primaryButton} href="/login">Acessar plataforma</Link>
+        <div className={styles.headerInner}>
+          <Link className={styles.brand} href="/" aria-label="AR Gestor Pro, página inicial"><BrandLockup /></Link>
+          <nav className={styles.nav} aria-label="Navegação institucional">
+            <a href="#plataforma">Plataforma</a>
+            <a href="#recursos">Recursos</a>
+            <a href="#sobre">Sobre</a>
+          </nav>
+          <div className={styles.headerActions}>
+            <ThemeToggle />
+            <Link className={styles.primaryButton} href="/login">Entrar <ArrowRight aria-hidden="true" /></Link>
+          </div>
         </div>
       </header>
-
-      <section className={styles.hero}>
-        <div className={styles.heroCopy}>
-          <span className={styles.eyebrow}><Sparkles /> Gestão inteligente para equipes profissionais</span>
-          <h1>Controle sua operação com <em>clareza, segurança e confiança.</em></h1>
-          <p>Centralize clientes, vencimentos, cobranças, comunicação e financeiro em um ambiente preparado para o trabalho da sua equipe.</p>
-          <div className={styles.heroActions}>
-            <Link className={styles.primaryButton} href="/login">Entrar no AR Gestor Pro</Link>
-            <a className={styles.secondaryButton} href="#plataforma">Conhecer a plataforma</a>
-          </div>
-          <div className={styles.trustLine}>
-            <span><ShieldCheck /> Acesso por permissões</span>
-            <span><LockKeyhole /> Dados isolados por empresa</span>
-            <span><Check /> Modos claro e escuro</span>
-          </div>
-        </div>
-
-        <div className={styles.productStage} id="plataforma" aria-label="Prévia ilustrativa do dashboard">
-          <div className={styles.browserBar}><i /><i /><i /><span>Visão geral do gestor</span></div>
-          <div className={styles.productShell}>
-            <aside><BrandMark className={styles.miniMark} />{['Visão geral', 'Clientes', 'Vencimentos', 'Financeiro'].map((item, index) => <b className={index === 0 ? styles.activeNav : ''} key={item}>{item}</b>)}</aside>
-            <div className={styles.productContent}>
-              <div className={styles.productGreeting}><span>Olá! Acompanhe sua operação.</span><i /></div>
-              <div className={styles.previewCards}>
-                {previewIndicators.map(({ label, tone }) => (
-                  <div className={`tone-${tone}`} key={label}><span /><small>{label}</small><strong>—</strong></div>
-                ))}
-              </div>
-              <div className={styles.previewBottom}>
-                <div>
-                  <small>Distribuição por situação</small>
-                  <div className={styles.chartBars} aria-hidden="true">
-                    {previewBars.map(({ tone, height }) => <i className={`tone-${tone}`} style={{ height: `${height}%` }} key={tone} />)}
-                  </div>
-                </div>
-                <div><small>Próximos vencimentos</small>{['Hoje', 'Em 3 dias', 'Em 7 dias'].map(item => <span key={item}><i /><b>{item}</b><em>—</em></span>)}</div>
-              </div>
+      <main id="conteudo">
+        <section className={styles.hero} id="plataforma" aria-labelledby="home-title">
+          <div className={styles.heroCopy}>
+            <p className={styles.productName}>AR Gestor Pro Enterprise</p>
+            <h1 id="home-title">Gestão de clientes, cobranças e financeiro.</h1>
+            <p className={styles.lead}>Acompanhe vencimentos, assinaturas e o fluxo de caixa da sua empresa no mesmo ambiente de trabalho.</p>
+            <div className={styles.heroActions}>
+              <Link className={styles.primaryButton} href="/login">Acessar plataforma <ArrowRight aria-hidden="true" /></Link>
+              <a className={styles.secondaryButton} href="#recursos">Conhecer recursos</a>
             </div>
+            <p className={styles.accessNote}><ShieldCheck aria-hidden="true" /> Acesso individual por perfil e por empresa</p>
           </div>
-          <p>Prévia visual. Seus indicadores reais aparecem após o acesso.</p>
-        </div>
-      </section>
-
-      <section className={styles.valueStrip} aria-label="Benefícios principais">
-        <div><UsersRound /><span><strong>Relacionamento organizado</strong><small>Histórico e dados dos clientes no mesmo lugar.</small></span></div>
-        <div><CalendarCheck2 /><span><strong>Vencimentos sob controle</strong><small>Prioridades claras para a rotina de cobrança.</small></span></div>
-        <div><ShieldCheck /><span><strong>Operação protegida</strong><small>Perfis, permissões e ambientes separados.</small></span></div>
-      </section>
-
-      <section className={styles.features} id="recursos">
-        <div className={styles.sectionHeading}><span>Uma plataforma, uma visão</span><h2>Tudo o que sua equipe precisa para trabalhar melhor.</h2><p>Menos dispersão, mais contexto e decisões apoiadas pelos dados da sua própria operação.</p></div>
-        <div className={styles.featureGrid}>
-          {[
-            [UsersRound, 'Gestão de clientes', 'Cadastros, categorias, contatos, dispositivos e histórico operacional organizados.'],
-            [CalendarCheck2, 'Vencimentos e cobranças', 'Acompanhe atrasos, próximos vencimentos, cortesias, isenções e renovações.'],
-            [MessageCircleMore, 'Comunicação integrada', 'Prepare cobranças e mensagens de WhatsApp usando os dados já cadastrados.'],
-            [CircleDollarSign, 'Visão financeira', 'Receitas, despesas, investimentos, planejamento e conciliação para usuários autorizados.'],
-            [BarChart3, 'Indicadores objetivos', 'Enxergue a distribuição da carteira e aja sobre o que exige atenção.'],
-            [Building2, 'Equipe e empresas', 'Papéis individuais, trilha de atividades e isolamento de dados por organização.'],
-          ].map(([Icon, title, description]) => <article key={String(title)}><span><Icon /></span><h3>{String(title)}</h3><p>{String(description)}</p></article>)}
-        </div>
-      </section>
-
-      <section className={styles.about} id="sobre">
-        <div><span className={styles.eyebrow}>Feito para a operação real</span><h2>Profissional por fora. Confiável por dentro.</h2><p>O novo AR Gestor Pro preserva as regras, os cadastros e as permissões que sustentam o sistema, com uma experiência visual mais clara, responsiva e institucional.</p></div>
-        <ul><li><Check /> Mesmas regras financeiras e de cobrança</li><li><Check /> Autenticação individual mantida</li><li><Check /> Experiência responsiva em computador e celular</li><li><Check /> Tema escolhido fica salvo neste dispositivo</li></ul>
-      </section>
-
-      <section className={styles.finalCta}>
-        <span>Seu ambiente está pronto.</span><h2>Entre e conduza sua operação com uma visão mais profissional.</h2><Link className={styles.lightButton} href="/login">Acessar o AR Gestor Pro</Link>
-      </section>
-
-      <footer className={styles.footer}><span><b>AR GESTOR PRO</b> © {year}</span><span>Gestão empresarial com clareza e segurança.</span><Link href="/login">Área do cliente</Link></footer>
-    </main>
+          <section className={styles.modules} aria-labelledby="module-title">
+            <h2 id="module-title">Módulos da plataforma</h2>
+            <ul>
+              {modules.map(({ title, detail, Icon }) => <li key={title}>
+                <span className={styles.moduleIcon}><Icon aria-hidden="true" /></span>
+                <span><strong>{title}</strong><small>{detail}</small></span>
+              </li>)}
+            </ul>
+          </section>
+        </section>
+        <section className={styles.resources} id="recursos" aria-labelledby="resources-title">
+          <h2 id="resources-title">Recursos do AR Gestor Pro</h2>
+          <div className={styles.featureGrid}>
+            {capabilities.map(({ title, detail, Icon }) => <article key={title}>
+              <Icon aria-hidden="true" /><h3>{title}</h3><p>{detail}</p>
+            </article>)}
+          </div>
+        </section>
+        <section className={styles.about} id="sobre" aria-labelledby="studio-title">
+          <div><h2 id="studio-title">AR Dev Studio</h2><p>O AR Gestor Pro é uma plataforma de gestão empresarial desenvolvida pela AR Dev Studio.</p></div>
+          <Link className={styles.secondaryButton} href="/login">Área do cliente <ArrowRight aria-hidden="true" /></Link>
+        </section>
+      </main>
+      <footer className={styles.footer}><strong>AR Gestor Pro</strong><span>© AR Dev Studio. Todos os direitos reservados.</span></footer>
+    </div>
   );
 }

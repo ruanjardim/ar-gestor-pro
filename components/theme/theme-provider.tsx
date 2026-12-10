@@ -30,7 +30,23 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       ? 'light'
       : 'dark';
     const frame = window.requestAnimationFrame(() => setThemeState(initialTheme));
-    return () => window.cancelAnimationFrame(frame);
+    const scheme = window.matchMedia('(prefers-color-scheme: dark)');
+    const syncDeviceTheme = (event: MediaQueryListEvent) => {
+      try {
+        const preferred = window.localStorage.getItem(STORAGE_KEY);
+        if (preferred === 'light' || preferred === 'dark') return;
+      } catch {
+        // The device preference also works when storage is unavailable.
+      }
+      const nextTheme = event.matches ? 'dark' : 'light';
+      applyTheme(nextTheme);
+      setThemeState(nextTheme);
+    };
+    scheme.addEventListener('change', syncDeviceTheme);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      scheme.removeEventListener('change', syncDeviceTheme);
+    };
   }, []);
 
   const setTheme = React.useCallback((nextTheme: Theme) => {

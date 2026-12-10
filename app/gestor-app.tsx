@@ -1,10 +1,10 @@
 'use client';
 
-import { type SyntheticEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type SyntheticEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  AlarmClock, ArrowLeft, BarChart3, Building2, CalendarDays,
-  CreditCard, Download, FileText, FileUp, Gem, Gift, KeyRound, Landmark, LayoutDashboard, LogOut, Menu,
+  AlarmClock, ArrowLeft, BarChart3, Building2, CalendarDays, ChevronRight,
+  CreditCard, Download, FileText, FileUp, Gem, Gift, Info, KeyRound, Landmark, LayoutDashboard, LogOut,
   Lock, MessageCircle, MessagesSquare, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings,
   ShieldCheck, StickyNote, Tags, Trash2, Unlock, UserPlus, Users, WalletCards, X,
 } from 'lucide-react';
@@ -31,6 +31,8 @@ import { DashboardOverview } from '@/components/dashboard/dashboard-overview';
 import { BillingNotificationCenter } from '@/components/dashboard/billing-notification-center';
 import { BillingWhatsAppDialog, type BillingWhatsAppDraft } from '@/app/billing-whatsapp-dialog';
 import { BrandLockup } from '@/components/brand-mark';
+import { AboutSystem, VersionLabel } from '@/components/release-info';
+import { OperationalTable, compareTableText, type TableOrdering } from '@/components/operational-table';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { useTheme } from '@/components/theme/theme-provider';
 import { saoPauloDateKey } from '@/lib/business-date';
@@ -47,7 +49,7 @@ import type {
   CustomerDuplicateReportItem,
 } from '@/lib/customer-duplicate-detection';
 
-type View = 'dashboard'|'clients'|'categories'|'search'|'due'|'notes'|'reports'|'charts'|'reminders'|'export'|'whatsapp'|'messages'|'pix'|'finance'|'billing'|'team'|'organizations'|'profile';
+type View = 'dashboard'|'clients'|'categories'|'search'|'due'|'notes'|'reports'|'charts'|'reminders'|'export'|'whatsapp'|'messages'|'pix'|'finance'|'billing'|'team'|'organizations'|'profile'|'about';
 export type CurrentUser = { id:number; organizationId:number; organizationName:string; name:string; email:string; role:'master'|'member'; platformAdmin:boolean; financeAccess:boolean };
 type TeamUser = { id:number; name:string; email:string; role:string; status:string; platformAdmin:boolean; financeAccess:boolean; createdAt:string; lastLoginAt:string|null };
 type AuditEntry = { id:number; action:string; entityType:string; details:string; createdAt:string; userName:string };
@@ -85,6 +87,21 @@ const views: Array<{key:View; label:string; icon:typeof LayoutDashboard; masterO
   {key:'pix',label:'PIX',icon:Gem},{key:'finance',label:'Financeiro',icon:Landmark,financeOnly:true},{key:'billing',label:'Assinatura',icon:CreditCard},
   {key:'organizations',label:'Empresas',icon:Building2,platformOnly:true},
   {key:'team',label:'Equipe',icon:UserPlus,masterOnly:true},{key:'profile',label:'Perfil',icon:Settings},
+  {key:'about',label:'Sobre o sistema',icon:Info},
+];
+
+const clientOrdering: TableOrdering<Client>[] = [
+  { key: 'name', label: 'Nome (A–Z)', compare: (a, b) => compareTableText(a.name, b.name) },
+  { key: 'due', label: 'Vencimento mais antigo', compare: (a, b) => compareTableText(a.dueDate, b.dueDate) },
+  { key: 'amount', label: 'Maior valor', compare: (a, b) => (b.cycleAmount ?? b.amount) - (a.cycleAmount ?? a.amount) },
+];
+const teamOrdering: TableOrdering<TeamUser>[] = [
+  { key: 'name', label: 'Nome (A–Z)', compare: (a,b) => compareTableText(a.name,b.name) },
+  { key: 'access', label: 'Acesso mais recente', compare: (a,b) => (b.lastLoginAt ?? '').localeCompare(a.lastLoginAt ?? '') },
+];
+const organizationOrdering: TableOrdering<Organization>[] = [
+  { key: 'name', label: 'Empresa (A–Z)', compare: (a,b) => compareTableText(a.name,b.name) },
+  { key: 'clients', label: 'Mais clientes', compare: (a,b) => b.clients-a.clients },
 ];
 
 const emptyData:DataState={clients:[],categories:[],notes:[],settings:{}};
@@ -96,6 +113,10 @@ const defaults={
 };
 const money=(value:number)=>new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(value);
 const diffDays=daysUntil;
+function formText(form: FormData, key: string) {
+  const value = form.get(key);
+  return typeof value === 'string' ? value : '';
+}
 const hasAccessBenefit=(client:Client)=>isBillingReliefActive(client)
   || Boolean(client.coverage?.kind&&client.coverage.kind!=='paid'&&client.coverage.accessUntil&&client.coverage.accessUntil>=saoPauloDateKey());
 const activityLabels:Record<string,string>={
@@ -160,9 +181,22 @@ function Navigation({view,onSelect,currentUser}:{view:View;onSelect:(key:View)=>
     {label:'Operação',keys:['clients','categories','search','due','notes']},
     {label:'Comunicação',keys:['whatsapp','messages','reminders','pix']},
     {label:'Análises',keys:['finance','reports','charts','export']},
-    {label:'Administração',keys:['billing','organizations','team','profile']},
+    {label:'Administração',keys:['billing','organizations','team','profile','about']},
   ];
-  return <>{groups.map(group=>{const items=allowed.filter(item=>group.keys.includes(item.key));if(!items.length)return null;return <SidebarGroup key={group.label}><SidebarGroupLabel>{group.label}</SidebarGroupLabel><SidebarGroupContent><SidebarMenu className="nav-menu">{items.map(({key,label,icon:Icon})=><SidebarMenuItem key={key}><SidebarMenuButton isActive={view===key} tooltip={label} onClick={()=>select(key)}><Icon/><span>{label}</span></SidebarMenuButton></SidebarMenuItem>)}</SidebarMenu></SidebarGroupContent></SidebarGroup>})}</>;
+  return <nav aria-label="Módulos do sistema">{groups.map(group=>{
+    const items=allowed.filter(item=>group.keys.includes(item.key));
+    if(!items.length)return null;
+    return <SidebarGroup key={group.label}>
+      <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
+      <SidebarGroupContent><SidebarMenu className="nav-menu">
+        {items.map(({key,label,icon:Icon})=><SidebarMenuItem key={key}>
+          <SidebarMenuButton isActive={view===key} aria-current={view===key ? 'page' : undefined} tooltip={label} onClick={()=>select(key)}>
+            <Icon aria-hidden="true"/><span>{label}</span>
+          </SidebarMenuButton>
+        </SidebarMenuItem>)}
+      </SidebarMenu></SidebarGroupContent>
+    </SidebarGroup>;
+  })}</nav>;
 }
 
 export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUser;onLogout:()=>void}) {
@@ -183,6 +217,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     }
   }, [view]);
   const [data,setData]=useState<DataState>(emptyData);
+  const [dataLoading,setDataLoading]=useState(true);
   const [customerOpen,setCustomerOpen]=useState(false);
   const [editingClient,setEditingClient]=useState<Client|null>(null);
   const [clientName,setClientName]=useState('');
@@ -260,7 +295,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     setBillingClient(client);
   };
 
-  const load=async()=>{
+  const load=useCallback(async()=>{
     try {
       const response=await fetch('/api/data',{cache:'no-store'});
       if(response.status===401){onLogout();return}
@@ -269,8 +304,12 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       setData(nextData);
       return nextData;
     } catch { setNotice('Não foi possível carregar os dados agora.'); }
-  };
-  useEffect(()=>{void load()},[]);
+    finally { setDataLoading(false); }
+  },[onLogout]);
+  useEffect(()=>{
+    const timer=window.setTimeout(()=>void load(),0);
+    return ()=>window.clearTimeout(timer);
+  },[load]);
   useEffect(()=>{
     if (!registeringClient) return;
     const handleBack = () => {
@@ -306,12 +345,12 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     },550);
     return()=>{window.clearTimeout(timeout);controller.abort()};
   },[customerOpen,registeringClient,clientName,clientPhones,clientWhatsapp,editingClient?.id]);
-  const mutate=async(action:string,payload:Record<string,unknown>)=>{
+  const mutate=useCallback(async(action:string,payload:Record<string,unknown>)=>{
     const response=await fetch('/api/data',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,...payload})});
     const result=await response.json() as {error?:string};
     if(!response.ok) throw new Error(result.error||'Não foi possível salvar.');
     await load();
-  };
+  },[load]);
   const currentDuplicateDraft=()=>({name:clientName,phones:clientPhones.map(item=>item.phone),whatsapp:clientWhatsapp,excludeClientId:editingClient?.id});
   const recordDuplicateDecision=async(decision:'use_existing'|'view_existing'|'complement_information'|'cancelled',targetClientId?:number)=>{
     const response=await fetch('/api/clients/duplicates',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:'decision',decision,targetClientId,draft:currentDuplicateDraft()})});
@@ -467,34 +506,38 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       router.replace('/dashboard');
     }
   };
-  const loadTeam=async()=>{
+  const loadTeam=useCallback(async()=>{
     if(currentUser.role!=='master') return;
     const response=await fetch('/api/users',{cache:'no-store'});
     const result=await response.json() as TeamData&{error?:string};
     if(!response.ok) throw new Error(result.error||'Não foi possível carregar a equipe.');
     setTeam(result);
-  };
+  },[currentUser.role]);
   const manageUser=async(action:string,payload:Record<string,unknown>)=>{
     const response=await fetch('/api/users',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,...payload})});
     const result=await response.json() as {error?:string};
     if(!response.ok) throw new Error(result.error||'Não foi possível atualizar a equipe.');
     await loadTeam();
   };
-  const loadOrganizations=async()=>{
+  const loadOrganizations=useCallback(async()=>{
     if(!currentUser.platformAdmin) return;
     const response=await fetch('/api/organizations',{cache:'no-store'});
     const result=await response.json() as {organizations?:Organization[];error?:string};
     if(!response.ok) throw new Error(result.error||'Não foi possível carregar as empresas.');
     setOrganizations(result.organizations||[]);
-  };
+  },[currentUser.platformAdmin]);
   const manageOrganization=async(action:string,payload:Record<string,unknown>)=>{
     const response=await fetch('/api/organizations',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,...payload})});
     const result=await response.json() as {error?:string};
     if(!response.ok) throw new Error(result.error||'Não foi possível atualizar a empresa.');
     await loadOrganizations();
   };
-  useEffect(()=>{if(view==='team')void loadTeam().catch(error=>setNotice((error as Error).message))},[view]);
-  useEffect(()=>{if(view==='organizations')void loadOrganizations().catch(error=>setNotice((error as Error).message))},[view]);
+  useEffect(()=>{
+    if(view!=='team'&&view!=='organizations')return;
+    const refresh=view==='team'?loadTeam:loadOrganizations;
+    const timer=window.setTimeout(()=>void refresh().catch(error=>setNotice((error as Error).message)),0);
+    return ()=>window.clearTimeout(timer);
+  },[view,loadTeam,loadOrganizations]);
   useEffect(()=>{
     const modelContext=(document as WebMcpDocument).modelContext;
     if(!modelContext?.registerTool) return;
@@ -542,7 +585,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     };
     void register().catch(()=>undefined);
     return ()=>controller.abort();
-  },[]);
+  },[mutate]);
   const total=useMemo(()=>data.clients.reduce((sum,c)=>sum+c.amount,0),[data.clients]);
   const counts=useMemo(()=>dashboardBuckets(
     data.clients,
@@ -584,8 +627,6 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     }
   };
   const dashboard=<DashboardOverview
-    userName={currentUser.name}
-    organizationName={currentUser.organizationName}
     clients={data.clients}
     counts={counts}
     onOpenClients={filter=>{
@@ -615,8 +656,12 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       <DropdownMenuItem variant="destructive" onClick={()=>{if(confirm(`Excluir ${client.name}?`))void mutate('deleteClient',{id:client.id})}}><Trash2/>Excluir cliente</DropdownMenuItem>
     </DropdownMenuContent></DropdownMenu>
   </div>;
-  const clientTable=(rows:Client[], emptyMessage = 'Nenhum cliente cadastrado ainda.', showBillingActions = false)=><Panel><Table className="responsive-table client-table"><colgroup><col className="client-col-name"/><col className="client-col-technical"/><col className="client-col-phone"/><col className="client-col-category"/><col className="client-col-due"/><col className="client-col-value"/><col className="client-col-status"/></colgroup><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Cadastro técnico</TableHead><TableHead>Telefone</TableHead><TableHead>Categoria</TableHead><TableHead>Vencimento</TableHead><TableHead>{showBillingActions ? 'Valor pendente' : 'Valor do ciclo'}</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
-    <TableBody>{rows.length?rows.map(c=>{
+  const clientTable=(rows:Client[], emptyMessage = 'Nenhum cliente cadastrado ainda.', showBillingActions = false, integratedSearch = true)=><Panel>
+    <OperationalTable rows={rows} ordering={clientOrdering} searchLabel="Buscar cliente por nome ou telefone"
+      searchText={integratedSearch ? c=>[c.name,c.phone,c.whatsapp,...c.phones.map(phone=>phone.phone)].join(' ') : undefined}
+      defaultOrder={showBillingActions ? 'Prioridade de vencimento' : 'Ordem padrão'}>
+    {(visible, filteredBySearch)=><Table className="responsive-table client-table"><colgroup><col className="client-col-name"/><col className="client-col-technical"/><col className="client-col-phone"/><col className="client-col-category"/><col className="client-col-due"/><col className="client-col-value"/><col className="client-col-status"/></colgroup><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Cadastro técnico</TableHead><TableHead>Telefone</TableHead><TableHead>Categoria</TableHead><TableHead>Vencimento</TableHead><TableHead>{showBillingActions ? 'Valor pendente' : 'Valor do ciclo'}</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
+    <TableBody>{visible.length?visible.map(c=>{
       const status=clientDisplayStatus(c);
       const hasBillingRelief=status.key==='courtesy'||status.key==='exempt';
       const displayDevices=clientDisplayDevices(c);
@@ -630,8 +675,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
         <TableCell data-label={showBillingActions ? 'Valor pendente' : 'Valor do ciclo'}>{money(c.cycleAmount??c.amount)}</TableCell>
         <TableCell data-label="Status"><span className={'status status-'+status.key} title={status.isAutomaticBlock?'Bloqueio automático após o período de carência':c.billingReason||undefined}>{status.label}</span></TableCell>
       </TableRow>;
-    }):<TableRow><TableCell colSpan={7} className="empty-cell">{emptyMessage}</TableCell></TableRow>}</TableBody>
-  </Table></Panel>;
+    }):<TableRow><TableCell colSpan={7} className="empty-cell">{filteredBySearch ? 'Nenhum cliente encontrado.' : emptyMessage}</TableCell></TableRow>}</TableBody>
+  </Table>}</OperationalTable></Panel>;
 
   const visibleClients = clientFilter === 'all' ? data.clients : counts[clientFilter];
   const clients = <>
@@ -643,7 +688,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
             {Object.entries(dashboardFilterLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
           </select>
         </Field>
-        <span role="status">{visibleClients.length} {visibleClients.length === 1 ? 'cliente' : 'clientes'}</span>
+        <output>{visibleClients.length} {visibleClients.length === 1 ? 'cliente' : 'clientes'}</output>
       </div>
       <div className="client-toolbar-actions">
         <Button variant="outline" onClick={()=>void loadDuplicateReport()}><ShieldCheck/>Verificar duplicidades</Button>
@@ -653,7 +698,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     {clientTable(visibleClients, clientFilter === 'all' ? undefined : 'Nenhum cliente nesta situação.')}
   </>;
   const categories=<><Heading icon={Tags} title="Categorias" subtitle="Organize seus clientes por serviço ou grupo"/><Panel><form className="inline-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createCategory',{name:f.get('name')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="name" placeholder="Nome da categoria" required/><Button type="submit"><Plus/>Criar categoria</Button></form><div className="chip-list">{data.categories.length?data.categories.map(c=><span className="category-chip" key={c.id}>{c.name}<button aria-label={'Excluir '+c.name} onClick={()=>void mutate('deleteCategory',{id:c.id})}><X/></button></span>):<p className="empty-copy">Nenhuma categoria criada ainda.</p>}</div></Panel></>;
-  const search=<><Heading icon={Search} title="Busca Avançada" subtitle="Encontre clientes rapidamente com filtros"/><Panel><div className="filter-grid"><Field label="Nome, telefone, TV, app, MAC, chave ou observação"><Input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Digite para buscar"/></Field><Field label="Status"><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option>Todos</option><option>Cortesia</option><option>Isento</option><option>Pago</option><option>Cobertura paga</option><option>Pago antecipadamente</option><option>Carência 1/5</option><option>Carência 2/5</option><option>Carência 3/5</option><option>Carência 4/5</option><option>Carência 5/5</option><option>Bloqueio temporário</option><option>Bloqueio definitivo</option><option>Hoje</option><option>Próximo</option><option>Em dia</option></select></Field></div></Panel>{clientTable(filtered)}</>;
+  const search=<><Heading icon={Search} title="Busca Avançada" subtitle="Encontre clientes rapidamente com filtros"/><Panel><div className="filter-grid"><Field label="Nome, telefone, TV, app, MAC, chave ou observação"><Input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Digite para buscar"/></Field><Field label="Status"><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option>Todos</option><option>Cortesia</option><option>Isento</option><option>Pago</option><option>Cobertura paga</option><option>Pago antecipadamente</option><option>Carência 1/5</option><option>Carência 2/5</option><option>Carência 3/5</option><option>Carência 4/5</option><option>Carência 5/5</option><option>Bloqueio temporário</option><option>Bloqueio definitivo</option><option>Hoje</option><option>Próximo</option><option>Em dia</option></select></Field></div></Panel>{clientTable(filtered, 'Nenhum cliente encontrado.', false, false)}</>;
   const due=<>
     <Heading icon={CalendarDays} title={pendingOnly ? 'Cobranças pendentes' : 'Vencimentos'}
       subtitle={pendingOnly ? 'Vencidos e cobranças de hoje ou amanhã, em ordem de vencimento' : 'Clientes vencidos, vencendo hoje e nos próximos 7 dias'}/>
@@ -677,8 +722,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const charts=<><Heading icon={BarChart3} title="Gráficos de Evolução" subtitle="Análise temporal dos seus dados"/><section className="metric-grid compact">{[['Clientes',data.clients.length],['Valor total',money(total)],['Em dia',counts.ok.length],['Em atraso',counts.late.length]].map(([a,b])=><Panel key={a as string}><small>{a as string}</small><strong className="chart-number">{b as string|number}</strong></Panel>)}</section><Panel><h2>Distribuição por situação</h2><div className="bar-chart">{[['Vencidos',counts.late.length,'red'],['Hoje',counts.today.length,'yellow'],['Próximos',counts.next.length,'violet'],['Em dia',counts.ok.length,'green'],['Cortesias/isenções',counts.relief.length,'blue']].map(([l,n,t])=><div key={l as string}><span>{l as string}</span><i><b className={t as string} style={{width:(data.clients.length?Math.max(4,(n as number)/data.clients.length*100):0)+'%'}}/></i><strong>{n as number}</strong></div>)}</div></Panel></>;
 
   const settingsForm=(kind:'pix'|'messages')=>{
-    if(kind==='pix') return <Panel><form key={'pix-'+data.settings.pixKey} className="stack-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void saveSettings({pixType:String(f.get('pixType')),pixKey:String(f.get('pixKey')),pixName:String(f.get('pixName')),pixBank:String(f.get('pixBank')),pixAccount:String(f.get('pixAccount')),pixCity:String(f.get('pixCity'))})}}><Field label="Tipo de chave"><select name="pixType" defaultValue={data.settings.pixType||''}><option value="">Selecione</option><option>CPF</option><option>CNPJ</option><option>Telefone</option><option>E-mail</option><option>Chave aleatória</option></select></Field><Field label="Chave PIX"><Input name="pixKey" defaultValue={data.settings.pixKey||''}/></Field><Field label="Nome do recebedor"><Input name="pixName" defaultValue={data.settings.pixName||''}/></Field><Field label="Banco / instituição"><Input name="pixBank" defaultValue={data.settings.pixBank||''}/></Field><Field label="Agência e conta (opcional)"><Input name="pixAccount" defaultValue={data.settings.pixAccount||''}/></Field><Field label="Cidade"><Input name="pixCity" defaultValue={data.settings.pixCity||''}/></Field><Button type="submit"><WalletCards/>Salvar PIX</Button></form><p className="security-note"><ShieldCheck/>Estes dados pertencem somente à empresa {currentUser.organizationName} e podem ser inseridos automaticamente nas mensagens.</p></Panel>;
-    return <form key={'messages-'+data.settings.dueMessage} className="message-grid" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void saveSettings({dueMessage:String(f.get('dueMessage')),lateMessage:String(f.get('lateMessage')),renewMessage:String(f.get('renewMessage'))})}}>{[['dueMessage','Mensagem de Vencimento'],['lateMessage','Mensagem de Vencido'],['renewMessage','Mensagem de Renovação']].map(([key,label])=><Panel key={key}><h3>{label}</h3><Textarea name={key} defaultValue={data.settings[key]||defaults[key as keyof typeof defaults]}/><small>Variáveis: {'{nome} {empresa} {vencimento} {valor} {pix_chave} {pix_tipo} {pix_recebedor} {pix_banco} {pix_conta}'}</small></Panel>)}<Button type="submit" className="settings-save">Salvar mensagens</Button></form>;
+    if(kind==='pix') return <Panel><form key={'pix-'+data.settings.pixKey} className="stack-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void saveSettings({pixType:formText(f,'pixType'),pixKey:formText(f,'pixKey'),pixName:formText(f,'pixName'),pixBank:formText(f,'pixBank'),pixAccount:formText(f,'pixAccount'),pixCity:formText(f,'pixCity')})}}><Field label="Tipo de chave"><select name="pixType" defaultValue={data.settings.pixType||''}><option value="">Selecione</option><option>CPF</option><option>CNPJ</option><option>Telefone</option><option>E-mail</option><option>Chave aleatória</option></select></Field><Field label="Chave PIX"><Input name="pixKey" defaultValue={data.settings.pixKey||''}/></Field><Field label="Nome do recebedor"><Input name="pixName" defaultValue={data.settings.pixName||''}/></Field><Field label="Banco / instituição"><Input name="pixBank" defaultValue={data.settings.pixBank||''}/></Field><Field label="Agência e conta (opcional)"><Input name="pixAccount" defaultValue={data.settings.pixAccount||''}/></Field><Field label="Cidade"><Input name="pixCity" defaultValue={data.settings.pixCity||''}/></Field><Button type="submit"><WalletCards/>Salvar PIX</Button></form><p className="security-note"><ShieldCheck/>Estes dados pertencem somente à empresa {currentUser.organizationName} e podem ser inseridos automaticamente nas mensagens.</p></Panel>;
+    return <form key={'messages-'+data.settings.dueMessage} className="message-grid" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void saveSettings({dueMessage:formText(f,'dueMessage'),lateMessage:formText(f,'lateMessage'),renewMessage:formText(f,'renewMessage')})}}>{[['dueMessage','Mensagem de Vencimento'],['lateMessage','Mensagem de Vencido'],['renewMessage','Mensagem de Renovação']].map(([key,label])=><Panel key={key}><h3>{label}</h3><Textarea name={key} defaultValue={data.settings[key]||defaults[key as keyof typeof defaults]}/><small>Variáveis: {'{nome} {empresa} {vencimento} {valor} {pix_chave} {pix_tipo} {pix_recebedor} {pix_banco} {pix_conta}'}</small></Panel>)}<Button type="submit" className="settings-save">Salvar mensagens</Button></form>;
   };
   const reminders=<><Heading icon={AlarmClock} title="Dias de Cobrança" subtitle="Escolha os dias e horários das cobranças automáticas"/><AutomationSettingsForm settings={data.settings} onSave={saveSettings} onNotice={setNotice}/></>;
 
@@ -689,15 +734,16 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const pix=<><Heading icon={Gem} title="Configurar PIX" subtitle="Cadastre o PIX usado nas cobranças desta equipe"/>{settingsForm('pix')}</>;
   const finance=(currentUser.platformAdmin||currentUser.financeAccess)?<FinancePanel onNotice={setNotice}/>:null;
   const billing=<><Heading icon={CreditCard} title="Acesso do Gestor" subtitle={`Ambiente de ${currentUser.organizationName}`}/><Panel><div className="ownership-card"><ShieldCheck/><div><h2>Dados separados por empresa</h2><p>Usuários desta empresa compartilham os mesmos clientes. Outras empresas não conseguem acessar estes dados.</p></div></div></Panel></>;
-  const organizationsView=<><Heading icon={Building2} title="Empresas" subtitle="Crie ambientes separados para novos clientes do AR Gestor Pro"/><div className="team-grid"><Panel><h2>Nova empresa</h2><p>Ao criar, o responsável recebe uma conta Master para administrar seus próprios colaboradores.</p><form className="stack-form" onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);void manageOrganization('createOrganization',{name:f.get('name'),masterName:f.get('masterName'),masterEmail:f.get('masterEmail'),password:f.get('password')}).then(()=>{form.reset();setNotice('Empresa e acesso Master criados com sucesso.')}).catch(error=>setNotice((error as Error).message))}}><Field label="Nome da empresa"><Input name="name" required minLength={2}/></Field><Field label="Nome do responsável"><Input name="masterName" required minLength={2}/></Field><Field label="E-mail do Master"><Input name="masterEmail" type="email" required/></Field><Field label="Senha temporária"><Input name="password" type="password" required minLength={10}/></Field><Button type="submit"><Building2/>Criar empresa e acesso</Button></form></Panel><Panel><h2>Como funciona</h2><div className="team-explainer"><ShieldCheck/><p>Cada empresa possui clientes, equipe, PIX, mensagens e WhatsApp separados.</p></div><div className="team-explainer"><Users/><p>O Master da empresa cria colaboradores que enxergam somente o ambiente daquela empresa.</p></div></Panel></div><Panel><div className="section-toolbar"><span>{organizations.length} empresa(s)</span><Button variant="outline" onClick={()=>void loadOrganizations()}><RefreshCw/>Atualizar</Button></div><Table className="responsive-table"><TableHeader><TableRow><TableHead>Empresa</TableHead><TableHead>Plano</TableHead><TableHead>Usuários</TableHead><TableHead>Clientes</TableHead><TableHead>Status</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{organizations.map(org=><TableRow key={org.id}><TableCell data-label="Empresa"><strong>{org.name}</strong><small>{org.slug}</small></TableCell><TableCell data-label="Plano"><select value={org.plan} onChange={e=>void manageOrganization('setOrganizationPlan',{id:org.id,plan:e.target.value}).catch(error=>setNotice((error as Error).message))}><option value="standard">Padrão</option><option value="pro">Pro</option><option value="internal">Interno</option></select></TableCell><TableCell data-label="Usuários">{org.users}</TableCell><TableCell data-label="Clientes">{org.clients}</TableCell><TableCell data-label="Status"><span className={'status '+(org.status==='active'?'status-em-dia':'status-vencido')}>{org.status==='active'?'Ativa':'Bloqueada'}</span></TableCell><TableCell data-label="Ações"><Button size="sm" variant="outline" disabled={org.id===currentUser.organizationId} onClick={()=>void manageOrganization('setOrganizationStatus',{id:org.id,status:org.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message))}>{org.status==='active'?'Bloquear':'Ativar'}</Button></TableCell></TableRow>)}</TableBody></Table></Panel></>;
+  const organizationsView=<><Heading icon={Building2} title="Empresas" subtitle="Crie ambientes separados para novos clientes do AR Gestor Pro"/><div className="team-grid"><Panel><h2>Nova empresa</h2><p>Ao criar, o responsável recebe uma conta Master para administrar seus próprios colaboradores.</p><form className="stack-form" onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);void manageOrganization('createOrganization',{name:f.get('name'),masterName:f.get('masterName'),masterEmail:f.get('masterEmail'),password:f.get('password')}).then(()=>{form.reset();setNotice('Empresa e acesso Master criados com sucesso.')}).catch(error=>setNotice((error as Error).message))}}><Field label="Nome da empresa"><Input name="name" required minLength={2}/></Field><Field label="Nome do responsável"><Input name="masterName" required minLength={2}/></Field><Field label="E-mail do Master"><Input name="masterEmail" type="email" required/></Field><Field label="Senha temporária"><Input name="password" type="password" required minLength={10}/></Field><Button type="submit"><Building2/>Criar empresa e acesso</Button></form></Panel><Panel><h2>Como funciona</h2><div className="team-explainer"><ShieldCheck/><p>Cada empresa possui clientes, equipe, PIX, mensagens e WhatsApp separados.</p></div><div className="team-explainer"><Users/><p>O Master da empresa cria colaboradores que enxergam somente o ambiente daquela empresa.</p></div></Panel></div><Panel><div className="section-toolbar"><span>{organizations.length} empresa(s)</span><Button variant="outline" onClick={()=>void loadOrganizations()}><RefreshCw/>Atualizar</Button></div><OperationalTable rows={organizations} ordering={organizationOrdering} searchLabel="Buscar empresa" searchText={org=>[org.name,org.slug].join(' ')}>{visible=><Table className="responsive-table"><TableHeader><TableRow><TableHead>Empresa</TableHead><TableHead>Plano</TableHead><TableHead>Usuários</TableHead><TableHead>Clientes</TableHead><TableHead>Status</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{visible.map(org=><TableRow key={org.id}><TableCell data-label="Empresa"><strong>{org.name}</strong><small>{org.slug}</small></TableCell><TableCell data-label="Plano"><select value={org.plan} onChange={e=>void manageOrganization('setOrganizationPlan',{id:org.id,plan:e.target.value}).catch(error=>setNotice((error as Error).message))}><option value="standard">Padrão</option><option value="pro">Pro</option><option value="internal">Interno</option></select></TableCell><TableCell data-label="Usuários">{org.users}</TableCell><TableCell data-label="Clientes">{org.clients}</TableCell><TableCell data-label="Status"><span className={'status '+(org.status==='active'?'status-em-dia':'status-vencido')}>{org.status==='active'?'Ativa':'Bloqueada'}</span></TableCell><TableCell data-label="Ações"><Button size="sm" variant="outline" disabled={org.id===currentUser.organizationId} onClick={()=>void manageOrganization('setOrganizationStatus',{id:org.id,status:org.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message))}>{org.status==='active'?'Bloquear':'Ativar'}</Button></TableCell></TableRow>)}</TableBody></Table>}</OperationalTable></Panel></>;
   const teamView=<><Heading icon={UserPlus} title="Equipe" subtitle="Contas individuais com acesso aos mesmos dados"/>
     <div className="team-grid"><Panel><h2>Cadastrar pessoa</h2><p>Crie uma senha temporária e envie diretamente ao colega.</p><form className="stack-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await manageUser('createUser',{name:f.get('name'),email:f.get('email'),password:f.get('password'),role:f.get('role')});form.reset();setNotice('Conta criada com sucesso.')}catch(error){setNotice((error as Error).message)}}}><Field label="Nome"><Input name="name" required minLength={2}/></Field><Field label="E-mail"><Input name="email" type="email" required/></Field><Field label="Senha temporária"><Input name="password" type="password" required minLength={10}/></Field><Field label="Permissão"><select name="role" defaultValue="member"><option value="member">Colaborador</option><option value="master">Master</option></select></Field><Button type="submit"><UserPlus/>Criar conta</Button></form></Panel>
     <Panel><h2>Como funciona</h2><div className="team-explainer"><ShieldCheck/><p><strong>Master</strong> acessa tudo e administra a equipe.</p></div><div className="team-explainer"><Users/><p><strong>Colaborador</strong> acessa clientes, notas, cobranças e configurações compartilhadas.</p></div><p>As ações ficam registradas para você saber quem alterou cada item.</p></Panel></div>
-    <Panel><div className="section-toolbar"><span>{team.users.length} conta(s)</span><Button variant="outline" onClick={()=>void loadTeam()}><RefreshCw/>Atualizar</Button></div><Table className="responsive-table"><TableHeader><TableRow><TableHead>Pessoa</TableHead><TableHead>Permissão</TableHead><TableHead>Status</TableHead><TableHead>Financeiro</TableHead><TableHead>Último acesso</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{team.users.map(person=><TableRow key={person.id}><TableCell data-label="Pessoa"><strong>{person.name}</strong><small>{person.email}</small></TableCell><TableCell data-label="Permissão"><span className="role-pill">{person.role==='master'?'Master':'Colaborador'}</span></TableCell><TableCell data-label="Status"><span className={'status '+(person.status==='active'?'status-em-dia':'status-vencido')}>{person.status==='active'?'Ativo':'Bloqueado'}</span></TableCell><TableCell data-label="Financeiro"><span className={'status '+((person.financeAccess||person.platformAdmin)?'status-em-dia':'status-vencido')}>{person.financeAccess||person.platformAdmin?'Liberado':'Sem acesso'}</span></TableCell><TableCell data-label="Último acesso">{person.lastLoginAt?new Date(person.lastLoginAt).toLocaleString('pt-BR'):'Nunca entrou'}</TableCell><TableCell data-label="Ações"><div className="team-actions"><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setRole',{id:person.id,role:person.role==='master'?'member':'master'}).catch(error=>setNotice((error as Error).message))}>{person.role==='master'?'Tornar colaborador':'Tornar Master'}</Button><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setStatus',{id:person.id,status:person.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message))}>{person.status==='active'?'Bloquear':'Ativar'}</Button>{currentUser.platformAdmin&&!person.platformAdmin&&<Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setFinanceAccess',{id:person.id,financeAccess:!person.financeAccess}).then(()=>setNotice(person.financeAccess?'Acesso financeiro removido.':'Acesso financeiro liberado.')).catch(error=>setNotice((error as Error).message))}>{person.financeAccess?'Retirar financeiro':'Liberar financeiro'}</Button>}<Button size="sm" variant="outline" onClick={()=>{const password=prompt('Digite a nova senha temporária (mínimo 10 caracteres):');if(password)void manageUser('resetPassword',{id:person.id,password}).then(()=>setNotice('Senha redefinida.')).catch(error=>setNotice((error as Error).message))}}><KeyRound/>Nova senha</Button></div></TableCell></TableRow>)}</TableBody></Table></Panel>
-    <Panel><div className="activity-heading"><div><h2>Atividade recente</h2><p>Acompanhe separadamente as alterações em clientes e colaboradores.</p></div><div className="activity-filters" role="group" aria-label="Filtrar atividades"><Button className={activityFilter==='all'?'activity-filter-active':''} size="sm" variant={activityFilter==='all'?'default':'outline'} onClick={()=>setActivityFilter('all')}>Ver todas <span>{team.audit.length}</span></Button><Button className={activityFilter==='clients'?'activity-filter-active':''} size="sm" variant={activityFilter==='clients'?'default':'outline'} onClick={()=>setActivityFilter('clients')}>Clientes <span>{team.audit.filter(entry=>entry.entityType==='client').length}</span></Button><Button className={activityFilter==='team'?'activity-filter-active':''} size="sm" variant={activityFilter==='team'?'default':'outline'} onClick={()=>setActivityFilter('team')}>Colaboradores <span>{team.audit.filter(entry=>entry.entityType==='user'||entry.entityType==='session').length}</span></Button></div></div><div className="audit-list">{filteredAudit.length?filteredAudit.map(entry=><div key={entry.id}><strong>{entry.userName}</strong><span>{activityLabels[entry.action]??entry.action.replaceAll('_',' ')}{entry.details?' · '+entry.details:''}</span><time>{new Date(entry.createdAt).toLocaleString('pt-BR')}</time></div>):<p className="empty-copy">Nenhuma atividade nesta categoria.</p>}</div></Panel>
+    <Panel><div className="section-toolbar"><span>{team.users.length} conta(s)</span><Button variant="outline" onClick={()=>void loadTeam()}><RefreshCw/>Atualizar</Button></div><OperationalTable rows={team.users} ordering={teamOrdering} searchLabel="Buscar pessoa na equipe" searchText={person=>[person.name,person.email].join(' ')}>{visible=><Table className="responsive-table"><TableHeader><TableRow><TableHead>Pessoa</TableHead><TableHead>Permissão</TableHead><TableHead>Status</TableHead><TableHead>Financeiro</TableHead><TableHead>Último acesso</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{visible.map(person=><TableRow key={person.id}><TableCell data-label="Pessoa"><strong>{person.name}</strong><small>{person.email}</small></TableCell><TableCell data-label="Permissão"><span className="role-pill">{person.role==='master'?'Master':'Colaborador'}</span></TableCell><TableCell data-label="Status"><span className={'status '+(person.status==='active'?'status-em-dia':'status-vencido')}>{person.status==='active'?'Ativo':'Bloqueado'}</span></TableCell><TableCell data-label="Financeiro"><span className={'status '+((person.financeAccess||person.platformAdmin)?'status-em-dia':'status-vencido')}>{person.financeAccess||person.platformAdmin?'Liberado':'Sem acesso'}</span></TableCell><TableCell data-label="Último acesso">{person.lastLoginAt?new Date(person.lastLoginAt).toLocaleString('pt-BR'):'Nunca entrou'}</TableCell><TableCell data-label="Ações"><div className="team-actions"><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setRole',{id:person.id,role:person.role==='master'?'member':'master'}).catch(error=>setNotice((error as Error).message))}>{person.role==='master'?'Tornar colaborador':'Tornar Master'}</Button><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setStatus',{id:person.id,status:person.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message))}>{person.status==='active'?'Bloquear':'Ativar'}</Button>{currentUser.platformAdmin&&!person.platformAdmin&&<Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setFinanceAccess',{id:person.id,financeAccess:!person.financeAccess}).then(()=>setNotice(person.financeAccess?'Acesso financeiro removido.':'Acesso financeiro liberado.')).catch(error=>setNotice((error as Error).message))}>{person.financeAccess?'Retirar financeiro':'Liberar financeiro'}</Button>}<Button size="sm" variant="outline" onClick={()=>{const password=prompt('Digite a nova senha temporária (mínimo 10 caracteres):');if(password)void manageUser('resetPassword',{id:person.id,password}).then(()=>setNotice('Senha redefinida.')).catch(error=>setNotice((error as Error).message))}}><KeyRound/>Nova senha</Button></div></TableCell></TableRow>)}</TableBody></Table>}</OperationalTable></Panel>
+    <Panel><div className="activity-heading"><div><h2>Atividade recente</h2><p>Acompanhe separadamente as alterações em clientes e colaboradores.</p></div><fieldset className="activity-filters"><legend className="sr-only">Filtrar atividades</legend><Button className={activityFilter==='all'?'activity-filter-active':''} size="sm" variant={activityFilter==='all'?'default':'outline'} onClick={()=>setActivityFilter('all')}>Ver todas <span>{team.audit.length}</span></Button><Button className={activityFilter==='clients'?'activity-filter-active':''} size="sm" variant={activityFilter==='clients'?'default':'outline'} onClick={()=>setActivityFilter('clients')}>Clientes <span>{team.audit.filter(entry=>entry.entityType==='client').length}</span></Button><Button className={activityFilter==='team'?'activity-filter-active':''} size="sm" variant={activityFilter==='team'?'default':'outline'} onClick={()=>setActivityFilter('team')}>Colaboradores <span>{team.audit.filter(entry=>entry.entityType==='user'||entry.entityType==='session').length}</span></Button></fieldset></div><div className="audit-list">{filteredAudit.length?filteredAudit.map(entry=><div key={entry.id}><strong>{entry.userName}</strong><span>{activityLabels[entry.action]??entry.action.replaceAll('_',' ')}{entry.details?' · '+entry.details:''}</span><time>{new Date(entry.createdAt).toLocaleString('pt-BR')}</time></div>):<p className="empty-copy">Nenhuma atividade nesta categoria.</p>}</div></Panel>
   </>;
-  const profile=<><Heading icon={Settings} title="Gerenciar Perfil" subtitle="Sua conta e preferências"/><div className="team-grid"><Panel><h2>{currentUser.name}</h2><p>{currentUser.email}</p><span className="role-pill">{currentUser.role==='master'?'Master':'Colaborador'}</span><div className="profile-setting"><div><h3>Modo escuro</h3><p>Use a aparência mais confortável.</p></div><button className="profile-theme-switch" type="button" role="switch" aria-label="Ativar ou desativar o modo escuro" aria-checked={theme==='dark'} onClick={()=>setTheme(theme==='dark'?'light':'dark')}><span/></button></div></Panel><Panel><h2>Alterar senha</h2><form className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const response=await fetch('/api/auth',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'changePassword',currentPassword:f.get('currentPassword'),newPassword:f.get('newPassword')})});const result=await response.json() as {error?:string};if(!response.ok)throw new Error(result.error||'Não foi possível alterar a senha.');alert('Senha alterada. Entre novamente com a nova senha.');onLogout()}catch(error){setNotice((error as Error).message)}}}><Field label="Senha atual"><Input name="currentPassword" type="password" required/></Field><Field label="Nova senha"><Input name="newPassword" type="password" minLength={10} required/></Field><Button type="submit"><KeyRound/>Alterar senha</Button></form></Panel></div></>;
-  const viewContent:{[K in View]:React.ReactNode}={dashboard,clients,categories,search,due,notes,reports,charts,reminders,export:exportView,whatsapp,messages,pix,finance,billing,team:teamView,organizations:organizationsView,profile};
+  const profile=<><Heading icon={Settings} title="Gerenciar Perfil" subtitle="Sua conta e preferências"/><div className="team-grid"><Panel><h2>{currentUser.name}</h2><p>{currentUser.email}</p><span className="role-pill">{currentUser.role==='master'?'Master':'Colaborador'}</span><div className="profile-setting"><div><h3>Modo escuro</h3><p>Preferência salva neste dispositivo.</p></div><button className="profile-theme-switch" type="button" role="switch" aria-label="Ativar ou desativar o modo escuro" aria-checked={theme==='dark'} onClick={()=>setTheme(theme==='dark'?'light':'dark')}><span/></button></div><div className='profile-setting'><VersionLabel/><Button size='sm' variant='outline' onClick={()=>selectView('about')}><Info/>Sobre o sistema</Button></div></Panel><Panel><h2>Alterar senha</h2><form className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const response=await fetch('/api/auth',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'changePassword',currentPassword:f.get('currentPassword'),newPassword:f.get('newPassword')})});const result=await response.json() as {error?:string};if(!response.ok)throw new Error(result.error||'Não foi possível alterar a senha.');alert('Senha alterada. Entre novamente com a nova senha.');onLogout()}catch(error){setNotice((error as Error).message)}}}><Field label="Senha atual"><Input name="currentPassword" type="password" required/></Field><Field label="Nova senha"><Input name="newPassword" type="password" minLength={10} required/></Field><Button type="submit"><KeyRound/>Alterar senha</Button></form></Panel></div></>;
+  const about=<><Heading icon={Info} title="Sobre o sistema"/><AboutSystem/></>;
+  const viewContent:{[K in View]:React.ReactNode}={dashboard,clients,categories,search,due,notes,reports,charts,reminders,export:exportView,whatsapp,messages,pix,finance,billing,team:teamView,organizations:organizationsView,profile,about};
 
   const customerContacts = <>
     <div className="client-form-grid">
@@ -740,11 +786,50 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     </form>
   </div>;
 
-  return <div className="gestor-root"><SidebarProvider defaultOpen><Sidebar className="gestor-sidebar" collapsible="offcanvas"><SidebarHeader className="brand-block"><BrandLockup subtitle={currentUser.organizationName} /></SidebarHeader><SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent><SidebarFooter className="sidebar-footer"><span>{currentUser.organizationName}</span><strong>{currentUser.name}</strong></SidebarFooter></Sidebar>
-    <SidebarInset className="app-shell"><header className="topbar"><SidebarTrigger className="mobile-trigger"><Menu/></SidebarTrigger><div className="topbar-context"><span>Ambiente de gestão</span><strong>{currentUser.organizationName}</strong></div><div className="topbar-actions"><button className="user-chip" onClick={()=>selectView('profile')}><span>{currentUser.name.slice(0,1).toUpperCase()}</span><div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div></button>
-      <BillingNotificationCenter onOpenPending={()=>{selectView('due');setPendingOnly(true)}}/>
-      <ThemeToggle/><Button variant="outline" size="lg" onClick={onLogout}><LogOut/>Sair</Button></div></header>
-      {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice}<X/></button>}<main className="dashboard-content">{registeringClient&&!customerOpen?registration:viewContent[view]}</main>
+  const currentPage = registeringClient ? 'Cadastrar cliente'
+    : view === 'due' && pendingOnly ? 'Cobranças pendentes' : views.find(item => item.key === view)?.label;
+
+  return <div className="gestor-root">
+    <a className="skip-link" href="#workspace-content">Ir para o conteúdo</a>
+    <SidebarProvider defaultOpen>
+      <Sidebar className="gestor-sidebar" collapsible="icon">
+        <SidebarHeader className="brand-block"><BrandLockup subtitle="Enterprise Edition" /></SidebarHeader>
+        <SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent>
+        <SidebarFooter className="sidebar-footer">
+          <strong>{currentUser.organizationName}</strong>
+          <button className="sidebar-version" type="button" onClick={()=>selectView('about')} aria-label="Sobre o sistema e versão instalada"><VersionLabel /></button>
+        </SidebarFooter>
+      </Sidebar>
+      <SidebarInset className="app-shell">
+        <header className="topbar">
+          <SidebarTrigger />
+          <div className="topbar-context" title={currentUser.organizationName}>{currentUser.organizationName}</div>
+          <div className="topbar-actions">
+            <button className="user-chip" type="button" aria-label={`Perfil de ${currentUser.name}`} onClick={()=>selectView('profile')}>
+              <span aria-hidden="true">{currentUser.name.slice(0,1).toUpperCase()}</span>
+              <div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div>
+            </button>
+            <BillingNotificationCenter onOpenPending={()=>{selectView('due');setPendingOnly(true)}}/>
+            <ThemeToggle/>
+            <Button variant="outline" size="lg" aria-label="Sair" onClick={onLogout}><LogOut aria-hidden="true"/><span className="logout-text">Sair</span></Button>
+          </div>
+        </header>
+        {notice&&<div className="notice"><output>{notice}</output><Button variant="ghost" size="icon-sm" aria-label="Fechar mensagem" onClick={()=>setNotice('')}><X aria-hidden="true"/></Button></div>}
+        <main id="workspace-content" className="dashboard-content" tabIndex={-1}>
+          {(registeringClient||view!=='dashboard')&&<nav className="workspace-breadcrumb" aria-label="Caminho da página">
+            <ol>
+              <li><button type="button" onClick={()=>selectView('dashboard')}>Dashboard</button></li>
+              <li aria-hidden="true"><ChevronRight/></li>
+              {registeringClient&&<>
+                <li><button type="button" onClick={()=>selectView('clients')}>Meus Clientes</button></li>
+                <li aria-hidden="true"><ChevronRight/></li>
+              </>}
+              <li aria-current="page">{currentPage}</li>
+            </ol>
+          </nav>}
+          {dataLoading ? <output className="module-loading">Carregando dados da empresa…</output>
+            : registeringClient&&!customerOpen ? registration : viewContent[view]}
+        </main>
     </SidebarInset>
     {whatsappDraft && <BillingWhatsAppDialog key={whatsappDraft.confirmationId} draft={whatsappDraft} onClose={()=>setWhatsappDraft(null)}
       onConfirmed={()=>{setWhatsappDraft(null);setNotice('Envio manual confirmado no histórico de cobranças.')}}/>}

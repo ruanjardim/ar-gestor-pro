@@ -16,7 +16,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
 import { dashboardFilterLabels, type DashboardBuckets, type DashboardFilter, sumClientAmounts } from '@/lib/dashboard-metrics';
-import { firstName } from '@/lib/user-name';
+import { saoPauloDateKey } from '@/lib/business-date';
 
 type DashboardClient = {
   id: number;
@@ -27,8 +27,6 @@ type DashboardClient = {
 };
 
 type DashboardOverviewProps = {
-  userName: string;
-  organizationName: string;
   clients: DashboardClient[];
   counts: DashboardBuckets<DashboardClient>;
   onOpenClients: (filter: DashboardFilter) => void;
@@ -61,8 +59,6 @@ const metrics = [
 ] as const satisfies ReadonlyArray<{ filter: DashboardFilter; Icon: typeof Users; tone: string; chartLabel: string | null }>;
 
 export function DashboardOverview({
-  userName,
-  organizationName,
   clients,
   counts,
   onOpenClients,
@@ -70,7 +66,7 @@ export function DashboardOverview({
   onOpenDue,
   onOpenWhatsApp,
 }: DashboardOverviewProps) {
-  const greetingName = firstName(userName);
+  const asOf = saoPauloDateKey();
   const chartData = metrics.flatMap(({ filter, tone, chartLabel }) => filter === 'all' ? [] : [{
     status: chartLabel,
     total: counts[filter].length,
@@ -87,9 +83,8 @@ export function DashboardOverview({
     <>
       <header className="dashboard-welcome">
         <div>
-          <span className="dashboard-overline">Visão geral · {organizationName}</span>
-          <h1>Olá{greetingName ? `, ${greetingName}` : ''}!</h1>
-          <p>Acompanhe os pontos que precisam da sua atenção hoje.</p>
+          <h1>Dashboard</h1>
+          <p><CalendarDays aria-hidden="true" /> Carteira em <time dateTime={asOf}>{displayDate(asOf)}</time></p>
         </div>
         <Button className="dashboard-primary-action" onClick={onNewClient}><Plus />Adicionar cliente</Button>
       </header>
@@ -104,7 +99,7 @@ export function DashboardOverview({
             <span className="metric-icon" aria-hidden="true"><Icon /></span>
             <span className="metric-copy">
               <span className="metric-label">{label}</span>
-              <strong className="metric-value">{list.length}</strong>
+              <strong className="metric-value">{list.length.toLocaleString('pt-BR')}</strong>
               <span className="metric-amount">{money(amount)}</span>
             </span>
             <ChevronRight className="metric-arrow" aria-hidden="true" />
@@ -114,39 +109,41 @@ export function DashboardOverview({
 
       <section className="dashboard-insights">
         <Card className="content-card dashboard-chart-card"><CardContent>
-          <div className="dashboard-card-heading"><div><span>Carteira de clientes</span><h2>Distribuição por situação</h2></div><small>{clients.length} cliente(s) no total</small></div>
-          <ChartContainer config={chartConfig} className="dashboard-status-chart" initialDimension={{ width: 640, height: 270 }}>
+          <div className="dashboard-card-heading"><h2>Distribuição por situação</h2><small>{clients.length} no total</small></div>
+          {clients.length ? <ChartContainer config={chartConfig} className="dashboard-status-chart" initialDimension={{ width: 600, height: 235 }}>
             <BarChart accessibilityLayer data={chartData} layout="vertical" margin={{ left: 4, right: 16 }}>
-              <CartesianGrid horizontal={false} strokeDasharray="3 3" />
+              <CartesianGrid horizontal={false} stroke="var(--chart-grid)" />
               <YAxis dataKey="status" type="category" tickLine={false} axisLine={false} width={74} />
               <XAxis dataKey="total" type="number" allowDecimals={false} tickLine={false} axisLine={false} />
               <ChartTooltip cursor={false} content={<ChartTooltipContent />} />
               <Bar
                 dataKey="total"
                 name="Clientes"
-                radius={[0, 6, 6, 0]}
-                maxBarSize={24}
+                radius={[0, 2, 2, 0]}
+                maxBarSize={20}
+                isAnimationActive={false}
                 shape={(props: BarShapeProps) => <Rectangle {...props} fill={chartData[props.originalDataIndex]?.fill} />}
               />
             </BarChart>
-          </ChartContainer>
+          </ChartContainer> : <p className="dashboard-empty">Os indicadores aparecem ao cadastrar clientes.</p>}
         </CardContent></Card>
 
         <Card className="content-card dashboard-agenda-card"><CardContent>
-          <div className="dashboard-card-heading"><div><span>Prioridades</span><h2>Agenda de vencimentos</h2></div><Button size="sm" variant="outline" onClick={onOpenDue}>Ver todos</Button></div>
+          <div className="dashboard-card-heading"><h2>Agenda de vencimentos</h2><Button size="sm" variant="outline" onClick={onOpenDue}>Ver todos</Button></div>
           <div className="dashboard-agenda-list">
             {dueAgenda.length ? dueAgenda.map(client => <button type="button" onClick={onOpenDue} key={client.id}>
               <span className={`agenda-dot agenda-${statusOf(client).toLowerCase()}`} />
               <span><strong>{client.name}</strong><small>{statusOf(client)} · {displayDate(client.dueDate)}</small></span>
               <b>{money(client.cycleAmount ?? client.amount)}</b>
-            </button>) : <div className="dashboard-empty"><CheckCircle2 /><strong>Nenhuma pendência próxima</strong><span>Sua agenda está em dia.</span></div>}
+            </button>) : <div className="dashboard-empty"><CheckCircle2 aria-hidden="true" /><strong>Nenhuma pendência próxima</strong></div>}
           </div>
         </CardContent></Card>
       </section>
 
       <section className="dashboard-quick-bar" aria-label="Ações rápidas">
-        <div><span>Ações rápidas</span><strong>Continue de onde sua operação precisa.</strong></div>
-        <div><Button onClick={onNewClient}><Plus />Novo cliente</Button><Button variant="outline" onClick={onOpenDue}><CalendarDays />Vencimentos</Button><Button variant="outline" onClick={onOpenWhatsApp}><MessageCircle />Cobrar pelo WhatsApp</Button></div>
+        <strong>Ações rápidas</strong>
+        <Button variant="outline" onClick={onOpenDue}><CalendarDays />Vencimentos</Button>
+        <Button variant="outline" onClick={onOpenWhatsApp}><MessageCircle />Cobrar pelo WhatsApp</Button>
       </section>
     </>
   );

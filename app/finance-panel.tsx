@@ -1,18 +1,21 @@
 'use client';
 
-import { type SyntheticEvent, useCallback, useEffect, useState } from 'react';
+import { type SyntheticEvent, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDownCircle, ArrowUpCircle, BriefcaseBusiness, CheckCircle2, Clock3,
   Landmark, Pencil, Plus, RefreshCw, Scale, ShieldCheck, Trash2, TrendingUp, WalletCards,
 } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
+import { OperationalTable, compareTableText, type TableOrdering } from '@/components/operational-table';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
+import { ChartContainer, ChartLegend, ChartLegendContent, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { saoPauloDateKey } from '@/lib/business-date';
+import { financePercentChange, type FinanceComparison, type FinanceScope } from '@/lib/finance-comparison';
 
-type FinanceScope = 'day' | 'month' | 'year';
 type TransactionType = 'income' | 'expense' | 'investment';
 type TransactionStatus = 'realized' | 'planned';
 type Totals = Record<TransactionType, number>;
@@ -28,6 +31,7 @@ type Account = {
 };
 type FinanceData = {
   scope:FinanceScope; period:string; start:string; next:string;
+  comparison?:FinanceComparison|null;
   transactions:Transaction[]; clients:Client[];
   accounts:{receivable:Account[];payable:Account[]};
   summary:{
@@ -39,9 +43,26 @@ type FinanceData = {
 
 const money=(value:number)=>new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(value);
 const displayDate=(value:string)=>new Date(`${value}T12:00:00`).toLocaleDateString('pt-BR');
+const compactNumber = new Intl.NumberFormat('pt-BR', { notation: 'compact', maximumFractionDigits: 1 });
+const percent = new Intl.NumberFormat('pt-BR', { style: 'percent', maximumFractionDigits: 1, signDisplay: 'exceptZero' });
 const today=()=>saoPauloDateKey();
 const initialPeriod=(scope:FinanceScope)=>scope==='day'?today():scope==='year'?today().slice(0,4):today().slice(0,7);
 const typeLabel:Record<TransactionType,string>={income:'Receita',expense:'Despesa',investment:'Investimento'};
+const accountOrdering:TableOrdering<Account>[]=[
+  {key:'date',label:'Vencimento mais antigo',compare:(a,b)=>a.dueDate.localeCompare(b.dueDate)},
+  {key:'description',label:'Descrição (A–Z)',compare:(a,b)=>compareTableText(a.description,b.description)},
+  {key:'amount',label:'Maior valor',compare:(a,b)=>b.amount-a.amount},
+];
+const transactionDate=(item:Transaction)=>item.status==='realized'?(item.settledDate||item.transactionDate):item.transactionDate;
+const transactionOrdering:TableOrdering<Transaction>[]=[
+  {key:'recent',label:'Data mais recente',compare:(a,b)=>transactionDate(b).localeCompare(transactionDate(a))},
+  {key:'oldest',label:'Data mais antiga',compare:(a,b)=>transactionDate(a).localeCompare(transactionDate(b))},
+  {key:'amount',label:'Maior valor',compare:(a,b)=>b.amount-a.amount},
+];
+const comparisonChart = {
+  current: { label: 'Período selecionado', color: 'var(--chart-primary)' },
+  previous: { label: 'Período anterior', color: 'var(--indicator-benefit)' },
+} satisfies ChartConfig;
 const sourceLabel:Record<string,string>={
   client_initial_payment:'Primeira mensalidade lançada no cadastro',
   client_payment:'Gerado ao receber e renovar',
@@ -71,18 +92,58 @@ function PeriodInput({scope,period,onChange}:{scope:FinanceScope;period:string;o
   return <Input id="finance-period" type={scope==='day'?'date':'month'} value={period} onChange={event=>onChange(event.target.value)}/>;
 }
 
+function FinanceComparisonPanel({ comparison }: { comparison: FinanceComparison }) {
+  const rows = (Object.keys(typeLabel) as TransactionType[]).map(type => ({
+    category: typeLabel[type], current: comparison.current.totals[type], previous: comparison.previous.totals[type],
+  }));
+  const interval = ({ start, end }: FinanceComparison['current']) => start === end
+    ? displayDate(start) : `${displayDate(start)} a ${displayDate(end)}`;
+
+  return <Card className="content-card finance-comparison"><CardContent>
+    <h2>Movimentação realizada por período</h2>
+    <p>Selecionado {interval(comparison.current)}{comparison.partial ? ' (parcial)' : ''} · Anterior {interval(comparison.previous)}</p>
+    <ChartContainer config={comparisonChart} className="finance-comparison-chart" initialDimension={{width:600,height:240}}>
+      <BarChart accessibilityLayer data={rows} margin={{top:8,right:12,bottom:0,left:4}}>
+        <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
+        <XAxis dataKey="category" tickLine={false} axisLine={false} />
+        <YAxis tickLine={false} axisLine={false} width={66} tickFormatter={(value:number)=>`R$ ${compactNumber.format(value)}`} />
+        <ChartLegend content={<ChartLegendContent />} />
+        <ChartTooltip cursor={false} content={<ChartTooltipContent formatter={(value,name)=><>
+          <span>{name==='current'?'Selecionado':'Anterior'}</span><strong>{money(Number(value))}</strong>
+        </>}/>} />
+        <Bar dataKey="current" fill="var(--color-current)" maxBarSize={32} isAnimationActive={false} />
+        <Bar dataKey="previous" fill="var(--color-previous)" maxBarSize={32} isAnimationActive={false} />
+      </BarChart>
+    </ChartContainer>
+    <dl className="finance-comparison-values">
+      {rows.map(row=>{
+        const change=financePercentChange(row.current,row.previous);
+        return <div key={row.category}>
+          <dt>{row.category}</dt>
+          <dd><strong>{money(row.current)}</strong><span>Anterior {money(row.previous)}</span>
+            {change!==null&&<small>{change>0?'Aumento':change<0?'Redução':'Estável'} · {percent.format(change)}</small>}
+          </dd>
+        </div>;
+      })}
+    </dl>
+  </CardContent></Card>;
+}
+
 function AccountsTable({title,kind,rows,onSettle}:{title:string;kind:'receivable'|'payable';rows:Account[];onSettle:(row:Account)=>void}) {
   return <Card className="content-card finance-account-card"><CardContent>
     <div className="section-toolbar"><div><h2>{title}</h2><p>{rows.length} compromisso(s) no período ou em atraso</p></div></div>
-    <Table className="responsive-table"><TableHeader><TableRow><TableHead>Vencimento</TableHead><TableHead>Descrição</TableHead><TableHead>Valor</TableHead><TableHead>Situação</TableHead><TableHead>Ação</TableHead></TableRow></TableHeader><TableBody>
-      {rows.length?rows.map(row=><TableRow key={row.id}>
+    <OperationalTable rows={rows} ordering={accountOrdering} searchLabel={`Buscar em ${title.toLowerCase()}`}
+      searchText={row=>[row.description,row.clientName].join(' ')}>
+    {(visible, filtered)=><Table className="responsive-table" aria-label={title}><TableHeader><TableRow><TableHead>Vencimento</TableHead><TableHead>Descrição</TableHead><TableHead>Valor</TableHead><TableHead>Situação</TableHead><TableHead>Ação</TableHead></TableRow></TableHeader><TableBody>
+      {visible.length?visible.map(row=><TableRow key={row.id}>
         <TableCell data-label="Vencimento">{displayDate(row.dueDate)}</TableCell>
         <TableCell data-label="Descrição"><strong>{row.description}</strong>{row.clientName?<small>{row.clientName}</small>:null}</TableCell>
         <TableCell data-label="Valor"><strong className={`finance-value ${kind==='receivable'?'income':'expense'}`}>{money(row.amount)}</strong></TableCell>
         <TableCell data-label="Situação"><span className={`finance-account-status ${row.overdue?'overdue':'scheduled'}`}>{row.overdue?'Em atraso':'Programado'}</span></TableCell>
         <TableCell data-label="Ação">{row.transactionId?<Button size="sm" variant="outline" onClick={()=>onSettle(row)}><CheckCircle2/>Baixar</Button>:<small>Receba no cadastro do cliente</small>}</TableCell>
-      </TableRow>):<TableRow><TableCell colSpan={5} className="empty-cell">Nenhuma conta nesta visão.</TableCell></TableRow>}
-    </TableBody></Table>
+      </TableRow>):<TableRow><TableCell colSpan={5} className="empty-cell">{filtered?'Nenhuma conta encontrada.':'Nenhuma conta nesta visão.'}</TableCell></TableRow>}
+    </TableBody></Table>}
+    </OperationalTable>
   </CardContent></Card>;
 }
 
@@ -97,20 +158,26 @@ export default function FinancePanel({onNotice}:{onNotice:(message:string)=>void
   const [draftType,setDraftType]=useState<TransactionType>('expense');
   const [draftStatus,setDraftStatus]=useState<TransactionStatus>('realized');
   const [busy,setBusy]=useState(false);
+  const activeRequest=useRef<AbortController|null>(null);
 
   const load=useCallback(async()=>{
+    activeRequest.current?.abort();
+    const controller=new AbortController();
+    activeRequest.current=controller;
     setLoading(true);
     try {
-      const response=await fetch(`/api/finance?scope=${scope}&period=${encodeURIComponent(period)}`,{cache:'no-store'});
+      const response=await fetch(`/api/finance?scope=${scope}&period=${encodeURIComponent(period)}`,{cache:'no-store',signal:controller.signal});
       const result=await response.json() as FinanceData&{error?:string};
       if(!response.ok) throw new Error(result.error||'Não foi possível carregar o financeiro.');
-      setData(result);
-    } catch(error) { onNotice(error instanceof Error?error.message:'Não foi possível carregar o financeiro.'); }
-    finally { setLoading(false); }
+      if (!controller.signal.aborted) setData(result);
+    } catch(error) {
+      if (!controller.signal.aborted) onNotice(error instanceof Error?error.message:'Não foi possível carregar o financeiro.');
+    } finally { if (!controller.signal.aborted) setLoading(false); }
   },[scope,period,onNotice]);
-  // Fetching the selected period is the external synchronization performed by this effect.
-  // oxlint-disable-next-line react/react-compiler
-  useEffect(()=>{void load()},[load]);
+  useEffect(()=>{
+    const timer=window.setTimeout(()=>void load(),0);
+    return ()=>{window.clearTimeout(timer);activeRequest.current?.abort()};
+  },[load]);
 
   const changeScope=(nextScope:FinanceScope)=>{setScope(nextScope);setPeriod(initialPeriod(nextScope))};
   const startCreate=(type:TransactionType='expense',status:TransactionStatus='realized')=>{
@@ -162,19 +229,22 @@ export default function FinancePanel({onNotice}:{onNotice:(message:string)=>void
   return <>
     <div className="page-heading"><div className="page-icon"><Landmark/></div><h1>Financeiro da Empresa</h1><p>Caixa realizado, compromissos e planejamento reconciliados em uma só visão</p></div>
     <fieldset className="finance-scope-tabs"><legend className="sr-only">Periodicidade do indicador</legend>
-      {(['day','month','year'] as FinanceScope[]).map(item=><Button key={item} size="sm" variant={scope===item?'default':'outline'} onClick={()=>changeScope(item)}>{item==='day'?'Diário':item==='month'?'Mensal':'Anual'}</Button>)}
+      {(['day','month','year'] as FinanceScope[]).map(item=><Button key={item} size="sm" aria-pressed={scope===item} variant={scope===item?'default':'outline'} onClick={()=>changeScope(item)}>{item==='day'?'Diário':item==='month'?'Mensal':'Anual'}</Button>)}
     </fieldset>
     <div className="finance-toolbar">
       <label htmlFor="finance-period"><span>Período</span><PeriodInput scope={scope} period={period} onChange={setPeriod}/></label>
       <div><Button variant="outline" onClick={()=>void load()} disabled={loading}><RefreshCw className={loading?'spin':''}/>Atualizar</Button><Button variant="outline" onClick={()=>setReconcileOpen(true)}><Scale/>Conciliar saldo</Button><Button onClick={()=>startCreate()}><Plus/>Novo lançamento</Button></div>
     </div>
-    <section className="finance-metrics" aria-label={`Resumo financeiro de ${periodTitle(scope,period)}`}>
+    {loading&&<output className="module-loading">Carregando período financeiro…</output>}
+    {data.start&&<>
+    <section className="finance-metrics" aria-busy={loading} aria-label={`Resumo financeiro de ${periodTitle(data.scope,data.period)}`}>
       <Card className={`finance-metric balance ${data.summary.currentBalance<0?'negative':''}`}><CardContent><WalletCards/><span>Saldo disponível</span><strong>{money(data.summary.currentBalance)}</strong><small>Entradas realizadas menos saídas e investimentos realizados</small></CardContent></Card>
       <Card className="finance-metric income"><CardContent><ArrowUpCircle/><span>Entrou no período</span><strong>{money(data.summary.realized.income)}</strong><small>Somente receitas efetivamente recebidas</small></CardContent></Card>
       <Card className="finance-metric expense"><CardContent><ArrowDownCircle/><span>Saiu no período</span><strong>{money(data.summary.realized.expense)}</strong><small>Despesas efetivamente pagas</small></CardContent></Card>
       <Card className="finance-metric investment"><CardContent><BriefcaseBusiness/><span>Investido no período</span><strong>{money(data.summary.realized.investment)}</strong><small>Investimentos efetivamente pagos</small></CardContent></Card>
-      <Card className={`finance-metric balance ${realizedResult<0?'negative':''}`}><CardContent><TrendingUp/><span>Resultado do período</span><strong>{money(realizedResult)}</strong><small>Movimentação realizada em {periodTitle(scope,period)}</small></CardContent></Card>
+      <Card className={`finance-metric balance ${realizedResult<0?'negative':''}`}><CardContent><TrendingUp/><span>Resultado do período</span><strong>{money(realizedResult)}</strong><small>Movimentação realizada em {periodTitle(data.scope,data.period)}</small></CardContent></Card>
     </section>
+    {data.comparison&&<FinanceComparisonPanel comparison={data.comparison}/>}
     <section className="finance-planning" aria-label="Planejamento e compromissos">
       <Card><CardContent><Clock3/><span>A receber</span><strong>{money(data.summary.receivable)}</strong><small>Em atraso: {money(data.summary.overdueReceivable)}</small></CardContent></Card>
       <Card><CardContent><Clock3/><span>A pagar</span><strong>{money(data.summary.payable)}</strong><small>Em atraso: {money(data.summary.overduePayable)}</small></CardContent></Card>
@@ -187,20 +257,24 @@ export default function FinancePanel({onNotice}:{onNotice:(message:string)=>void
       <AccountsTable title="Contas a pagar" kind="payable" rows={data.accounts.payable} onSettle={item=>void settle(item)}/>
     </div>
     <Card className="content-card finance-table"><CardContent>
-      <div className="section-toolbar"><div><h2>Lançamentos de {periodTitle(scope,period)}</h2><p>{data.transactions.length} registro(s) no período</p></div></div>
-      <Table className="responsive-table"><TableHeader><TableRow><TableHead>Data</TableHead><TableHead>Situação</TableHead><TableHead>Tipo</TableHead><TableHead>Descrição</TableHead><TableHead>Categoria</TableHead><TableHead>Cliente</TableHead><TableHead>Valor</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>
-        {data.transactions.length?data.transactions.map(item=><TableRow key={item.id}>
-          <TableCell data-label="Data">{displayDate(item.status==='realized'?(item.settledDate||item.transactionDate):item.transactionDate)}</TableCell>
+      <div className="section-toolbar"><div><h2>Lançamentos de {periodTitle(data.scope,data.period)}</h2><p>{data.transactions.length} registro(s) no período</p></div></div>
+      <OperationalTable key={data.period} rows={data.transactions} ordering={transactionOrdering}
+        searchLabel="Buscar lançamento" searchText={row=>[row.description,row.category,row.clientName].join(' ')}>
+      {(visible, filtered)=><Table className="responsive-table" aria-label="Lançamentos do período"><TableHeader><TableRow><TableHead>Data</TableHead><TableHead>Situação</TableHead><TableHead>Tipo</TableHead><TableHead>Descrição</TableHead><TableHead>Categoria</TableHead><TableHead>Cliente</TableHead><TableHead>Valor</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>
+        {visible.length?visible.map(item=><TableRow key={item.id}>
+          <TableCell data-label="Data">{displayDate(transactionDate(item))}</TableCell>
           <TableCell data-label="Situação"><span className={`finance-transaction-status ${item.status}`}>{item.status==='realized'?'Realizado':item.status==='planned'?'Planejado':'Cancelado'}</span></TableCell>
           <TableCell data-label="Tipo"><span className={`finance-type ${item.type}`}>{typeLabel[item.type]}</span></TableCell>
           <TableCell data-label="Descrição"><strong>{item.description}</strong><small>{sourceLabel[item.source]||`Lançado por ${item.createdByName||'usuário removido'}`}</small></TableCell>
           <TableCell data-label="Categoria">{item.category}</TableCell><TableCell data-label="Cliente">{item.clientName||'—'}</TableCell>
           <TableCell data-label="Valor"><strong className={`finance-value ${item.type}`}>{item.type==='income'?'+':'−'} {money(item.amount)}</strong></TableCell>
           <TableCell data-label="Ações">{item.immutable ? <span className="text-muted-foreground">Em histórico</span> : <div className="row-actions">{item.status==='planned'?<Button size="icon-sm" variant="outline" aria-label={`Baixar ${item.description}`} onClick={()=>void settle(item)}><CheckCircle2/></Button>:null}<Button size="icon-sm" variant="outline" aria-label={`Editar ${item.description}`} onClick={()=>startEdit(item)}><Pencil/></Button><Button size="icon-sm" variant="destructive" aria-label={`Excluir ${item.description}`} onClick={()=>void remove(item)}><Trash2/></Button></div>}</TableCell>
-        </TableRow>):<TableRow><TableCell colSpan={8} className="empty-cell">{loading?'Carregando lançamentos...':'Nenhum lançamento neste período.'}</TableCell></TableRow>}
-      </TableBody></Table>
+        </TableRow>):<TableRow><TableCell colSpan={8} className="empty-cell">{filtered?'Nenhum lançamento encontrado.':'Nenhum lançamento neste período.'}</TableCell></TableRow>}
+      </TableBody></Table>}
+      </OperationalTable>
     </CardContent></Card>
     <p className="security-note finance-security"><ShieldCheck/>O saldo considera apenas valores realizados. Valores planejados aparecem na projeção até serem baixados. Todas as alterações ficam separadas por empresa e são auditadas.</p>
+    </>}
 
     <Dialog open={open} onOpenChange={value=>{setOpen(value);if(!value)setEditing(null)}}><DialogContent className="customer-dialog"><DialogHeader><DialogTitle>{editing?'Editar lançamento':'Novo lançamento'}</DialogTitle><DialogDescription>Registre o que já movimentou a conta ou programe um compromisso futuro.</DialogDescription></DialogHeader>
       <form key={editing?.id??`new-${draftType}-${draftStatus}`} className="stack-form" onSubmit={save}>

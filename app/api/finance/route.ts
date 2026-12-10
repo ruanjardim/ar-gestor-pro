@@ -6,6 +6,7 @@ import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '@/lib/bus
 import { chargeAllowed, currentCoverage, cycleCharge, isSubscriptionCharge } from '@/lib/subscription-billing';
 import { cancelledChargeAction, loadClientBilling, loadOrganizationBilling, subscriptionErrorResponse } from '@/lib/subscription-service';
 import { SubscriptionError } from '@/lib/subscription-planning';
+import { financeComparisonWindows, type FinanceComparison, type FinanceScope } from '@/lib/finance-comparison';
 
 export const dynamic = 'force-dynamic';
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -14,7 +15,6 @@ const monthPattern = /^\d{4}-(0[1-9]|1[0-2])$/;
 const yearPattern = /^\d{4}$/;
 const textValue = (value: unknown) => typeof value === 'string' ? value : '';
 
-type FinanceScope = 'day' | 'month' | 'year';
 type TransactionStatus = 'realized' | 'planned';
 type TransactionType = 'income' | 'expense' | 'investment';
 
@@ -142,6 +142,19 @@ export async function GET(request: Request) {
     const ledgerTotals = sumByType(realizedAll);
     const realizedTotals = sumByType(realizedPeriod);
     const plannedTotals = sumByType(plannedPeriod);
+    const windows = financeComparisonWindows(bounds, today);
+    let comparison: FinanceComparison | null = null;
+    if (windows) {
+      const previous = realizedAll.filter(row => isInPeriod(row.settledDate || row.transactionDate, windows.previousStart, windows.previousEnd));
+      const current = realizedPeriod.filter(row => (row.settledDate || row.transactionDate) < windows.currentEnd);
+      if (previous.length && current.length) {
+        comparison = {
+          current: { start: bounds.start, end: addDaysToDateKey(windows.currentEnd, -1), totals: sumByType(current) },
+          previous: { start: windows.previousStart, end: addDaysToDateKey(windows.previousEnd, -1), totals: sumByType(previous) },
+          partial: windows.partial,
+        };
+      }
+    }
     const plannedIncome = transactionRows.filter(row => row.status === 'planned' && row.type === 'income' && !coveredCharges.has(row.id));
     const plannedClientDueKeys = new Set(plannedIncome.filter(row => row.clientId).map(row => `${row.clientId}:${row.transactionDate}`));
     const clientReceivables = clientRows
@@ -195,6 +208,7 @@ export async function GET(request: Request) {
       transactions,
       clients: clientRows.map(({ billingStatus: _billingStatus, billingEndsAt: _billingEndsAt, ...client }) => client),
       accounts: { receivable: scopedReceivables, payable: scopedPayables },
+      comparison,
       summary: {
         ledger: ledgerTotals,
         realized: realizedTotals,

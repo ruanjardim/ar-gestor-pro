@@ -3,14 +3,15 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createECDH, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile, readdir } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as proxyRequest } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
-import { addDaysToDateKey, saoPauloDateKey } from '../lib/business-date.ts';
+import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '../lib/business-date.ts';
 
 const dbUrl = process.env.AR_GESTOR_PUSH_TEST_DB_URL;
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -25,26 +26,146 @@ function subscription(name) {
     keys: { p256dh: key.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') } };
 }
 
-async function checkDashboard(origin, cookie) {
+async function serveBrowserOverHttps(origin) {
+  const key = process.env.AR_GESTOR_PUSH_TLS_KEY;
+  const cert = process.env.AR_GESTOR_PUSH_TLS_CERT;
+  assert.ok(key && cert, 'Forneça chave e certificado descartáveis para os testes no Chrome.');
+  const proxy = createHttpsServer({ key: await readFile(key), cert: await readFile(cert) }, (request, response) => {
+    const target = new URL(origin);
+    const upstream = proxyRequest({ hostname: target.hostname, port: target.port, path: request.url,
+      method: request.method, headers: { ...request.headers, 'x-forwarded-host': request.headers.host, 'x-forwarded-proto': 'https' },
+    }, result => { response.writeHead(result.statusCode ?? 502, result.headers); result.pipe(response); });
+    upstream.on('error', () => response.destroy());
+    request.pipe(upstream);
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  return { proxy, origin: `https://127.0.0.1:${proxy.address().port}` };
+}
+
+async function verifyThemeContrast(page) {
+  const pairs = await page.evaluate(() => {
+    const style = getComputedStyle(document.documentElement);
+    const pairsToCheck = [
+      ['--primary-foreground', '--primary'], ['--foreground', '--background'],
+      ['--muted-foreground', '--card'], ['--link', '--card'],
+      ['--success', '--success-surface'], ['--destructive', '--danger-surface'], ['--warning', '--warning-surface'],
+    ];
+    return pairsToCheck.map(pair => pair.map(token => style.getPropertyValue(token).trim()));
+  });
+  const luminance = (hex) => {
+    const rgb = hex.length === 4 ? hex.slice(1).replace(/./g, '$&$&') : hex.slice(1);
+    const channels = rgb.match(/../g).map(channel => parseInt(channel, 16) / 255)
+      .map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
+    return .2126 * channels[0] + .7152 * channels[1] + .0722 * channels[2];
+  };
+  for (const [label, surface] of pairs) {
+    const [a, b] = [luminance(label), luminance(surface)].sort((left, right) => right - left);
+    assert.ok((a + .05) / (b + .05) >= 4.5, `Contraste insuficiente entre ${label} e ${surface}`);
+  }
+}
+
+async function capturePage(page, filename) {
+  const dir = process.env.AR_GESTOR_PUSH_SCREENSHOTS;
+  if (dir) await page.screenshot({ path: join(dir, filename), fullPage: true, animations: 'disabled' });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+    `Página com rolagem horizontal: ${new URL(page.url()).pathname}`);
+}
+
+async function checkEnterpriseDesktop(chromium, executablePath, origin, password) {
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, locale: 'pt-BR', ignoreHTTPSErrors: true,
+      colorScheme: 'light', reducedMotion: 'reduce' });
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    await page.goto(origin);
+    await page.getByRole('heading', { name: 'Gestão de clientes, cobranças e financeiro.' }).waitFor();
+    await page.keyboard.press('Tab');
+    assert.equal(await page.locator(':focus').innerText(), 'Ir para o conteúdo');
+    await verifyThemeContrast(page);
+    await capturePage(page, 'landing-light.png');
+    await page.getByRole('link', { name: 'Acessar plataforma' }).click();
+    await page.getByText(`Versão ${version}`, { exact: true }).waitFor();
+    await capturePage(page, 'login-light.png');
+    await page.getByLabel('E-mail', { exact: true }).fill('push-11@example.test');
+    await page.getByLabel('Senha', { exact: true }).fill(password);
+    const [loginResponse] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/auth' && response.request().method() === 'POST', { timeout: 7000 }),
+      page.getByRole('button', { name: 'Entrar', exact: true }).click(),
+    ]);
+    assert.equal(loginResponse.status(), 200, JSON.stringify(await loginResponse.json()));
+    try {
+      await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor({ timeout: 7000 });
+    } catch (error) {
+      await capturePage(page, 'auth-diagnostico.png');
+      const cookieNames = (await page.context().cookies()).map(item => item.name).join(', ');
+      throw new Error(`Login concluído, mas o dashboard não abriu. Caminho ${new URL(page.url()).pathname} · Cookies ${cookieNames} · ${pageErrors.join(' | ')}`, { cause: error });
+    }
+    await capturePage(page, 'dashboard-light.png');
+
+    await page.getByRole('button', { name: 'Recolher navegação' }).click();
+    await page.getByRole('button', { name: 'Abrir navegação' }).click();
+    await page.getByRole('button', { name: 'Meus Clientes', exact: true }).click();
+    await page.getByLabel('Buscar cliente por nome ou telefone').fill('QA 101');
+    await page.getByRole('row').filter({ hasText: 'Cliente QA 101' }).waitFor();
+    assert.equal(await page.getByText('Cliente QA 102', { exact: true }).count(), 0);
+    await page.getByLabel('Ordenar por').selectOption('due');
+    await capturePage(page, 'clientes-light.png');
+    await page.getByRole('button', { name: 'Cadastrar Cliente', exact: true }).click();
+    await page.getByRole('heading', { name: 'Cadastrar cliente' }).waitFor();
+    await capturePage(page, 'cadastro-light.png');
+
+    await page.getByRole('button', { name: 'Financeiro', exact: true }).click();
+    await page.getByRole('heading', { name: 'Movimentação realizada por período' }).waitFor();
+    await page.getByText(/Aumento.*25%/).waitFor();
+    await capturePage(page, 'financeiro-light.png');
+    await page.getByRole('button', { name: 'Sobre o sistema', exact: true }).click();
+    await page.getByRole('heading', { name: 'Histórico de atualizações' }).waitFor();
+    await page.getByText(version, { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Ativar tema escuro' }).click();
+    await verifyThemeContrast(page);
+    await capturePage(page, 'sobre-dark.png');
+    await page.reload();
+    await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor();
+    assert.ok(await page.locator('html').evaluate(root => root.classList.contains('theme-dark')));
+    await capturePage(page, 'dashboard-dark.png');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await capturePage(page, 'dashboard-mobile.png');
+    await page.getByRole('button', { name: 'Abrir navegação' }).click();
+    await page.getByRole('button', { name: 'Financeiro', exact: true }).click();
+    await page.getByRole('heading', { name: 'Movimentação realizada por período' }).waitFor();
+    await capturePage(page, 'financeiro-mobile.png');
+  } finally { await browser.close(); }
+}
+
+async function checkDashboard(apiOrigin, cookie, password) {
   const modules = process.env.AR_GESTOR_PUSH_BROWSER_MODULES;
   const executablePath = process.env.AR_GESTOR_PUSH_CHROME;
   if (!modules || !executablePath) return;
   const require = createRequire(import.meta.url);
   const { chromium } = require(join(modules, 'playwright'));
-  const context = await chromium.launchPersistentContext('', { executablePath, headless: true,
-    viewport: { width: 390, height: 844 }, isMobile: true });
+  const { proxy, origin } = await serveBrowserOverHttps(apiOrigin);
+  let context;
   try {
+    await checkEnterpriseDesktop(chromium, executablePath, origin, password);
+    context = await chromium.launchPersistentContext('', { executablePath, headless: true,
+      viewport: { width: 390, height: 844 }, isMobile: true, ignoreHTTPSErrors: true });
     const page = context.pages()[0] ?? await context.newPage();
     const pending = '/dashboard?cobrancas=pendentes';
     await page.goto(origin + pending);
     await page.waitForURL(url => url.pathname === '/login' && url.searchParams.get('next') === pending);
-    await context.addCookies([{ name: 'ar_session', value: cookie.slice('ar_session='.length), url: origin, httpOnly: true }]);
+    await page.getByRole('heading', { name: 'Entrar no AR Gestor Pro' }).waitFor();
+    await capturePage(page, 'login-mobile.png');
+    await context.addCookies([{ name: 'ar_session', value: cookie.slice('ar_session='.length), url: origin, httpOnly: true, secure: true }]);
     await page.goto(origin + pending);
     await page.getByRole('heading', { name: 'Cobranças pendentes' }).waitFor();
     const row = page.getByRole('row').filter({ hasText: 'Cliente QA 101' });
     await row.waitFor();
     assert.match(await row.innerText(), /2 dias em atraso/);
     assert.equal(await page.getByText('Cliente QA 104', { exact: true }).count(), 0);
+    await capturePage(page, 'cobrancas-mobile.png');
     await row.getByRole('button', { name: 'WhatsApp', exact: true }).click();
     const editor = page.getByRole('dialog', { name: 'Preparar cobrança pelo WhatsApp' });
     await editor.getByRole('textbox', { name: 'Mensagem' }).fill('Mensagem de QA & edição');
@@ -58,13 +179,18 @@ async function checkDashboard(origin, cookie) {
     await central.getByText('Histórico', { exact: true }).waitFor();
     const box = await central.boundingBox();
     assert.ok(box && box.x >= 0 && box.x + box.width <= 391 && box.y >= 0 && box.y + box.height <= 845, JSON.stringify(box));
+    await capturePage(page, 'notificacoes-mobile.png');
     await page.getByRole('button', { name: 'Cobranças pendentes', exact: true }).click();
     await page.getByRole('heading', { name: 'Cobranças pendentes' }).waitFor();
-  } finally { await context.close(); }
+  } finally {
+    await context?.close();
+    proxy.closeAllConnections();
+    await new Promise(resolve => proxy.close(resolve));
+  }
 }
 
 void test('central com MySQL descartável, Web Push, proteção por empresa e WhatsApp manual', {
-  skip: !dbUrl && 'Configure um servidor MySQL local descartável pelo AR_GESTOR_PUSH_TEST_DB_URL.', timeout: 120_000,
+  skip: !dbUrl && 'Configure um servidor MySQL local descartável pelo AR_GESTOR_PUSH_TEST_DB_URL.', timeout: 150_000,
 }, async () => {
   const url = new URL(dbUrl);
   assert.equal(url.protocol, 'mysql:');
@@ -125,6 +251,13 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
       await conn.execute('INSERT INTO organizations (id,name,slug,created_at) VALUES (?,?,?,?)', [id, `QA ${id}`, `push-${id}`, stamp]);
       await conn.execute("INSERT INTO users (id,organization_id,name,email,password_hash,role,created_at) VALUES (?,?,?,?,?,'master',?)",
         [id, id, `QA ${id}`, `push-${id}@example.test`, hash, stamp]);
+    }
+    await conn.execute('UPDATE users SET finance_access=1 WHERE id=11');
+    for (const [date, amount] of [[today, 125], [addMonthsToDateKey(today, -1, 1), 100]]) {
+      await conn.execute(
+        "INSERT INTO financial_transactions (organization_id,created_by,type,category,description,amount,transaction_date,status,created_at) VALUES (11,11,'income','QA','Receita de teste',?,?,'realized',?)",
+        [amount,date,stamp],
+      );
     }
     for (const [id, org, offset, amount] of [[101, 11, -2, 49.90], [102, 11, 0, 25], [103, 11, 1, 30], [104, 11, -1, 90], [105, 11, 30, 90], [201, 12, -8, 210]]) {
       await conn.execute('INSERT INTO clients (id,organization_id,name,phone,observation,due_date,amount) VALUES (?,?,?,?,?,?,?)',
@@ -187,7 +320,7 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     assert.equal(JSON.stringify(notification).includes('Cliente QA'), false);
     assert.equal((await read(other)).body.unread, 0);
     assert.equal((await read(empty)).body.notifications.length, 0);
-    await checkDashboard(origin, owner);
+    await checkDashboard(origin, owner, password);
     await action(other, { action: 'read', id: notification.id });
     assert.equal((await read(owner)).body.unread, 1);
     await action(owner, { action: 'readAll' });

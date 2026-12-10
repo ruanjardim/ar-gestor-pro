@@ -1,4 +1,7 @@
 import type { NextConfig } from 'next';
+import { readReleaseInfo } from './scripts/release-info.mjs';
+
+const release = readReleaseInfo();
 
 const securityHeaders = [
   { key: 'Cache-Control', value: 'no-store' },
@@ -9,6 +12,8 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  deploymentId: release.build,
+  env: { NEXT_PUBLIC_AR_RELEASE: JSON.stringify(release) },
   outputFileTracingIncludes: {
     '/api/automation/billing-push': ['./scripts/run-billing-push.mjs'],
   },

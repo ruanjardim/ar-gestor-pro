@@ -1,3 +1,4 @@
+import { requestText } from '@/lib/request-text';
 import { and, desc, eq } from 'drizzle-orm';
 import { getDb } from '@/db';
 import { auditLogs, sessions, users } from '@/db/schema';
@@ -30,13 +31,13 @@ export async function POST(request: Request) {
     ensureSameOrigin(request);
     const master = await requireMaster(request);
     const body = await request.json() as Record<string, unknown>;
-    const action = String(body.action ?? '');
+    const action = requestText(body.action);
     const db = getDb();
 
     if (action === 'createUser') {
-      const name = String(body.name ?? '').trim();
-      const email = String(body.email ?? '').trim().toLowerCase();
-      const password = String(body.password ?? '');
+      const name = requestText(body.name).trim();
+      const email = requestText(body.email).trim().toLowerCase();
+      const password = requestText(body.password);
       const role = body.role === 'master' ? 'master' : 'member';
       if (name.length < 2 || !email.includes('@') || password.length < 10) {
         return json({ error: 'Informe nome, e-mail válido e uma senha de pelo menos 10 caracteres.' }, 400);
@@ -85,7 +86,7 @@ export async function POST(request: Request) {
       await writeAudit(master, 'set_finance_access', 'user', id, financeAccess ? 'liberado' : 'removido');
     } else if (action === 'resetPassword') {
       const id = Number(body.id);
-      const password = String(body.password ?? '');
+      const password = requestText(body.password);
       if (!Number.isInteger(id) || password.length < 10) return json({ error: 'Use uma senha de pelo menos 10 caracteres.' }, 400);
       const [target] = await db.select({ id: users.id }).from(users)
         .where(and(eq(users.id, id), eq(users.organizationId, master.organizationId))).limit(1);

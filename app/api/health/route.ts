@@ -1,5 +1,6 @@
 import { ensureBillingPushSchema, ensureClientDevicesSchema, ensureClientPhonesSchema, ensureCustomerDuplicateSchema, ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema } from '@/db';
 import { billingVapidDetails } from '@/lib/billing-push-transport';
+import { release } from '@/lib/release';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,6 +17,9 @@ export async function GET() {
   return Response.json({
     status: ready ? 'ok' : 'degraded',
     release: 'flexible-subscription-billing',
+    version: release.version,
+    build: release.build,
+    publishedOn: release.publishedOn,
     checks: {
       clientDevices: clientDevicesReady,
       clientPhones: clientPhonesReady,

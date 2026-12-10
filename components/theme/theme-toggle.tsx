@@ -19,7 +19,7 @@ export function ThemeToggle() {
       onClick={toggleTheme}
     >
       {theme === 'dark' ? <Sun /> : <Moon />}
-      <span>{nextLabel}</span>
+      <span className="theme-toggle-label">{theme === 'dark' ? 'Tema claro' : 'Tema escuro'}</span>
     </Button>
   );
 }

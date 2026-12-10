@@ -1,15 +1,13 @@
 'use client';
 
-import { type ReactNode, type SyntheticEvent, useEffect, useState } from 'react';
+import { type ReactNode, type SyntheticEvent, useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { billingPendingPath } from '@/lib/billing-alerts';
 import Link from 'next/link';
 import {
-  BarChart3,
   Check,
   Eye,
   EyeOff,
-  KeyRound,
   LoaderCircle,
   LockKeyhole,
   ShieldCheck,
@@ -18,6 +16,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { BrandLockup, BrandMark } from '@/components/brand-mark';
+import { VersionLabel } from '@/components/release-info';
 import GestorApp, { clientRegistrationPath, type CurrentUser } from './gestor-app';
 
 type AuthMode = 'login' | 'app';
@@ -81,7 +80,7 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
     }
   };
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     await fetch('/api/auth', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -90,10 +89,10 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
     setUser(null);
     router.replace('/login');
     router.refresh();
-  };
+  }, [router]);
 
   if ((mode === 'app' && (loading || (!user && !error))) || (mode === 'login' && user)) {
-    return <main className="auth-loading"><BrandMark /><LoaderCircle className="spin" /><p>Preparando seu ambiente...</p></main>;
+    return <main className="auth-loading"><BrandMark /><LoaderCircle className="spin" aria-hidden="true" /><output>Preparando seu ambiente…</output></main>;
   }
 
   if (mode === 'app' && user) return <><GestorApp currentUser={user} onLogout={logout} />{children}</>;
@@ -105,37 +104,34 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
   return (
     <main className="auth-page">
       <section className="auth-story" aria-label="Apresentação do AR Gestor Pro">
-        <Link className="auth-brand" href="/"><BrandLockup subtitle="Gestão empresarial" /></Link>
+        <Link className="auth-brand" href="/"><BrandLockup subtitle="Enterprise Edition" /></Link>
         <div className="auth-story-copy">
-          <span className="auth-kicker"><ShieldCheck /> Ambiente seguro e individual</span>
-          <h1>Sua operação começa com uma visão mais clara.</h1>
-          <p>Acesse clientes, vencimentos, cobranças e indicadores no ambiente privado da sua empresa.</p>
+          <p className="auth-story-title">Ambiente da sua empresa</p>
+          <p>Clientes, cobranças e financeiro em um só lugar.</p>
           <ul>
-            <li><Check /> Dados separados por organização</li>
-            <li><Check /> Acesso controlado por perfil</li>
-            <li><Check /> Experiência responsiva e profissional</li>
+            <li><ShieldCheck aria-hidden="true" /> Acesso individual por perfil</li>
+            <li><Check aria-hidden="true" /> Dados separados por organização</li>
           </ul>
         </div>
-        <div className="auth-insight-card">
-          <span><BarChart3 /></span><div><strong>Decisões com contexto</strong><small>Indicadores reais da sua operação, sem alterar suas regras.</small></div>
-        </div>
+        <small className="auth-studio">Desenvolvido por AR Dev Studio</small>
       </section>
 
       <section className="auth-form-side">
         <div className="auth-theme"><ThemeToggle /></div>
         <div className="auth-form-card">
-          <Link className="auth-brand auth-brand-mobile" href="/"><BrandLockup /></Link>
-          <span className="auth-lock"><LockKeyhole /></span>
-          <h2>Bem-vindo de volta</h2>
-          <p>Entre com a sua conta individual para continuar.</p>
+          <Link className="auth-brand auth-brand-mobile" href="/"><BrandLockup subtitle="Enterprise Edition" /></Link>
+          <h1>Entrar no AR Gestor Pro</h1>
+          <p>Use a conta fornecida pela sua empresa.</p>
           <form className="auth-form" onSubmit={login}>
             <label htmlFor="login-email"><span>E-mail</span><Input id="login-email" name="email" type="email" inputMode="email" autoComplete="username" required placeholder="voce@empresa.com" /></label>
-            <label htmlFor="login-password"><span>Senha</span><span className="auth-password"><Input id="login-password" name="password" type={showPassword ? 'text' : 'password'} autoComplete="current-password" required placeholder="Digite sua senha" /><button type="button" aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'} title={showPassword ? 'Ocultar senha' : 'Mostrar senha'} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff /> : <Eye />}</button></span></label>
+            <div className="auth-field">
+              <label htmlFor="login-password">Senha</label>
+              <span className="auth-password"><Input id="login-password" name="password" type={showPassword ? 'text' : 'password'} autoComplete="current-password" required placeholder="Digite sua senha" /><button type="button" aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'} title={showPassword ? 'Ocultar senha' : 'Mostrar senha'} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff /> : <Eye />}</button></span>
+            </div>
             {error && <p className="login-error" role="alert">{error}</p>}
-            <Button className="auth-submit" type="submit" disabled={submitting}>{submitting ? <LoaderCircle className="spin" /> : <KeyRound />}{submitting ? 'Entrando...' : 'Entrar com segurança'}</Button>
+            <Button className="auth-submit" type="submit" disabled={submitting}>{submitting && <LoaderCircle className="spin" aria-hidden="true" />}{submitting ? 'Entrando…' : 'Entrar'}</Button>
           </form>
-          <small className="auth-help">O acesso é liberado por um administrador da sua empresa.</small>
-          <Link className="auth-home-link" href="/">Voltar para o site institucional</Link>
+          <footer className="auth-form-footer"><Link className="auth-home-link" href="/">Voltar ao site</Link><VersionLabel /></footer>
         </div>
       </section>
     </main>
