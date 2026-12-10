@@ -1,300 +1,441 @@
 'use client';
 
-import { type SyntheticEvent, useCallback, useEffect, useRef, useState } from 'react';
-import {
-  ArrowDownCircle, ArrowUpCircle, BriefcaseBusiness, CheckCircle2, Clock3,
-  Landmark, Pencil, Plus, RefreshCw, Scale, ShieldCheck, Trash2, TrendingUp, WalletCards,
-} from 'lucide-react';
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
-import { OperationalTable, compareTableText, type TableOrdering } from '@/components/operational-table';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeftRight, ChevronRight, Download, Landmark, Plus, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
-import { ChartContainer, ChartLegend, ChartLegendContent, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { saoPauloDateKey } from '@/lib/business-date';
-import { financePercentChange, type FinanceComparison, type FinanceScope } from '@/lib/finance-comparison';
+import { OperationalTable, compareTableText } from '@/components/operational-table';
+import { AccountOptions, FinanceDialog, type FinanceEditor } from '@/components/finance/finance-dialog';
+import { BusinessIntelligence, FinanceChart, FinanceComparisonChart } from '@/components/finance/finance-charts';
+import {
+  centsMoney, dateLabel, displayType, downloadFinanceCsv, EmptyFinance, FinanceCard, FinanceField, lineExport,
+  monthLabel, MovementsTable, percentLabel, titleExport, TitlesTable, TitleStatus,
+} from '@/components/finance/finance-ui';
+import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
+import {
+  accountsBalances, cashProjection, executiveFinance, financeCategory, financeFilters, financePeriod, preparedFinance,
+  type PreparedFinance,
+} from '@/lib/finance-analytics';
+import {
+  accountOf, cashDate, financeSections, financeSources, financialResult, generalAccount, inWindow, isFinancialType,
+  isReceivable, ledgerCents, type ClassificationKind, type FinanceAccount, type FinanceEntry, type FinanceLine, type FinanceRegime,
+  type FinanceSection, type FinanceSnapshot, type FinanceTitle,
+} from '@/lib/enterprise-finance';
+import type { FinanceScope } from '@/lib/finance-comparison';
 
-type TransactionType = 'income' | 'expense' | 'investment';
-type TransactionStatus = 'realized' | 'planned';
-type Totals = Record<TransactionType, number>;
-type Client = { id:number; name:string; amount:number; dueDate:string };
-type Transaction = {
-  id:number; clientId:number|null; clientName:string|null; createdByName:string|null;
-  type:TransactionType; category:string; description:string; amount:number;
-  transactionDate:string; status:TransactionStatus|'cancelled'; settledDate:string|null; source:string; createdAt:string; immutable:boolean;
-};
-type Account = {
-  id:string; transactionId?:number; source:string; type?:TransactionType; clientId?:number|null;
-  clientName?:string|null; description:string; dueDate:string; amount:number; overdue:boolean;
-};
-type FinanceData = {
-  scope:FinanceScope; period:string; start:string; next:string;
-  comparison?:FinanceComparison|null;
-  transactions:Transaction[]; clients:Client[];
-  accounts:{receivable:Account[];payable:Account[]};
-  summary:{
-    ledger:Totals; realized:Totals; planned:Totals;
-    currentBalance:number; receivable:number; payable:number; projectedBalance:number;
-    overdueReceivable:number; overduePayable:number;
-  };
+type Section = FinanceSection | 'bi';
+type Detail = { entry: FinanceEntry; title?: FinanceTitle };
+type ModelProps = { data: FinanceSnapshot; model: PreparedFinance; accounts: FinanceAccount[] };
+const sectionHeading = (section: Section) => section === 'bi' ? 'Inteligência de Negócios' : financeSections[section];
+const initialPeriod = (scope: FinanceScope, today: string) => scope === 'day' ? today : today.slice(0, scope === 'month' ? 7 : 4);
+const actionLabels: Record<string, string> = {
+  schedule: 'Cadastro de título', revise: 'Edição do título', postMovement: 'Registro da movimentação',
+  settle: 'Baixa', cancel: 'Cancelamento', reverse: 'Estorno', transfer: 'Transferência',
+  reconcile: 'Conciliação', attach: 'Comprovante anexado', reclassify: 'Reclassificação',
+  adjustBalance: 'Ajuste de saldo', account: 'Cadastro de conta',
 };
 
-const money=(value:number)=>new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(value);
-const displayDate=(value:string)=>new Date(`${value}T12:00:00`).toLocaleDateString('pt-BR');
-const compactNumber = new Intl.NumberFormat('pt-BR', { notation: 'compact', maximumFractionDigits: 1 });
-const percent = new Intl.NumberFormat('pt-BR', { style: 'percent', maximumFractionDigits: 1, signDisplay: 'exceptZero' });
-const today=()=>saoPauloDateKey();
-const initialPeriod=(scope:FinanceScope)=>scope==='day'?today():scope==='year'?today().slice(0,4):today().slice(0,7);
-const typeLabel:Record<TransactionType,string>={income:'Receita',expense:'Despesa',investment:'Investimento'};
-const accountOrdering:TableOrdering<Account>[]=[
-  {key:'date',label:'Vencimento mais antigo',compare:(a,b)=>a.dueDate.localeCompare(b.dueDate)},
-  {key:'description',label:'Descrição (A–Z)',compare:(a,b)=>compareTableText(a.description,b.description)},
-  {key:'amount',label:'Maior valor',compare:(a,b)=>b.amount-a.amount},
-];
-const transactionDate=(item:Transaction)=>item.status==='realized'?(item.settledDate||item.transactionDate):item.transactionDate;
-const transactionOrdering:TableOrdering<Transaction>[]=[
-  {key:'recent',label:'Data mais recente',compare:(a,b)=>transactionDate(b).localeCompare(transactionDate(a))},
-  {key:'oldest',label:'Data mais antiga',compare:(a,b)=>transactionDate(a).localeCompare(transactionDate(b))},
-  {key:'amount',label:'Maior valor',compare:(a,b)=>b.amount-a.amount},
-];
-const comparisonChart = {
-  current: { label: 'Período selecionado', color: 'var(--chart-primary)' },
-  previous: { label: 'Período anterior', color: 'var(--indicator-benefit)' },
-} satisfies ChartConfig;
-const sourceLabel:Record<string,string>={
-  client_initial_payment:'Primeira mensalidade lançada no cadastro',
-  client_payment:'Gerado ao receber e renovar',
-  subscription_advance:'Pagamento antecipado de assinatura',
-  balance_adjustment:'Ajuste auditado de conciliação',
-  manual:'Lançamento manual',
-};
-const categories:Record<TransactionType,string[]>={
-  income:['Mensalidade de cliente','Venda','Serviço avulso','Outras receitas'],
-  expense:['Hospedagem e sistemas','Marketing','Impostos e taxas','Prestadores','Escritório','Transporte','Outras despesas'],
-  investment:['Equipamentos','Desenvolvimento','Capacitação','Marketing de crescimento','Outros investimentos'],
-};
-const blankTotals=():Totals=>({income:0,expense:0,investment:0});
-const emptyData=(scope:FinanceScope,period:string):FinanceData=>({
-  scope,period,start:'',next:'',transactions:[],clients:[],accounts:{receivable:[],payable:[]},
-  summary:{ledger:blankTotals(),realized:blankTotals(),planned:blankTotals(),currentBalance:0,receivable:0,payable:0,projectedBalance:0,overdueReceivable:0,overduePayable:0},
-});
-
-function periodTitle(scope:FinanceScope,period:string) {
-  if(scope==='day') return displayDate(period);
-  if(scope==='year') return `ano de ${period}`;
-  return new Date(`${period}-02T12:00:00`).toLocaleDateString('pt-BR',{month:'long',year:'numeric'});
+function LedgerDetail({ data, model, detail, onClose, edit, onOpen }: {
+  data: FinanceSnapshot; model: PreparedFinance; detail: Detail;
+  onClose: () => void; edit: (value: FinanceEditor) => void; onOpen: (entry: FinanceEntry) => void;
+}) {
+  const { entry, title } = detail;
+  const related = data.entries.filter(item => item.details?.obligationId === entry.id || item.details?.reversesId === entry.id);
+  const relatedIds = new Set([entry.id, ...related.map(item => item.id)]);
+  const operationIds = new Set([entry.details?.operationId, ...related.map(item => item.details?.operationId)]);
+  const history = data.history.filter(item => operationIds.has(item.id) || (item.target && relatedIds.has(item.target)));
+  const files = data.receipts.filter(item => item.transactionId === entry.id);
+  const account = [generalAccount, ...data.accounts].find(item => item.id === accountOf(entry));
+  const reversed = related.some(item => item.details?.reversesId === entry.id);
+  const canReverse = !entry.protected && !reversed && !title && !entry.details?.reversesId && entry.source !== financeSources.adjustment;
+  const attributes = [
+    ['Valor registrado', centsMoney(ledgerCents(entry.amount))],
+    ['Natureza', displayType(entry.type)],
+    ['Categoria', financeCategory(entry, model.names)],
+    ['Centro de custo', model.names.get(entry.details?.costCenterId ?? 0) ?? '—'],
+    ['Fornecedor', model.names.get(entry.details?.supplierId ?? 0) ?? '—'],
+    ['Emissão', dateLabel(entry.details?.issueDate)],
+    ['Competência', dateLabel(entry.details?.competenceDate)],
+    [title ? 'Vencimento' : 'Data efetiva', dateLabel(cashDate(entry))],
+    [title ? 'Saldo em aberto' : 'Conta de caixa', title ? centsMoney(title.openCents) : account?.name ?? '—'],
+    ['Registrado por', entry.createdByName ?? '—'],
+  ];
+  if (entry.details?.obligationId) attributes.push(
+    ['Principal aplicado', centsMoney(entry.details.principalCents)], ['Juros', centsMoney(entry.details.interestCents)],
+    ['Multa', centsMoney(entry.details.penaltyCents)], ['Desconto', centsMoney(entry.details.discountCents)],
+  );
+  if (entry.details?.reconciledOn) attributes.push(
+    ['Conciliado em', dateLabel(entry.details.reconciledOn)], ['Referência do extrato', entry.details.reconciliationReference ?? '—'],
+  );
+  return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+    <DialogContent className="app-dialog enterprise-finance-dialog">
+      <DialogHeader><DialogTitle>{entry.description}</DialogTitle><DialogDescription>Registro #{entry.id}</DialogDescription></DialogHeader>
+      {title && <TitleStatus row={title}/>}
+      {reversed && !title && <p className="finance-muted">Movimentação estornada. Veja o lançamento de estorno no histórico.</p>}
+      <dl className="finance-detail-grid">{attributes.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+      <div className="enterprise-finance-actions">
+        {title && title.openCents > 0 && !entry.protected && <>
+          <Button onClick={() => edit({ mode: 'settle', title })}>Registrar baixa</Button>
+          {title.openCents === title.cents && <>
+            {!related.length && <Button variant="outline" onClick={() => edit({ mode: 'revise', entry })}>Editar título</Button>}
+            <Button variant="outline" onClick={() => edit({ mode: 'cancel', title })}>Cancelar título</Button>
+          </>}
+        </>}
+        {!title && <Button variant="outline" onClick={() => edit({ mode: 'reconcile', entry })}>
+          {entry.details?.reconciledOn ? 'Reabrir conciliação' : 'Conciliar'}
+        </Button>}
+        {canReverse && <Button variant="outline" onClick={() => edit({ mode: 'reverse', entry })}>Estornar</Button>}
+        {isFinancialType(entry.type) && entry.source !== financeSources.adjustment && !entry.details?.obligationId && !entry.details?.reversesId
+          && <Button variant="outline" onClick={() => edit({ mode: 'reclassify', entry })}>Editar classificação</Button>}
+        <Button variant="outline" onClick={() => edit({ mode: 'attach', entry })}>Anexar comprovante</Button>
+      </div>
+      <section>
+        <h3>Comprovantes</h3>
+        {files.length ? <ul className="finance-history">{files.map(file => <li key={file.id}>
+          <a href={'/api/finance/enterprise?receipt=' + file.id}>{file.name}</a>
+        </li>)}</ul> : <p className="finance-muted">Nenhum comprovante anexado.</p>}
+      </section>
+      <section>
+        <h3>Histórico de operações</h3>
+        {related.length > 0 && <ul className="finance-history">{related.map(item => <li key={item.id}>
+          <Button size="sm" variant="ghost" onClick={() => onOpen(item)}>
+            {dateLabel(cashDate(item))} · {item.details?.reversesId ? 'Estorno' : 'Baixa'} · {centsMoney(ledgerCents(item.amount))}
+          </Button>
+        </li>)}</ul>}
+        {history.length ? <ul className="finance-history">{history.map(item => <li key={item.id}>
+          <strong>{actionLabels[item.action] ?? item.action}</strong>
+          <span>{' · ' + new Date(item.at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}{item.actor ? ' · ' + item.actor : ''}</span>
+          {item.detail && <small>{item.detail}</small>}
+        </li>)}</ul> : <p className="finance-muted">Nenhum evento adicional registrado para este item.</p>}
+      </section>
+    </DialogContent>
+  </Dialog>;
 }
 
-function PeriodInput({scope,period,onChange}:{scope:FinanceScope;period:string;onChange:(value:string)=>void}) {
-  if(scope==='year') return <Input id="finance-period" type="number" min="2000" max="2100" value={period} onChange={event=>onChange(event.target.value)}/>;
-  return <Input id="finance-period" type={scope==='day'?'date':'month'} value={period} onChange={event=>onChange(event.target.value)}/>;
-}
-
-function FinanceComparisonPanel({ comparison }: { comparison: FinanceComparison }) {
-  const rows = (Object.keys(typeLabel) as TransactionType[]).map(type => ({
-    category: typeLabel[type], current: comparison.current.totals[type], previous: comparison.previous.totals[type],
-  }));
-  const interval = ({ start, end }: FinanceComparison['current']) => start === end
-    ? displayDate(start) : `${displayDate(start)} a ${displayDate(end)}`;
-
-  return <Card className="content-card finance-comparison"><CardContent>
-    <h2>Movimentação realizada por período</h2>
-    <p>Selecionado {interval(comparison.current)}{comparison.partial ? ' (parcial)' : ''} · Anterior {interval(comparison.previous)}</p>
-    <ChartContainer config={comparisonChart} className="finance-comparison-chart" initialDimension={{width:600,height:240}}>
-      <BarChart accessibilityLayer data={rows} margin={{top:8,right:12,bottom:0,left:4}}>
-        <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
-        <XAxis dataKey="category" tickLine={false} axisLine={false} />
-        <YAxis tickLine={false} axisLine={false} width={66} tickFormatter={(value:number)=>`R$ ${compactNumber.format(value)}`} />
-        <ChartLegend content={<ChartLegendContent />} />
-        <ChartTooltip cursor={false} content={<ChartTooltipContent formatter={(value,name)=><>
-          <span>{name==='current'?'Selecionado':'Anterior'}</span><strong>{money(Number(value))}</strong>
-        </>}/>} />
-        <Bar dataKey="current" fill="var(--color-current)" maxBarSize={32} isAnimationActive={false} />
-        <Bar dataKey="previous" fill="var(--color-previous)" maxBarSize={32} isAnimationActive={false} />
-      </BarChart>
-    </ChartContainer>
-    <dl className="finance-comparison-values">
-      {rows.map(row=>{
-        const change=financePercentChange(row.current,row.previous);
-        return <div key={row.category}>
-          <dt>{row.category}</dt>
-          <dd><strong>{money(row.current)}</strong><span>Anterior {money(row.previous)}</span>
-            {change!==null&&<small>{change>0?'Aumento':change<0?'Redução':'Estável'} · {percent.format(change)}</small>}
-          </dd>
-        </div>;
-      })}
-    </dl>
-  </CardContent></Card>;
-}
-
-function AccountsTable({title,kind,rows,onSettle}:{title:string;kind:'receivable'|'payable';rows:Account[];onSettle:(row:Account)=>void}) {
-  return <Card className="content-card finance-account-card"><CardContent>
-    <div className="section-toolbar"><div><h2>{title}</h2><p>{rows.length} compromisso(s) no período ou em atraso</p></div></div>
-    <OperationalTable rows={rows} ordering={accountOrdering} searchLabel={`Buscar em ${title.toLowerCase()}`}
-      searchText={row=>[row.description,row.clientName].join(' ')}>
-    {(visible, filtered)=><Table className="responsive-table" aria-label={title}><TableHeader><TableRow><TableHead>Vencimento</TableHead><TableHead>Descrição</TableHead><TableHead>Valor</TableHead><TableHead>Situação</TableHead><TableHead>Ação</TableHead></TableRow></TableHeader><TableBody>
-      {visible.length?visible.map(row=><TableRow key={row.id}>
-        <TableCell data-label="Vencimento">{displayDate(row.dueDate)}</TableCell>
-        <TableCell data-label="Descrição"><strong>{row.description}</strong>{row.clientName?<small>{row.clientName}</small>:null}</TableCell>
-        <TableCell data-label="Valor"><strong className={`finance-value ${kind==='receivable'?'income':'expense'}`}>{money(row.amount)}</strong></TableCell>
-        <TableCell data-label="Situação"><span className={`finance-account-status ${row.overdue?'overdue':'scheduled'}`}>{row.overdue?'Em atraso':'Programado'}</span></TableCell>
-        <TableCell data-label="Ação">{row.transactionId?<Button size="sm" variant="outline" onClick={()=>onSettle(row)}><CheckCircle2/>Baixar</Button>:<small>Receba no cadastro do cliente</small>}</TableCell>
-      </TableRow>):<TableRow><TableCell colSpan={5} className="empty-cell">{filtered?'Nenhuma conta encontrada.':'Nenhuma conta nesta visão.'}</TableCell></TableRow>}
-    </TableBody></Table>}
-    </OperationalTable>
-  </CardContent></Card>;
-}
-
-export default function FinancePanel({onNotice}:{onNotice:(message:string)=>void}) {
-  const [scope,setScope]=useState<FinanceScope>('month');
-  const [period,setPeriod]=useState(()=>initialPeriod('month'));
-  const [data,setData]=useState<FinanceData>(()=>emptyData('month',initialPeriod('month')));
-  const [loading,setLoading]=useState(true);
-  const [open,setOpen]=useState(false);
-  const [reconcileOpen,setReconcileOpen]=useState(false);
-  const [editing,setEditing]=useState<Transaction|null>(null);
-  const [draftType,setDraftType]=useState<TransactionType>('expense');
-  const [draftStatus,setDraftStatus]=useState<TransactionStatus>('realized');
-  const [busy,setBusy]=useState(false);
-  const activeRequest=useRef<AbortController|null>(null);
-
-  const load=useCallback(async()=>{
-    activeRequest.current?.abort();
-    const controller=new AbortController();
-    activeRequest.current=controller;
-    setLoading(true);
-    try {
-      const response=await fetch(`/api/finance?scope=${scope}&period=${encodeURIComponent(period)}`,{cache:'no-store',signal:controller.signal});
-      const result=await response.json() as FinanceData&{error?:string};
-      if(!response.ok) throw new Error(result.error||'Não foi possível carregar o financeiro.');
-      if (!controller.signal.aborted) setData(result);
-    } catch(error) {
-      if (!controller.signal.aborted) onNotice(error instanceof Error?error.message:'Não foi possível carregar o financeiro.');
-    } finally { if (!controller.signal.aborted) setLoading(false); }
-  },[scope,period,onNotice]);
-  useEffect(()=>{
-    const timer=window.setTimeout(()=>void load(),0);
-    return ()=>{window.clearTimeout(timer);activeRequest.current?.abort()};
-  },[load]);
-
-  const changeScope=(nextScope:FinanceScope)=>{setScope(nextScope);setPeriod(initialPeriod(nextScope))};
-  const startCreate=(type:TransactionType='expense',status:TransactionStatus='realized')=>{
-    setEditing(null);setDraftType(type);setDraftStatus(status);setOpen(true);
-  };
-  const startEdit=(item:Transaction)=>{
-    if(item.immutable||item.status==='cancelled')return;
-    setEditing(item);setDraftType(item.type);setDraftStatus(item.status);setOpen(true);
-  };
-  const post=async(body:Record<string,unknown>)=>{
-    const response=await fetch('/api/finance',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-    const result=await response.json() as {error?:string};
-    if(!response.ok) throw new Error(result.error||'Não foi possível concluir a operação financeira.');
-  };
-  const save=async(event:SyntheticEvent<HTMLFormElement>)=>{
-    event.preventDefault();setBusy(true);
-    const form=new FormData(event.currentTarget);
-    try {
-      await post({
-        action:editing?'updateTransaction':'createTransaction',id:editing?.id,type:draftType,status:draftStatus,
-        category:form.get('category'),description:form.get('description'),amount:form.get('amount'),
-        transactionDate:form.get('transactionDate'),clientId:draftType==='income'?form.get('clientId'):null,
-      });
-      setOpen(false);setEditing(null);await load();onNotice(editing?'Lançamento atualizado.':'Lançamento registrado.');
-    } catch(error) { onNotice(error instanceof Error?error.message:'Não foi possível salvar o lançamento.'); }
-    finally { setBusy(false); }
-  };
-  const settle=async(item:Transaction|Account)=>{
-    const transactionId='transactionId' in item?item.transactionId:item.id;
-    if(!transactionId||!confirm(`Confirmar a baixa de “${item.description}” em ${displayDate(today())}?`)) return;
-    try { await post({action:'settleTransaction',id:transactionId,settledDate:today()});await load();onNotice('Lançamento baixado e incluído no saldo realizado.'); }
-    catch(error){onNotice(error instanceof Error?error.message:'Não foi possível baixar o lançamento.');}
-  };
-  const remove=async(item:Transaction)=>{
-    if(!confirm(`Excluir o lançamento “${item.description}”? A exclusão ficará registrada na auditoria.`))return;
-    try {await post({action:'deleteTransaction',id:item.id});await load();onNotice('Lançamento excluído.');}
-    catch(error){onNotice(error instanceof Error?error.message:'Não foi possível excluir.');}
-  };
-  const reconcile=async(event:SyntheticEvent<HTMLFormElement>)=>{
-    event.preventDefault();setBusy(true);const form=new FormData(event.currentTarget);
-    try {
-      await post({action:'reconcileBalance',targetBalance:form.get('targetBalance'),transactionDate:form.get('transactionDate')});
-      setReconcileOpen(false);await load();onNotice('Saldo conciliado. Se havia diferença, o ajuste ficou registrado na auditoria.');
-    } catch(error){onNotice(error instanceof Error?error.message:'Não foi possível conciliar o saldo.');}
-    finally{setBusy(false)}
-  };
-  const realizedResult=data.summary.realized.income-data.summary.realized.expense-data.summary.realized.investment;
-
+function Executive({ data, model, accounts, bounds, onTitle, onLine }: ModelProps & {
+  bounds: ReturnType<typeof financePeriod>; onTitle: (title: FinanceTitle) => void; onLine: (line: FinanceLine) => void;
+}) {
+  const report = executiveFinance(model, bounds, data.today);
+  const [active, setActive] = useState('');
+  const drilldown = useRef<HTMLHeadingElement>(null);
+  const amount = (rows: FinanceTitle[]) => rows.reduce((sum, row) => sum + row.openCents, 0);
+  const overdueReceivables = report.receivables.filter(row => row.overdue);
+  const receivable = amount(report.receivables);
+  const metrics: Array<{
+    id: string; label: string; value: string; caption: string; tone: string; titles?: FinanceTitle[]; lines?: FinanceLine[];
+  }> = [
+    { id: 'balance', label: 'Saldo disponível', value: centsMoney(report.balance), caption: 'Todas as contas até hoje', tone: 'brand', lines: report.realized },
+    { id: 'income', label: 'Receitas realizadas', value: centsMoney(report.result.income), caption: 'No período', tone: 'success', lines: report.selected.filter(line => line.type === 'income') },
+    { id: 'expense', label: 'Despesas realizadas', value: centsMoney(report.result.cost + report.result.expense), caption: 'Custos e despesas do período', tone: 'danger', lines: report.selected.filter(line => line.type === 'expense' || line.type === 'cost') },
+    { id: 'result', label: 'Resultado do período', value: centsMoney(report.result.result), caption: 'Resultado operacional', tone: report.result.result < 0 ? 'danger' : 'success',
+      lines: report.selected.filter(line => ['income', 'cost', 'expense'].includes(line.type)) },
+    { id: 'payable', label: 'Contas a pagar', value: centsMoney(amount(report.payables)), caption: 'Saldo em aberto', tone: 'neutral', titles: report.payables },
+    { id: 'receivable', label: 'Contas a receber', value: centsMoney(receivable), caption: 'Saldo em aberto', tone: 'brand', titles: report.receivables },
+    { id: 'overdue', label: 'Valores vencidos', value: centsMoney(amount(report.overdue)), caption: 'A pagar e a receber', tone: 'danger', titles: report.overdue },
+    { id: 'delinquency', label: 'Inadimplência', value: receivable ? percentLabel(amount(overdueReceivables) / receivable) : '—',
+      caption: 'Vencidos sobre o total a receber', tone: 'warning', titles: overdueReceivables },
+    { id: 'projected', label: 'Saldo projetado', value: bounds.next > data.today ? centsMoney(report.projectedValue) : '—',
+      caption: 'Até ' + dateLabel(addDaysToDateKey(bounds.next, -1)), tone: 'brand', titles: report.projected,
+      lines: bounds.next > data.today ? report.realized : undefined },
+    { id: 'margin', label: 'Margem operacional', value: report.result.margin === null ? '—' : percentLabel(report.result.margin),
+      caption: 'Resultado sobre receitas realizadas', tone: 'neutral', lines: report.selected.filter(line => ['income', 'cost', 'expense'].includes(line.type)) },
+  ];
+  const selected = metrics.find(metric => metric.id === active);
+  const comparison = report.comparison;
   return <>
-    <div className="page-heading"><div className="page-icon"><Landmark/></div><h1>Financeiro da Empresa</h1><p>Caixa realizado, compromissos e planejamento reconciliados em uma só visão</p></div>
-    <fieldset className="finance-scope-tabs"><legend className="sr-only">Periodicidade do indicador</legend>
-      {(['day','month','year'] as FinanceScope[]).map(item=><Button key={item} size="sm" aria-pressed={scope===item} variant={scope===item?'default':'outline'} onClick={()=>changeScope(item)}>{item==='day'?'Diário':item==='month'?'Mensal':'Anual'}</Button>)}
-    </fieldset>
-    <div className="finance-toolbar">
-      <label htmlFor="finance-period"><span>Período</span><PeriodInput scope={scope} period={period} onChange={setPeriod}/></label>
-      <div><Button variant="outline" onClick={()=>void load()} disabled={loading}><RefreshCw className={loading?'spin':''}/>Atualizar</Button><Button variant="outline" onClick={()=>setReconcileOpen(true)}><Scale/>Conciliar saldo</Button><Button onClick={()=>startCreate()}><Plus/>Novo lançamento</Button></div>
-    </div>
-    {loading&&<output className="module-loading">Carregando período financeiro…</output>}
-    {data.start&&<>
-    <section className="finance-metrics" aria-busy={loading} aria-label={`Resumo financeiro de ${periodTitle(data.scope,data.period)}`}>
-      <Card className={`finance-metric balance ${data.summary.currentBalance<0?'negative':''}`}><CardContent><WalletCards/><span>Saldo disponível</span><strong>{money(data.summary.currentBalance)}</strong><small>Entradas realizadas menos saídas e investimentos realizados</small></CardContent></Card>
-      <Card className="finance-metric income"><CardContent><ArrowUpCircle/><span>Entrou no período</span><strong>{money(data.summary.realized.income)}</strong><small>Somente receitas efetivamente recebidas</small></CardContent></Card>
-      <Card className="finance-metric expense"><CardContent><ArrowDownCircle/><span>Saiu no período</span><strong>{money(data.summary.realized.expense)}</strong><small>Despesas efetivamente pagas</small></CardContent></Card>
-      <Card className="finance-metric investment"><CardContent><BriefcaseBusiness/><span>Investido no período</span><strong>{money(data.summary.realized.investment)}</strong><small>Investimentos efetivamente pagos</small></CardContent></Card>
-      <Card className={`finance-metric balance ${realizedResult<0?'negative':''}`}><CardContent><TrendingUp/><span>Resultado do período</span><strong>{money(realizedResult)}</strong><small>Movimentação realizada em {periodTitle(data.scope,data.period)}</small></CardContent></Card>
-    </section>
-    {data.comparison&&<FinanceComparisonPanel comparison={data.comparison}/>}
-    <section className="finance-planning" aria-label="Planejamento e compromissos">
-      <Card><CardContent><Clock3/><span>A receber</span><strong>{money(data.summary.receivable)}</strong><small>Em atraso: {money(data.summary.overdueReceivable)}</small></CardContent></Card>
-      <Card><CardContent><Clock3/><span>A pagar</span><strong>{money(data.summary.payable)}</strong><small>Em atraso: {money(data.summary.overduePayable)}</small></CardContent></Card>
-      <Card><CardContent><TrendingUp/><span>Saldo projetado</span><strong>{money(data.summary.projectedBalance)}</strong><small>Saldo disponível + recebíveis − pagamentos</small></CardContent></Card>
-      <Card><CardContent><WalletCards/><span>Planejado no período</span><strong>{money(data.summary.planned.income-data.summary.planned.expense-data.summary.planned.investment)}</strong><small>Receitas {money(data.summary.planned.income)} · Saídas {money(data.summary.planned.expense+data.summary.planned.investment)}</small></CardContent></Card>
-    </section>
-    <div className="finance-actions"><Button variant="outline" onClick={()=>startCreate('income')}><ArrowUpCircle/>Lançar receita</Button><Button variant="outline" onClick={()=>startCreate('expense')}><ArrowDownCircle/>Lançar despesa</Button><Button variant="outline" onClick={()=>startCreate('investment')}><BriefcaseBusiness/>Lançar investimento</Button><Button variant="outline" onClick={()=>startCreate('expense','planned')}><Clock3/>Programar pagamento</Button></div>
-    <div className="finance-accounts-grid">
-      <AccountsTable title="Contas a receber" kind="receivable" rows={data.accounts.receivable} onSettle={item=>void settle(item)}/>
-      <AccountsTable title="Contas a pagar" kind="payable" rows={data.accounts.payable} onSettle={item=>void settle(item)}/>
-    </div>
-    <Card className="content-card finance-table"><CardContent>
-      <div className="section-toolbar"><div><h2>Lançamentos de {periodTitle(data.scope,data.period)}</h2><p>{data.transactions.length} registro(s) no período</p></div></div>
-      <OperationalTable key={data.period} rows={data.transactions} ordering={transactionOrdering}
-        searchLabel="Buscar lançamento" searchText={row=>[row.description,row.category,row.clientName].join(' ')}>
-      {(visible, filtered)=><Table className="responsive-table" aria-label="Lançamentos do período"><TableHeader><TableRow><TableHead>Data</TableHead><TableHead>Situação</TableHead><TableHead>Tipo</TableHead><TableHead>Descrição</TableHead><TableHead>Categoria</TableHead><TableHead>Cliente</TableHead><TableHead>Valor</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>
-        {visible.length?visible.map(item=><TableRow key={item.id}>
-          <TableCell data-label="Data">{displayDate(transactionDate(item))}</TableCell>
-          <TableCell data-label="Situação"><span className={`finance-transaction-status ${item.status}`}>{item.status==='realized'?'Realizado':item.status==='planned'?'Planejado':'Cancelado'}</span></TableCell>
-          <TableCell data-label="Tipo"><span className={`finance-type ${item.type}`}>{typeLabel[item.type]}</span></TableCell>
-          <TableCell data-label="Descrição"><strong>{item.description}</strong><small>{sourceLabel[item.source]||`Lançado por ${item.createdByName||'usuário removido'}`}</small></TableCell>
-          <TableCell data-label="Categoria">{item.category}</TableCell><TableCell data-label="Cliente">{item.clientName||'—'}</TableCell>
-          <TableCell data-label="Valor"><strong className={`finance-value ${item.type}`}>{item.type==='income'?'+':'−'} {money(item.amount)}</strong></TableCell>
-          <TableCell data-label="Ações">{item.immutable ? <span className="text-muted-foreground">Em histórico</span> : <div className="row-actions">{item.status==='planned'?<Button size="icon-sm" variant="outline" aria-label={`Baixar ${item.description}`} onClick={()=>void settle(item)}><CheckCircle2/></Button>:null}<Button size="icon-sm" variant="outline" aria-label={`Editar ${item.description}`} onClick={()=>startEdit(item)}><Pencil/></Button><Button size="icon-sm" variant="destructive" aria-label={`Excluir ${item.description}`} onClick={()=>void remove(item)}><Trash2/></Button></div>}</TableCell>
-        </TableRow>):<TableRow><TableCell colSpan={8} className="empty-cell">{filtered?'Nenhum lançamento encontrado.':'Nenhum lançamento neste período.'}</TableCell></TableRow>}
-      </TableBody></Table>}
-      </OperationalTable>
-    </CardContent></Card>
-    <p className="security-note finance-security"><ShieldCheck/>O saldo considera apenas valores realizados. Valores planejados aparecem na projeção até serem baixados. Todas as alterações ficam separadas por empresa e são auditadas.</p>
-    </>}
-
-    <Dialog open={open} onOpenChange={value=>{setOpen(value);if(!value)setEditing(null)}}><DialogContent className="customer-dialog"><DialogHeader><DialogTitle>{editing?'Editar lançamento':'Novo lançamento'}</DialogTitle><DialogDescription>Registre o que já movimentou a conta ou programe um compromisso futuro.</DialogDescription></DialogHeader>
-      <form key={editing?.id??`new-${draftType}-${draftStatus}`} className="stack-form" onSubmit={save}>
-        <label className="field-label" htmlFor="finance-status"><span>Situação</span><select id="finance-status" value={draftStatus} onChange={event=>setDraftStatus(event.target.value as TransactionStatus)}><option value="realized">Realizado — já entrou ou saiu da conta</option><option value="planned">Planejado — ainda será recebido ou pago</option></select></label>
-        <label className="field-label" htmlFor="finance-type"><span>Tipo</span><select id="finance-type" value={draftType} onChange={event=>setDraftType(event.target.value as TransactionType)}><option value="income">Receita</option><option value="expense">Despesa</option><option value="investment">Investimento</option></select></label>
-        {draftType==='income'?<label className="field-label" htmlFor="finance-client"><span>Cliente relacionado (opcional)</span><select id="finance-client" name="clientId" defaultValue={editing?.clientId??''}><option value="">Receita sem cliente específico</option>{data.clients.map(client=><option key={client.id} value={client.id}>{client.name} — {money(client.amount)}</option>)}</select></label>:null}
-        <label className="field-label" htmlFor="finance-category"><span>Categoria</span><Input id="finance-category" name="category" list={`finance-categories-${draftType}`} required defaultValue={editing?.category??categories[draftType][0]}/><datalist id={`finance-categories-${draftType}`}>{categories[draftType].map(category=><option key={category} value={category}>{category}</option>)}</datalist></label>
-        <label className="field-label" htmlFor="finance-description"><span>Descrição</span><Input id="finance-description" name="description" required maxLength={300} placeholder="Ex.: Hospedagem do sistema" defaultValue={editing?.description??''}/></label>
-        <label className="field-label" htmlFor="finance-amount"><span>Valor (R$)</span><Input id="finance-amount" name="amount" type="number" min="0.01" step="0.01" required defaultValue={editing?.amount??''}/></label>
-        <label className="field-label" htmlFor="finance-date"><span>{draftStatus==='planned'?'Data de vencimento':'Data da movimentação'}</span><Input id="finance-date" name="transactionDate" type="date" required defaultValue={editing?.transactionDate??today()}/></label>
-        <Button type="submit" disabled={busy}><Plus/>{busy?'Salvando...':editing?'Salvar alterações':'Registrar lançamento'}</Button>
-      </form>
-    </DialogContent></Dialog>
-    <Dialog open={reconcileOpen} onOpenChange={setReconcileOpen}><DialogContent className="customer-dialog"><DialogHeader><DialogTitle>Conciliar saldo disponível</DialogTitle><DialogDescription>Informe quanto existe realmente na conta. Se houver diferença, o sistema criará um ajuste identificado e auditado.</DialogDescription></DialogHeader>
-      <form className="stack-form" onSubmit={reconcile}>
-        <div className="reconcile-current"><span>Saldo calculado atualmente</span><strong>{money(data.summary.currentBalance)}</strong></div>
-        <label className="field-label" htmlFor="reconcile-balance"><span>Saldo real da conta (R$)</span><Input id="reconcile-balance" name="targetBalance" type="number" step="0.01" required defaultValue={data.summary.currentBalance.toFixed(2)}/></label>
-        <label className="field-label" htmlFor="reconcile-date"><span>Data da conciliação</span><Input id="reconcile-date" name="transactionDate" type="date" required defaultValue={today()}/></label>
-        <Button type="submit" disabled={busy}><Scale/>{busy?'Conciliando...':'Conciliar e registrar diferença'}</Button>
-      </form>
-    </DialogContent></Dialog>
+    <div className="enterprise-finance-indicators">{metrics.map(metric => <button key={metric.id} type="button"
+      className={'enterprise-finance-indicator finance-tone-' + metric.tone} aria-pressed={active === metric.id}
+      aria-controls="finance-indicator-details" onClick={() => {
+        setActive(metric.id);
+        requestAnimationFrame(() => drilldown.current?.focus());
+      }}>
+      <span>{metric.label}</span><strong>{metric.value}</strong><small>{metric.caption}</small><ChevronRight aria-hidden="true"/>
+    </button>)}</div>
+    {selected && <section id="finance-indicator-details" className="finance-indicator-details">
+      <h2 ref={drilldown} tabIndex={-1}>{selected.label} · lançamentos</h2>
+      {selected.titles && <FinanceCard title={selected.id === 'projected' ? 'Títulos previstos até o fim do período' : 'Títulos'}>
+        <TitlesTable rows={selected.titles} names={model.names} onOpen={onTitle}/>
+      </FinanceCard>}
+      {selected.lines && <FinanceCard title={selected.id === 'projected' ? 'Movimentações do saldo disponível' : 'Movimentações'}>
+        <MovementsTable rows={selected.lines} accounts={accounts} names={model.names} onOpen={onLine}/>
+      </FinanceCard>}
+    </section>}
+    {comparison ? <FinanceComparisonChart current={comparison.current} previous={comparison.previous}
+      description={'Selecionado ' + dateLabel(comparison.currentStart) + ' a ' + dateLabel(addDaysToDateKey(comparison.currentEnd, -1))
+        + (comparison.partial ? ' (parcial)' : '') + ' · Anterior ' + dateLabel(comparison.previousStart) + ' a ' + dateLabel(addDaysToDateKey(comparison.previousEnd, -1))}/>
+      : <FinanceCard title="Movimentação realizada por período"><EmptyFinance>A comparação aparece quando há lançamentos nos dois períodos equivalentes.</EmptyFinance></FinanceCard>}
   </>;
+}
+
+function ClassificationFilters({ data, category, center, setCategory, setCenter }: {
+  data: FinanceSnapshot; category: string; center: string; setCategory: (value: string) => void; setCenter: (value: string) => void;
+}) {
+  const legacy = [...new Set(data.entries.filter(row => !row.details?.categoryId).map(row => row.category))];
+  if (data.subscriptionDues.length && !legacy.includes('Mensalidade de cliente')) legacy.push('Mensalidade de cliente');
+  return <>
+    <FinanceField label="Categoria"><select value={category} onChange={event => setCategory(event.target.value)}>
+      <option value="">Todas</option>
+      {data.classifications.filter(row => row.kind === 'category').map(row => <option key={row.id} value={'id:' + row.id}>{row.name}</option>)}
+      {legacy.sort(compareTableText).map(name => <option key={name} value={'label:' + name}>{name}</option>)}
+    </select></FinanceField>
+    <FinanceField label="Centro de custo"><select value={center} onChange={event => setCenter(event.target.value)}>
+      <option value="">Todos</option>{data.classifications.filter(row => row.kind === 'cost_center').map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+    </select></FinanceField>
+  </>;
+}
+
+function TitlesSection({ data, model, payable, onOpen }: ModelProps & { payable: boolean; onOpen: (row: FinanceTitle) => void }) {
+  const [status, setStatus] = useState('open');
+  const [from, setFrom] = useState('');
+  const [until, setUntil] = useState('');
+  const [category, setCategory] = useState('');
+  const [center, setCenter] = useState('');
+  const matches = financeFilters(data, category, center);
+  const rows = model.titles.filter(row => isReceivable(row) !== payable && matches(row.entry)
+    && (!from || row.dueDate >= from) && (!until || row.dueDate <= until)
+    && (status === 'all' || (status === 'open' ? row.openCents > 0 : status === 'overdue' ? row.overdue : row.status === status)));
+  return <FinanceCard title={payable ? 'Obrigações e pagamentos' : 'Recebíveis e mensalidades'}>
+    <div className="enterprise-finance-filters">
+      <FinanceField label="Situação"><select value={status} onChange={event => setStatus(event.target.value)}>
+        <option value="open">Em aberto</option><option value="all">Todas</option><option value="pending">Pendentes</option>
+        <option value="partial">Parciais</option><option value="overdue">Vencidos</option><option value="settled">Liquidados</option><option value="cancelled">Cancelados</option>
+      </select></FinanceField>
+      <FinanceField label={payable ? 'Vencimento a partir de' : 'Data a partir de'}><Input type="date" value={from} onChange={event => setFrom(event.target.value)}/></FinanceField>
+      <FinanceField label={payable ? 'Vencimento até' : 'Data até'}><Input type="date" value={until} min={from || undefined} onChange={event => setUntil(event.target.value)}/></FinanceField>
+      <ClassificationFilters data={data} category={category} center={center} setCategory={setCategory} setCenter={setCenter}/>
+    </div>
+    <TitlesTable rows={rows} names={model.names} onOpen={onOpen}/>
+  </FinanceCard>;
+}
+
+function MovementsSection({ data, model, accounts, bounds, reconciliation, onOpen }: ModelProps & {
+  bounds: ReturnType<typeof financePeriod>; reconciliation: boolean; onOpen: (row: FinanceLine) => void;
+}) {
+  const [account, setAccount] = useState('');
+  const [status, setStatus] = useState(reconciliation ? 'pending' : 'all');
+  const rows = model.cash.filter(line => inWindow(line.date, bounds.start, bounds.next)
+    && (!account || String(accountOf(line.entry)) === account)
+    && (status === 'all' || Boolean(line.entry.details?.reconciledOn) === (status === 'reconciled')));
+  return <FinanceCard title={reconciliation ? 'Movimentações do extrato' : 'Livro financeiro'}>
+    <div className="enterprise-finance-filters">
+      <FinanceField label="Conta"><select value={account} onChange={event => setAccount(event.target.value)}>
+        <option value="">Todas</option><AccountOptions accounts={data.accounts}/>
+      </select></FinanceField>
+      {reconciliation && <FinanceField label="Conciliação"><select value={status} onChange={event => setStatus(event.target.value)}>
+        <option value="pending">Pendentes</option><option value="reconciled">Conciliadas</option><option value="all">Todas</option>
+      </select></FinanceField>}
+    </div>
+    <MovementsTable rows={rows} accounts={accounts} names={model.names} onOpen={onOpen} reconciliation={reconciliation}/>
+  </FinanceCard>;
+}
+
+function CashFlow({ data, model, bounds }: ModelProps & { bounds: ReturnType<typeof financePeriod> }) {
+  const rows = cashProjection(model.cash, model.titles, bounds.start, bounds.next, data.today);
+  const chartRows = rows.map(row => ({ ...row, name: bounds.scope === 'day' ? dateLabel(row.start) : monthLabel(row.start) }));
+  return <>
+    <FinanceChart title="Caixa realizado e projetado" description="A projeção inclui títulos em aberto. Valores vencidos entram na data de hoje."
+      data={model.cash.some(line => line.date < bounds.next) || rows.some(row => row.expectedPayments || row.expectedReceipts) ? chartRows : []}
+      variant="line" series={[{ key: 'balance', label: 'Saldo realizado', color: 'var(--chart-primary)' },
+        { key: 'expectedBalance', label: 'Saldo projetado', color: 'var(--indicator-success)' }]}/>
+    <FinanceCard title="Entradas e saídas" description="Valores consolidados por período.">
+      <Table className="responsive-table enterprise-finance-table">
+        <TableHeader><TableRow>{['Período', 'Entradas realizadas', 'Saídas realizadas', 'Entradas previstas', 'Saídas previstas', 'Saldo projetado']
+          .map(label => <TableHead key={label}>{label}</TableHead>)}</TableRow></TableHeader>
+        <TableBody>{chartRows.map(row => <TableRow key={row.name}>
+          <TableCell data-label="Período">{row.name}</TableCell>
+          <TableCell data-label="Entradas realizadas">{centsMoney(row.receipts)}</TableCell>
+          <TableCell data-label="Saídas realizadas">{centsMoney(row.payments)}</TableCell>
+          <TableCell data-label="Entradas previstas">{centsMoney(row.expectedReceipts)}</TableCell>
+          <TableCell data-label="Saídas previstas">{centsMoney(row.expectedPayments)}</TableCell>
+          <TableCell data-label="Saldo projetado">{row.expectedBalance === null ? '—' : centsMoney(row.expectedBalance)}</TableCell>
+        </TableRow>)}</TableBody>
+      </Table>
+    </FinanceCard>
+  </>;
+}
+
+function AccountRegister({ data, model, accounts, edit, onLine }: ModelProps & {
+  edit: (value: FinanceEditor) => void; onLine: (line: FinanceLine) => void;
+}) {
+  const [account, setAccount] = useState<number | null>(null);
+  const balances = accountsBalances(model.cash, data.today);
+  return <>
+    <FinanceCard title="Saldos por conta" description={'Posição em ' + dateLabel(data.today) + '. Os lançamentos anteriores à gestão por contas aparecem no Caixa geral.'}>
+      <Table className="responsive-table enterprise-finance-table"><TableHeader><TableRow>
+        <TableHead>Conta</TableHead><TableHead>Tipo</TableHead><TableHead>Saldo</TableHead><TableHead>Ações</TableHead>
+      </TableRow></TableHeader><TableBody>{accounts.map(item => <TableRow key={item.id}>
+        <TableCell data-label="Conta"><strong>{item.name}</strong></TableCell>
+        <TableCell data-label="Tipo">{item.kind === 'bank' ? 'Conta bancária' : 'Caixa'}</TableCell>
+        <TableCell data-label="Saldo" className="finance-value">{centsMoney(balances.get(item.id) ?? 0)}</TableCell>
+        <TableCell data-label="Ações"><div className="enterprise-finance-actions">
+          <Button size="sm" variant="outline" aria-pressed={account === item.id} onClick={() => setAccount(item.id)}>Ver extrato</Button>
+          {item.id !== 0 && <Button size="sm" variant="ghost" onClick={() => edit({ mode: 'account', account: item })}>Editar</Button>}
+        </div></TableCell>
+      </TableRow>)}</TableBody></Table>
+    </FinanceCard>
+    {account !== null && <FinanceCard title={'Extrato · ' + accounts.find(item => item.id === account)?.name}>
+      <MovementsTable rows={model.cash.filter(line => accountOf(line.entry) === account)} accounts={accounts} names={model.names} onOpen={onLine}/>
+    </FinanceCard>}
+  </>;
+}
+
+const catalogKinds = { suppliers: 'supplier', categories: 'category', centers: 'cost_center' } as const;
+function Catalog({ data, model, kind, edit }: ModelProps & { kind: ClassificationKind; edit: (value: FinanceEditor) => void }) {
+  const rows = data.classifications.filter(item => item.kind === kind);
+  return <FinanceCard title="Registros da empresa">
+    <OperationalTable rows={rows} ordering={[{ key: 'name', label: 'Nome (A–Z)', compare: (a, b) => compareTableText(a.name, b.name) }]}
+      searchText={item => [item.name, item.reference].join(' ')} searchLabel="Buscar no cadastro financeiro">
+      {visible => visible.length ? <Table className="responsive-table enterprise-finance-table"><TableHeader><TableRow>
+        <TableHead>Nome</TableHead>{kind === 'category' && <><TableHead>Tipo</TableHead><TableHead>Categoria superior</TableHead></>}
+        <TableHead>Referência</TableHead><TableHead>Ações</TableHead>
+      </TableRow></TableHeader><TableBody>{visible.map(item => <TableRow key={item.id}>
+        <TableCell data-label="Nome"><strong>{item.name}</strong></TableCell>
+        {kind === 'category' && <>
+          <TableCell data-label="Tipo">{displayType(item.financialType)}</TableCell>
+          <TableCell data-label="Categoria superior">{model.names.get(item.parentId) ?? '—'}</TableCell>
+        </>}
+        <TableCell data-label="Referência">{item.reference || '—'}</TableCell>
+        <TableCell data-label="Ações"><Button size="sm" variant="outline" onClick={() => edit({ mode: 'classification', kind, classification: item })}>Editar</Button></TableCell>
+      </TableRow>)}</TableBody></Table> : <EmptyFinance>Nenhum registro encontrado.</EmptyFinance>}
+    </OperationalTable>
+  </FinanceCard>;
+}
+
+function Reports({ data, model, accounts, bounds, isDre }: ModelProps & { bounds: ReturnType<typeof financePeriod>; isDre: boolean }) {
+  const [regime, setRegime] = useState<FinanceRegime>('accrual');
+  const [category, setCategory] = useState('');
+  const [center, setCenter] = useState('');
+  const match = financeFilters(data, category, center);
+  const selected = (regime === 'accrual' ? model.accrual : model.cash.filter(line => line.date <= data.today))
+    .filter(line => inWindow(line.date, bounds.start, bounds.next) && match(line.entry));
+  const result = financialResult(selected);
+  const reportLines: [string, number][] = [
+    ['Receitas operacionais', result.income], ['Custos', -result.cost], ['Resultado bruto', result.gross],
+    ['Despesas operacionais', -result.expense], ['Resultado operacional gerencial', result.result],
+  ];
+  const exportDre = () => downloadFinanceCsv('dre-gerencial', ['Indicador', 'Valor (R$)'], reportLines.map(([label, cents]) => [label, cents / 100]));
+  const titles = model.titles.filter(title => inWindow(title.dueDate, bounds.start, bounds.next) && match(title.entry));
+  const cash = model.cash.filter(line => inWindow(line.date, bounds.start, bounds.next) && match(line.entry));
+  return <>
+    <div className="enterprise-finance-filters">
+      <FinanceField label="Regime da DRE"><select value={regime} onChange={event => setRegime(event.target.value === 'cash' ? 'cash' : 'accrual')}>
+        <option value="accrual">Competência</option><option value="cash">Caixa</option>
+      </select></FinanceField>
+      <ClassificationFilters data={data} category={category} center={center} setCategory={setCategory} setCenter={setCenter}/>
+    </div>
+    <FinanceCard title={isDre ? 'Demonstração do resultado' : 'Exportações do período'} description={isDre
+      ? 'Demonstração para acompanhamento gerencial. A escrituração oficial é feita pela contabilidade.' : 'Use os filtros para selecionar os dados de cada relatório.'}>
+      {isDre && (selected.some(line => ['income', 'expense', 'cost'].includes(line.type)) ? <dl className="finance-dre">
+        {reportLines.map(([label, cents]) => <div key={label}><dt>{label}</dt><dd>{centsMoney(cents)}</dd></div>)}
+        <div><dt>Margem operacional</dt><dd>{result.margin === null ? '—' : percentLabel(result.margin)}</dd></div>
+      </dl> : <EmptyFinance>Sem receitas, custos ou despesas para apurar neste período.</EmptyFinance>)}
+      <div className="enterprise-finance-actions">
+        <Button variant="outline" onClick={exportDre} disabled={!selected.some(line => ['income', 'expense', 'cost'].includes(line.type))}><Download/>DRE em CSV</Button>
+        {!isDre && <>
+          <Button variant="outline" onClick={() => titleExport('contas-a-receber', titles.filter(isReceivable), model.names)} disabled={!titles.some(isReceivable)}><Download/>Contas a receber</Button>
+          <Button variant="outline" onClick={() => titleExport('contas-a-pagar', titles.filter(title => !isReceivable(title)), model.names)} disabled={!titles.some(title => !isReceivable(title))}><Download/>Contas a pagar</Button>
+          <Button variant="outline" onClick={() => lineExport('movimentacoes-financeiras', cash, accounts, model.names)} disabled={!cash.length}><Download/>Movimentações</Button>
+          <Button variant="outline" onClick={() => downloadFinanceCsv('fluxo-de-caixa', ['Mês', 'Entradas (R$)', 'Saídas (R$)', 'Recebimentos previstos (R$)', 'Pagamentos previstos (R$)', 'Saldo projetado (R$)'],
+            cashProjection(model.cash.filter(line => match(line.entry)), model.titles.filter(title => match(title.entry)), bounds.start, bounds.next, data.today).map(row =>
+              [row.start, row.receipts / 100, row.payments / 100, row.expectedReceipts / 100, row.expectedPayments / 100, row.expectedBalance === null ? '' : row.expectedBalance / 100]))}><Download/>Fluxo de caixa</Button>
+        </>}
+      </div>
+    </FinanceCard>
+  </>;
+}
+
+export default function FinancePanel({ section, revision, onNotice, onSubscription }: {
+  section: Section; revision: number; onNotice: (message: string) => void; onSubscription: (clientId: number) => void;
+}) {
+  const [data, setData] = useState<FinanceSnapshot | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [scope, setScope] = useState<FinanceScope>('month');
+  const [period, setPeriod] = useState(() => initialPeriod('month', saoPauloDateKey()));
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [editor, setEditor] = useState<FinanceEditor | null>(null);
+  const currentLoad = useRef<AbortController | null>(null);
+  const load = useCallback(async () => {
+    currentLoad.current?.abort();
+    const controller = new AbortController();
+    currentLoad.current = controller;
+    setLoading(true);
+    setError('');
+    try {
+      const response = await fetch('/api/finance/enterprise', { cache: 'no-store', signal: controller.signal });
+      const result = await response.json() as FinanceSnapshot & { error?: string };
+      if (!response.ok) throw new Error(result.error || 'Não foi possível carregar o Financeiro.');
+      if (!controller.signal.aborted) setData(result);
+    } catch (cause) {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Não foi possível carregar o Financeiro.');
+    } finally { if (!controller.signal.aborted) setLoading(false); }
+  }, []);
+  useEffect(() => {
+    const timer = window.setTimeout(() => void load(), 0);
+    return () => { window.clearTimeout(timer); currentLoad.current?.abort(); };
+  }, [load, revision]);
+  const model = useMemo(() => data ? preparedFinance(data) : null, [data]);
+  const today = data?.today ?? saoPauloDateKey();
+  const bounds = financePeriod(scope, period, today);
+  const accounts = [generalAccount, ...(data?.accounts ?? [])];
+  const edit = (value: FinanceEditor) => { setDetail(null); setEditor(value); };
+  const openTitle = (title: FinanceTitle) => {
+    if (title.subscription && title.clientId) onSubscription(title.clientId);
+    else if (title.entry) setDetail({ entry: title.entry, title });
+  };
+  const openLine = (row: FinanceLine) => setDetail({ entry: row.entry });
+  const catalog = section === 'suppliers' || section === 'categories' || section === 'centers' ? catalogKinds[section] : null;
+  const hasPeriod = ['overview', 'movements', 'cash', 'reconciliation', 'dre', 'reports'].includes(section);
+  const shared = data && model ? { data, model, accounts } : null;
+  return <div className="enterprise-finance">
+    <header className="enterprise-finance-heading">
+      <div><h1>{sectionHeading(section)}</h1>{data && <p>{data.organizationName}</p>}</div>
+      <div className="enterprise-finance-actions">
+        <Button variant="outline" size="icon" aria-label="Atualizar Financeiro" onClick={() => void load()} disabled={loading}><RefreshCw/></Button>
+        {data && <>
+          {(section === 'overview' || section === 'movements') && <Button onClick={() => edit({ mode: 'postMovement' })}><Plus/>Nova movimentação</Button>}
+          {(section === 'receivable' || section === 'payable') && <Button onClick={() => edit({ mode: 'schedule', type: section === 'payable' ? 'expense' : 'income' })}>
+            <Plus/>{section === 'payable' ? 'Nova obrigação' : 'Novo recebível'}
+          </Button>}
+          {section === 'accounts' && <>
+            {data.accounts.length > 0 && <Button variant="outline" onClick={() => edit({ mode: 'transfer' })}><ArrowLeftRight/>Transferir</Button>}
+            <Button onClick={() => edit({ mode: 'account' })}><Landmark/>Nova conta</Button>
+          </>}
+          {section === 'reconciliation' && <Button variant="outline" onClick={() => edit({ mode: 'adjustBalance' })}>Ajustar saldo</Button>}
+          {catalog && <Button onClick={() => edit({ mode: 'classification', kind: catalog })}><Plus/>Novo cadastro</Button>}
+        </>}
+      </div>
+    </header>
+    {error && <p className="finance-error" role="alert">{error}</p>}
+    {loading && !shared && <output>Carregando dados financeiros…</output>}
+    {shared && hasPeriod && <div className="enterprise-finance-filters">
+      <FinanceField label="Agrupar período por"><select value={scope} onChange={event => {
+        const value = event.target.value as FinanceScope;
+        setScope(value);
+        setPeriod(initialPeriod(value, today));
+      }}><option value="day">Dia</option><option value="month">Mês</option><option value="year">Ano</option></select></FinanceField>
+      <FinanceField label="Período"><Input value={period} onChange={event => setPeriod(event.target.value)}
+        type={scope === 'day' ? 'date' : scope === 'month' ? 'month' : 'number'} min={scope === 'year' ? 1900 : undefined}
+        max={scope === 'year' ? 2199 : undefined}/></FinanceField>
+    </div>}
+    {shared && <>
+      {section === 'overview' && <Executive {...shared} bounds={bounds} onTitle={openTitle} onLine={openLine}/>}
+      {(section === 'payable' || section === 'receivable') && <TitlesSection key={section} {...shared} payable={section === 'payable'} onOpen={openTitle}/>}
+      {(section === 'movements' || section === 'reconciliation') && <MovementsSection key={section} {...shared}
+        bounds={bounds} reconciliation={section === 'reconciliation'} onOpen={openLine}/>}
+      {section === 'cash' && <CashFlow {...shared} bounds={bounds}/>}
+      {section === 'accounts' && <AccountRegister {...shared} edit={edit} onLine={openLine}/>}
+      {catalog && <Catalog key={catalog} {...shared} kind={catalog} edit={edit}/>}
+      {(section === 'dre' || section === 'reports') && <Reports key={section} {...shared} bounds={bounds} isDre={section === 'dre'}/>}
+      {section === 'bi' && <BusinessIntelligence data={shared.data} model={shared.model}/>}
+      {detail && <LedgerDetail {...shared} detail={detail} edit={edit} onClose={() => setDetail(null)} onOpen={entry => setDetail({ entry })}/>}
+      {editor && <FinanceDialog model={editor} data={shared.data} onClose={() => setEditor(null)} onSaved={() => {
+        setEditor(null);
+        onNotice('Operação financeira registrada.');
+        void load();
+      }}/>}
+    </>}
+  </div>;
 }

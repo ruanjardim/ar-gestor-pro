@@ -6,6 +6,7 @@ import { runWithCustomerDuplicateLock } from '@/lib/customer-duplicate-lock';
 import { applyCustomerDuplicateSchema, readCustomerDuplicateSchema, schemaMigrationsLock } from '../scripts/customer-duplicate-schema.mjs';
 import { applySubscriptionBillingSchema, hasSubscriptionBillingSchema } from '../scripts/subscription-billing-schema.mjs';
 import { applyBillingPushSchema, hasBillingPushSchema } from '../scripts/billing-push-schema.mjs';
+import { applyEnterpriseFinanceSchema, hasEnterpriseFinanceSchema } from '../scripts/enterprise-finance-schema.mjs';
 import * as schema from './schema';
 
 export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
@@ -21,6 +22,7 @@ const globalDatabase = globalThis as unknown as {
   arGestorClientWhatsappAvailable?: boolean;
   arGestorSubscriptionBillingSchema?: Promise<boolean>;
   arGestorBillingPushSchema?: Promise<boolean>;
+  arGestorEnterpriseFinanceSchema?: Promise<boolean>;
 };
 
 const clientDevicesSchemaSql = `
@@ -303,6 +305,30 @@ export function ensureSubscriptionBillingSchema() {
     return ready;
   });
   return globalDatabase.arGestorSubscriptionBillingSchema;
+}
+
+export function ensureEnterpriseFinanceSchema() {
+  globalDatabase.arGestorEnterpriseFinanceSchema ??= (async () => {
+    const pool = getPool();
+    if (await hasEnterpriseFinanceSchema(pool)) return true;
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 10) AS acquired', [schemaMigrationsLock]);
+      if (Number(rows[0]?.acquired) !== 1) return false;
+      await applyEnterpriseFinanceSchema(connection);
+      return true;
+    } finally {
+      connection.destroy();
+    }
+  })().catch((error: unknown) => {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : '';
+    console.error('[database] Não foi possível preparar a gestão financeira.', code);
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorEnterpriseFinanceSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorEnterpriseFinanceSchema;
 }
 
 export class ClientBillingLockTimeoutError extends Error {

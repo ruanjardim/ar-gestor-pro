@@ -1,5 +1,7 @@
 import {
+  bigint,
   boolean,
+  customType,
   double,
   index,
   int,
@@ -272,6 +274,72 @@ export const financialTransactions = mysqlTable('financial_transactions', {
   index('idx_financial_transactions_client').on(table.clientId),
   index('idx_financial_transactions_created_by').on(table.createdBy),
 ]);
+
+export const financeAccounts = mysqlTable('finance_accounts', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  name: varchar('name', { length: 100 }).notNull(),
+  kind: varchar('kind', { length: 12 }).notNull(),
+}, (table) => [uniqueIndex('idx_finance_account_name').on(table.organizationId, table.name)]);
+
+export const financeClassifications = mysqlTable('finance_classifications', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  kind: varchar('kind', { length: 16 }).notNull(),
+  name: varchar('name', { length: 100 }).notNull(),
+  financialType: varchar('financial_type', { length: 24 }).notNull().default(''),
+  parentId: int('parent_id').notNull().default(0),
+  reference: varchar('reference', { length: 191 }).notNull().default(''),
+}, (table) => [uniqueIndex('idx_finance_classification_name').on(
+  table.organizationId, table.kind, table.financialType, table.parentId, table.name,
+)]);
+
+export const financeOperations = mysqlTable('finance_operations', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  requestId: varchar('request_id', { length: 36 }).notNull(),
+  requestHash: varchar('request_hash', { length: 64 }).notNull(),
+  action: varchar('action', { length: 24 }).notNull(),
+  targetTransactionId: int('target_transaction_id').references(() => financialTransactions.id),
+  createdAt: varchar('created_at', { length: 35 }).notNull(),
+}, (table) => [uniqueIndex('idx_finance_operation_request').on(table.organizationId, table.requestId)]);
+
+// New metadata is optional so the subscription service and historical entries keep their original ledger.
+export const financeEntryDetails = mysqlTable('finance_entry_details', {
+  transactionId: int('transaction_id').primaryKey().references(() => financialTransactions.id),
+  organizationId: int('organization_id').notNull(),
+  operationId: int('operation_id').references(() => financeOperations.id),
+  accountId: int('account_id').references(() => financeAccounts.id),
+  categoryId: int('category_id').references(() => financeClassifications.id),
+  costCenterId: int('cost_center_id').references(() => financeClassifications.id),
+  supplierId: int('supplier_id').references(() => financeClassifications.id),
+  issueDate: varchar('issue_date', { length: 10 }),
+  competenceDate: varchar('competence_date', { length: 10 }),
+  obligationId: int('obligation_id').references(() => financialTransactions.id),
+  reversesId: int('reverses_id').references(() => financialTransactions.id),
+  principalCents: bigint('principal_cents', { mode: 'number' }).notNull().default(0),
+  interestCents: bigint('interest_cents', { mode: 'number' }).notNull().default(0),
+  penaltyCents: bigint('penalty_cents', { mode: 'number' }).notNull().default(0),
+  discountCents: bigint('discount_cents', { mode: 'number' }).notNull().default(0),
+  cancelledOn: varchar('cancelled_on', { length: 10 }),
+  reconciledOn: varchar('reconciled_on', { length: 10 }),
+  reconciliationReference: varchar('reconciliation_reference', { length: 191 }),
+}, (table) => [
+  index('idx_finance_details_obligation').on(table.organizationId, table.obligationId),
+  uniqueIndex('idx_finance_reversal_target').on(table.reversesId),
+]);
+
+const receiptBytes = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => 'mediumblob' });
+
+export const financeReceipts = mysqlTable('finance_receipts', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  transactionId: int('transaction_id').notNull().references(() => financialTransactions.id),
+  name: varchar('name', { length: 191 }).notNull(),
+  mime: varchar('mime', { length: 64 }).notNull(),
+  sha256: varchar('sha256', { length: 64 }).notNull(),
+  bytes: receiptBytes('bytes').notNull(),
+}, (table) => [uniqueIndex('idx_finance_receipt_hash').on(table.organizationId, table.transactionId, table.sha256)]);
 
 export const clientSubscriptions = mysqlTable('client_subscriptions', {
   clientId: int('client_id').primaryKey().references(() => clients.id, { onDelete: 'cascade' }),

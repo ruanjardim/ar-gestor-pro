@@ -1,7 +1,7 @@
 'use client';
 
 import { useId, useState, type ReactNode } from 'react';
-import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 
@@ -12,13 +12,14 @@ const compare = new Intl.Collator('pt-BR', { sensitivity: 'base', numeric: true 
 export const compareTableText = (a: string, b: string) => compare.compare(a, b);
 const normalize = (value: string) => value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().trim();
 
-export function OperationalTable<Row>({ rows, ordering, searchText, searchLabel = 'Buscar na lista',
+export function OperationalTable<Row>({ rows, ordering, searchText, searchLabel = 'Buscar na lista', exportRows,
   defaultOrder = 'Ordem padrão', children }: {
   rows: Row[];
   ordering: TableOrdering<Row>[];
   searchText?: (row: Row) => string;
   searchLabel?: string;
   defaultOrder?: string;
+  exportRows?: (matching: Row[]) => void;
   children: (visible: Row[], filtered: boolean) => ReactNode;
 }) {
   const id = useId();
@@ -53,6 +54,9 @@ export function OperationalTable<Row>({ rows, ordering, searchText, searchLabel 
           {ordering.map(option => <option value={option.key} key={option.key}>{option.label}</option>)}
         </select>
       </div>}
+      {exportRows && <Button variant="outline" type="button" disabled={!sorted.length} onClick={() => exportRows(sorted)}>
+        <Download aria-hidden="true" />Exportar CSV
+      </Button>}
     </div>
     {children(visible, Boolean(term))}
     {sorted.length > 0 && <div className="table-pagination">

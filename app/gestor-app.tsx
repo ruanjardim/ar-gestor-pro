@@ -3,7 +3,7 @@
 import { type SyntheticEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  AlarmClock, ArrowLeft, BarChart3, Building2, CalendarDays, ChevronRight,
+  AlarmClock, ArrowLeft, BarChart3, Building2, CalendarDays, ChevronDown, ChevronRight,
   CreditCard, Download, FileText, FileUp, Gem, Gift, Info, KeyRound, Landmark, LayoutDashboard, LogOut,
   Lock, MessageCircle, MessagesSquare, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings,
   ShieldCheck, StickyNote, Tags, Trash2, Unlock, UserPlus, Users, WalletCards, X,
@@ -18,7 +18,7 @@ import { Textarea } from '@/components/ui/textarea';
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel,
   SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem,
-  SidebarProvider, SidebarTrigger, useSidebar,
+  SidebarMenuSub, SidebarMenuSubButton, SidebarMenuSubItem, SidebarProvider, SidebarTrigger, useSidebar,
 } from '@/components/ui/sidebar';
 import WhatsAppPanel, { AutomationSettingsForm, type BillingClient } from '@/app/whatsapp-panel';
 import FinancePanel from '@/app/finance-panel';
@@ -29,6 +29,7 @@ import ClientRegistrationBilling from '@/app/client-registration-billing';
 import { CustomerDuplicateDialog, CustomerDuplicateReportDialog } from '@/app/customer-duplicate-dialog';
 import { DashboardOverview } from '@/components/dashboard/dashboard-overview';
 import { BillingNotificationCenter } from '@/components/dashboard/billing-notification-center';
+import { PortfolioChart } from '@/components/finance/finance-charts';
 import { BillingWhatsAppDialog, type BillingWhatsAppDraft } from '@/app/billing-whatsapp-dialog';
 import { BrandLockup } from '@/components/brand-mark';
 import { AboutSystem, VersionLabel } from '@/components/release-info';
@@ -42,6 +43,7 @@ import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdue
 import { formatBrazilianPhone } from '@/lib/phone';
 import { dashboardBuckets, dashboardFilterLabels, type DashboardFilter } from '@/lib/dashboard-metrics';
 import { billingAlertText, billingAlertType, billingPendingPath, summarizeBillingAlerts } from '@/lib/billing-alerts';
+import { financeSections, type FinanceSection } from '@/lib/enterprise-finance';
 import type {
   CustomerDuplicateDetection,
   CustomerDuplicateMatch,
@@ -81,7 +83,7 @@ const views: Array<{key:View; label:string; icon:typeof LayoutDashboard; masterO
   {key:'dashboard',label:'Dashboard',icon:LayoutDashboard},{key:'clients',label:'Meus Clientes',icon:Users},
   {key:'categories',label:'Categorias',icon:Tags},{key:'search',label:'Busca',icon:Search},
   {key:'due',label:'Vencimentos',icon:CalendarDays},{key:'notes',label:'Bloco de Notas',icon:StickyNote},
-  {key:'reports',label:'Relatórios PDF',icon:FileText},{key:'charts',label:'Gráficos',icon:BarChart3},
+  {key:'reports',label:'Relatórios PDF',icon:FileText},{key:'charts',label:'Inteligência de Negócios',icon:BarChart3},
   {key:'reminders',label:'Dias de Cobrança',icon:AlarmClock},{key:'export',label:'Exportar',icon:FileUp},
   {key:'whatsapp',label:'Cobranças WhatsApp',icon:MessageCircle},{key:'messages',label:'Gerenciar Mensagens',icon:MessagesSquare},
   {key:'pix',label:'PIX',icon:Gem},{key:'finance',label:'Financeiro',icon:Landmark,financeOnly:true},{key:'billing',label:'Assinatura',icon:CreditCard},
@@ -169,8 +171,12 @@ function ClientTechnicalDetails({client}:{client:Client}) {
     <div>{device.tv&&<span><b>APARELHO</b>{device.tv}</span>}{device.location&&<span><b>AMBIENTE</b>{device.location}</span>}{device.app&&<span><b>APP</b>{device.app}</span>}{device.macAddress&&<span><b>MAC</b><code>{device.macAddress}</code></span>}{device.device&&<span><b>CHAVE</b><code>{device.device}</code></span>}</div>
   </div>)}</div>;
 }
-function Navigation({view,onSelect,currentUser}:{view:View;onSelect:(key:View)=>void;currentUser:CurrentUser}) {
-  const {isMobile,setOpenMobile}=useSidebar();
+function Navigation({view,onSelect,currentUser,financeSection,onFinance,financeExpanded,setFinanceExpanded}:{
+  view:View;onSelect:(key:View)=>void;currentUser:CurrentUser;
+  financeSection:FinanceSection;onFinance:(section:FinanceSection)=>void;
+  financeExpanded:boolean;setFinanceExpanded:(expanded:boolean)=>void;
+}) {
+  const {isMobile,setOpenMobile,state,setOpen}=useSidebar();
   const select=(key:View)=>{
     onSelect(key);
     if(isMobile) setOpenMobile(false);
@@ -189,7 +195,27 @@ function Navigation({view,onSelect,currentUser}:{view:View;onSelect:(key:View)=>
     return <SidebarGroup key={group.label}>
       <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
       <SidebarGroupContent><SidebarMenu className="nav-menu">
-        {items.map(({key,label,icon:Icon})=><SidebarMenuItem key={key}>
+        {items.map(({key,label,icon:Icon})=>key==='finance' ? <SidebarMenuItem key={key}>
+          <SidebarMenuButton isActive={view==='finance'} aria-expanded={financeExpanded} aria-controls={financeExpanded?'finance-navigation':undefined}
+            tooltip={label} onClick={()=>{
+              if (!isMobile && state==='collapsed') { setOpen(true); setFinanceExpanded(true); }
+              else setFinanceExpanded(view!=='finance'||!financeExpanded);
+              if(view!=='finance') {
+                onFinance('overview');
+                if(isMobile) setOpenMobile(false);
+              }
+            }}>
+            <Icon aria-hidden="true"/><span>{label}</span><ChevronDown aria-hidden="true" className="finance-nav-chevron"/>
+          </SidebarMenuButton>
+          {financeExpanded && <SidebarMenuSub id="finance-navigation" className="finance-navigation">
+            {(Object.entries(financeSections) as Array<[FinanceSection,string]>).map(([section,title])=>
+              <SidebarMenuSubItem key={section}>
+                <SidebarMenuSubButton render={<button type="button" aria-label={title}/>} isActive={view==='finance'&&financeSection===section}
+                  aria-current={view==='finance'&&financeSection===section?'page':undefined}
+                  onClick={()=>{onFinance(section);if(isMobile)setOpenMobile(false);}}>{title}</SidebarMenuSubButton>
+              </SidebarMenuSubItem>)}
+          </SidebarMenuSub>}
+        </SidebarMenuItem> : <SidebarMenuItem key={key}>
           <SidebarMenuButton isActive={view===key} aria-current={view===key ? 'page' : undefined} tooltip={label} onClick={()=>select(key)}>
             <Icon aria-hidden="true"/><span>{label}</span>
           </SidebarMenuButton>
@@ -206,6 +232,9 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const registrationRequestId = useRef('');
   const fromBillingAlert = typeof window !== 'undefined' && window.location.pathname + window.location.search === billingPendingPath;
   const [view,setView]=useState<View>(fromBillingAlert ? 'due' : 'dashboard');
+  const [financeSection,setFinanceSection]=useState<FinanceSection>('overview');
+  const [financeMenuOpen,setFinanceMenuOpen]=useState<boolean|null>(null);
+  const [financeRevision,setFinanceRevision]=useState(0);
   const [pendingOnly,setPendingOnly]=useState(fromBillingAlert);
   const [whatsappDraft,setWhatsappDraft]=useState<BillingWhatsAppDraft|null>(null);
   const [clientFilter, setClientFilter] = useState<DashboardFilter>('all');
@@ -719,7 +748,20 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     ['Relatório Financeiro','Análise financeira completa',['Receitas e inadimplência','Projeções de recebimento','Gráficos financeiros']],
   ];
   const reports=<><Heading icon={FileText} title="Relatórios PDF" subtitle="Gere relatórios da sua base privada"/><div className="summary-strip"><span><strong>{data.clients.length}</strong>Total de Clientes</span><span><strong>{counts.late.length}</strong>Clientes Vencidos</span><span><strong>{money(total)}</strong>Valor Total</span><span><strong>{new Date().toLocaleDateString('pt-BR',{month:'long',year:'numeric'})}</strong>Mês Atual</span></div><div className="three-grid">{reportCards.map(([title,sub,items])=><Panel key={title as string}><div className="panel-icon"><FileText/></div><h3>{title as string}</h3><p>{sub as string}</p><ul>{(items as string[]).map(i=><li key={i}>✓ {i}</li>)}</ul><Button onClick={()=>window.print()}><FileText/>Gerar PDF</Button></Panel>)}</div></>;
-  const charts=<><Heading icon={BarChart3} title="Gráficos de Evolução" subtitle="Análise temporal dos seus dados"/><section className="metric-grid compact">{[['Clientes',data.clients.length],['Valor total',money(total)],['Em dia',counts.ok.length],['Em atraso',counts.late.length]].map(([a,b])=><Panel key={a as string}><small>{a as string}</small><strong className="chart-number">{b as string|number}</strong></Panel>)}</section><Panel><h2>Distribuição por situação</h2><div className="bar-chart">{[['Vencidos',counts.late.length,'red'],['Hoje',counts.today.length,'yellow'],['Próximos',counts.next.length,'violet'],['Em dia',counts.ok.length,'green'],['Cortesias/isenções',counts.relief.length,'blue']].map(([l,n,t])=><div key={l as string}><span>{l as string}</span><i><b className={t as string} style={{width:(data.clients.length?Math.max(4,(n as number)/data.clients.length*100):0)+'%'}}/></i><strong>{n as number}</strong></div>)}</div></Panel></>;
+  const financeAllowed=currentUser.platformAdmin||currentUser.financeAccess;
+  const financialWorkspace=(section:FinanceSection|'bi')=>financeAllowed?<FinancePanel section={section} revision={financeRevision}
+    onNotice={setNotice} onSubscription={clientId=>{
+      const client=data.clients.find(item=>item.id===clientId);
+      if(client)setSubscription({client,view:'overview'});
+      else setNotice('Atualize a lista de clientes para abrir esta assinatura.');
+    }}/>:null;
+  const charts=financeAllowed?financialWorkspace('bi'):<>
+    <Heading icon={BarChart3} title="Inteligência de Negócios"/>
+    <PortfolioChart counts={[
+      {name:'Vencidos',total:counts.late.length},{name:'Hoje',total:counts.today.length},
+      {name:'Próximos',total:counts.next.length},{name:'Em dia',total:counts.ok.length},{name:'Cortesias e isentos',total:counts.relief.length},
+    ]}/>
+  </>;
 
   const settingsForm=(kind:'pix'|'messages')=>{
     if(kind==='pix') return <Panel><form key={'pix-'+data.settings.pixKey} className="stack-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void saveSettings({pixType:formText(f,'pixType'),pixKey:formText(f,'pixKey'),pixName:formText(f,'pixName'),pixBank:formText(f,'pixBank'),pixAccount:formText(f,'pixAccount'),pixCity:formText(f,'pixCity')})}}><Field label="Tipo de chave"><select name="pixType" defaultValue={data.settings.pixType||''}><option value="">Selecione</option><option>CPF</option><option>CNPJ</option><option>Telefone</option><option>E-mail</option><option>Chave aleatória</option></select></Field><Field label="Chave PIX"><Input name="pixKey" defaultValue={data.settings.pixKey||''}/></Field><Field label="Nome do recebedor"><Input name="pixName" defaultValue={data.settings.pixName||''}/></Field><Field label="Banco / instituição"><Input name="pixBank" defaultValue={data.settings.pixBank||''}/></Field><Field label="Agência e conta (opcional)"><Input name="pixAccount" defaultValue={data.settings.pixAccount||''}/></Field><Field label="Cidade"><Input name="pixCity" defaultValue={data.settings.pixCity||''}/></Field><Button type="submit"><WalletCards/>Salvar PIX</Button></form><p className="security-note"><ShieldCheck/>Estes dados pertencem somente à empresa {currentUser.organizationName} e podem ser inseridos automaticamente nas mensagens.</p></Panel>;
@@ -732,7 +774,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const whatsapp=<WhatsAppPanel organizationName={currentUser.organizationName} isMaster={currentUser.role==='master'} clients={data.clients} settings={data.settings} onSave={saveSettings} onNotice={setNotice} onAssisted={openAssistedWhatsapp} onOpenMessages={()=>setView('messages')} onOpenPix={()=>setView('pix')}/>;
   const messages=<><Heading icon={MessagesSquare} title="Configuração de Mensagens" subtitle="Personalize os textos das cobranças"/>{settingsForm('messages')}</>;
   const pix=<><Heading icon={Gem} title="Configurar PIX" subtitle="Cadastre o PIX usado nas cobranças desta equipe"/>{settingsForm('pix')}</>;
-  const finance=(currentUser.platformAdmin||currentUser.financeAccess)?<FinancePanel onNotice={setNotice}/>:null;
+  const finance=financialWorkspace(financeSection);
   const billing=<><Heading icon={CreditCard} title="Acesso do Gestor" subtitle={`Ambiente de ${currentUser.organizationName}`}/><Panel><div className="ownership-card"><ShieldCheck/><div><h2>Dados separados por empresa</h2><p>Usuários desta empresa compartilham os mesmos clientes. Outras empresas não conseguem acessar estes dados.</p></div></div></Panel></>;
   const organizationsView=<><Heading icon={Building2} title="Empresas" subtitle="Crie ambientes separados para novos clientes do AR Gestor Pro"/><div className="team-grid"><Panel><h2>Nova empresa</h2><p>Ao criar, o responsável recebe uma conta Master para administrar seus próprios colaboradores.</p><form className="stack-form" onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);void manageOrganization('createOrganization',{name:f.get('name'),masterName:f.get('masterName'),masterEmail:f.get('masterEmail'),password:f.get('password')}).then(()=>{form.reset();setNotice('Empresa e acesso Master criados com sucesso.')}).catch(error=>setNotice((error as Error).message))}}><Field label="Nome da empresa"><Input name="name" required minLength={2}/></Field><Field label="Nome do responsável"><Input name="masterName" required minLength={2}/></Field><Field label="E-mail do Master"><Input name="masterEmail" type="email" required/></Field><Field label="Senha temporária"><Input name="password" type="password" required minLength={10}/></Field><Button type="submit"><Building2/>Criar empresa e acesso</Button></form></Panel><Panel><h2>Como funciona</h2><div className="team-explainer"><ShieldCheck/><p>Cada empresa possui clientes, equipe, PIX, mensagens e WhatsApp separados.</p></div><div className="team-explainer"><Users/><p>O Master da empresa cria colaboradores que enxergam somente o ambiente daquela empresa.</p></div></Panel></div><Panel><div className="section-toolbar"><span>{organizations.length} empresa(s)</span><Button variant="outline" onClick={()=>void loadOrganizations()}><RefreshCw/>Atualizar</Button></div><OperationalTable rows={organizations} ordering={organizationOrdering} searchLabel="Buscar empresa" searchText={org=>[org.name,org.slug].join(' ')}>{visible=><Table className="responsive-table"><TableHeader><TableRow><TableHead>Empresa</TableHead><TableHead>Plano</TableHead><TableHead>Usuários</TableHead><TableHead>Clientes</TableHead><TableHead>Status</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{visible.map(org=><TableRow key={org.id}><TableCell data-label="Empresa"><strong>{org.name}</strong><small>{org.slug}</small></TableCell><TableCell data-label="Plano"><select value={org.plan} onChange={e=>void manageOrganization('setOrganizationPlan',{id:org.id,plan:e.target.value}).catch(error=>setNotice((error as Error).message))}><option value="standard">Padrão</option><option value="pro">Pro</option><option value="internal">Interno</option></select></TableCell><TableCell data-label="Usuários">{org.users}</TableCell><TableCell data-label="Clientes">{org.clients}</TableCell><TableCell data-label="Status"><span className={'status '+(org.status==='active'?'status-em-dia':'status-vencido')}>{org.status==='active'?'Ativa':'Bloqueada'}</span></TableCell><TableCell data-label="Ações"><Button size="sm" variant="outline" disabled={org.id===currentUser.organizationId} onClick={()=>void manageOrganization('setOrganizationStatus',{id:org.id,status:org.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message))}>{org.status==='active'?'Bloquear':'Ativar'}</Button></TableCell></TableRow>)}</TableBody></Table>}</OperationalTable></Panel></>;
   const teamView=<><Heading icon={UserPlus} title="Equipe" subtitle="Contas individuais com acesso aos mesmos dados"/>
@@ -787,14 +829,17 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   </div>;
 
   const currentPage = registeringClient ? 'Cadastrar cliente'
-    : view === 'due' && pendingOnly ? 'Cobranças pendentes' : views.find(item => item.key === view)?.label;
+    : view === 'due' && pendingOnly ? 'Cobranças pendentes'
+      : view === 'finance' ? financeSections[financeSection] : views.find(item => item.key === view)?.label;
 
   return <div className="gestor-root">
     <a className="skip-link" href="#workspace-content">Ir para o conteúdo</a>
     <SidebarProvider defaultOpen>
       <Sidebar className="gestor-sidebar" collapsible="icon">
         <SidebarHeader className="brand-block"><BrandLockup subtitle="Enterprise Edition" /></SidebarHeader>
-        <SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}/></SidebarContent>
+        <SidebarContent><Navigation view={registeringClient?'clients':view} onSelect={selectView} currentUser={currentUser}
+          financeSection={financeSection} financeExpanded={financeMenuOpen??view==='finance'} setFinanceExpanded={setFinanceMenuOpen}
+          onFinance={section=>{setFinanceMenuOpen(true);setFinanceSection(section);selectView('finance');}}/></SidebarContent>
         <SidebarFooter className="sidebar-footer">
           <strong>{currentUser.organizationName}</strong>
           <button className="sidebar-version" type="button" onClick={()=>selectView('about')} aria-label="Sobre o sistema e versão instalada"><VersionLabel /></button>
@@ -815,7 +860,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
           </div>
         </header>
         {notice&&<div className="notice"><output>{notice}</output><Button variant="ghost" size="icon-sm" aria-label="Fechar mensagem" onClick={()=>setNotice('')}><X aria-hidden="true"/></Button></div>}
-        <main id="workspace-content" className="dashboard-content" tabIndex={-1}>
+        <main id="workspace-content" className={'dashboard-content'+(!registeringClient&&(view==='finance'||view==='charts')?' workspace-finance-content':'')} tabIndex={-1}>
           {(registeringClient||view!=='dashboard')&&<nav className="workspace-breadcrumb" aria-label="Caminho da página">
             <ol>
               <li><button type="button" onClick={()=>selectView('dashboard')}>Dashboard</button></li>
@@ -886,7 +931,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       onOpenChange={setDuplicateReportOpen}
     />
     {subscription&&<SubscriptionDialog key={subscription.client.id} client={subscription.client} initialView={subscription.view}
-      onClose={()=>setSubscription(null)} onSaved={async()=>{await load();setNotice('Assinatura atualizada. Consulte o histórico para ver a operação.')}}/>}
+      onClose={()=>setSubscription(null)} onSaved={async()=>{await load();setFinanceRevision(value=>value+1);setNotice('Assinatura atualizada. Consulte o histórico para ver a operação.')}}/>}
     <Dialog open={Boolean(billingClient)} onOpenChange={open=>{if(!open)setBillingClient(null)}}>
       <DialogContent className="relief-dialog">
         <DialogHeader><DialogTitle>Gerenciar isenção</DialogTitle><DialogDescription>{billingClient?.name}</DialogDescription></DialogHeader>

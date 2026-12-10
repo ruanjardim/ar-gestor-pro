@@ -97,6 +97,7 @@ export function currentCoverage(periods: readonly Coverage[], today: string) {
 }
 
 export function isSubscriptionCharge(entry: { source: string; category: string }) {
+  if (entry.source.startsWith('finance_')) return false;
   return ['client_initial_payment', 'client_payment', 'subscription_advance'].includes(entry.source)
     || ['mensalidade de cliente', 'assinatura antecipada'].includes(entry.category.trim().toLocaleLowerCase('pt-BR'));
 }

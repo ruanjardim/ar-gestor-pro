@@ -1,5 +1,18 @@
 # Histórico de atualizações
 
+## [0.3.0] - 2026-12-09
+
+### Adicionado
+
+- Gestão de contas a pagar e receber com baixas parciais, juros, multas, descontos, estornos, comprovantes e histórico auditado.
+- Contas bancárias, caixas, transferências, conciliação manual, fornecedores, categorias e centros de custo por empresa.
+- Visão executiva com acesso aos lançamentos, fluxo de caixa, DRE Gerencial por caixa ou competência e relatórios em CSV.
+- Central de Inteligência de Negócios com gráficos sobre o livro financeiro, a carteira, os vencimentos e as projeções.
+
+### Alterado
+
+- Mensalidades e recebimentos de assinaturas passam a compor o contas a receber com as proteções de cobertura e prevenção de duplicidade existentes.
+
 ## [0.2.1] - 2026-12-09
 
 ### Corrigido

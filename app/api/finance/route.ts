@@ -1,16 +1,19 @@
-import { and, desc, eq, isNotNull } from 'drizzle-orm';
-import { ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb, withClientBillingLock, type Database } from '@/db';
-import { clients, financialTransactions, subscriptionEvents, users } from '@/db/schema';
+import { randomUUID } from 'node:crypto';
+import { and, eq } from 'drizzle-orm';
+import { ensureEnterpriseFinanceSchema, ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb, withClientBillingLock, type Database } from '@/db';
+import { clients, financeEntryDetails, financialTransactions, subscriptionEvents } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireFinanceAccess, writeAudit, type SessionUser } from '@/lib/auth';
-import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '@/lib/business-date';
-import { chargeAllowed, currentCoverage, cycleCharge, isSubscriptionCharge } from '@/lib/subscription-billing';
-import { cancelledChargeAction, loadClientBilling, loadOrganizationBilling, subscriptionErrorResponse } from '@/lib/subscription-service';
+import { addDaysToDateKey, addMonthsToDateKey, isDateKey, saoPauloDateKey } from '@/lib/business-date';
+import { currentCoverage, isSubscriptionCharge } from '@/lib/subscription-billing';
+import { loadClientBilling, subscriptionErrorResponse } from '@/lib/subscription-service';
 import { SubscriptionError } from '@/lib/subscription-planning';
 import { financeComparisonWindows, type FinanceComparison, type FinanceScope } from '@/lib/finance-comparison';
+import { allocationSign, cashLines, isReceivable, ledgerCents, openTitles, readCents } from '@/lib/enterprise-finance';
+import { FinanceError, runFinanceAction } from '@/lib/finance-actions';
+import { loadFinanceLedger, type FinanceTx } from '@/lib/finance-ledger';
 
 export const dynamic = 'force-dynamic';
 const json = (data: unknown, status = 200) => Response.json(data, { status });
-const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 const monthPattern = /^\d{4}-(0[1-9]|1[0-2])$/;
 const yearPattern = /^\d{4}$/;
 const textValue = (value: unknown) => typeof value === 'string' ? value : '';
@@ -24,7 +27,7 @@ function periodBounds(searchParams: URLSearchParams) {
   const today = saoPauloDateKey();
   const requestedPeriod = searchParams.get('period') ?? searchParams.get('month');
   if (scope === 'day') {
-    const period = requestedPeriod && datePattern.test(requestedPeriod) ? requestedPeriod : today;
+    const period = requestedPeriod && isDateKey(requestedPeriod) ? requestedPeriod : today;
     return { scope, period, start: period, next: addDaysToDateKey(period, 1) };
   }
   if (scope === 'year') {
@@ -39,11 +42,15 @@ function isInPeriod(value: string | null, start: string, next: string) {
   return Boolean(value && value >= start && value < next);
 }
 
-function sumByType(rows: Array<{ type: string; amount: number }>) {
-  return rows.reduce((totals, row) => {
-    if (row.type === 'income' || row.type === 'expense' || row.type === 'investment') totals[row.type] += row.amount;
-    return totals;
-  }, { income: 0, expense: 0, investment: 0 });
+function sumByType(rows: Array<{ type: string; amount: number; source?: string }>) {
+  const cents = { income: 0, expense: 0, investment: 0 };
+  for (const row of rows) {
+    const type = row.type === 'cost' ? 'expense' : row.type;
+    if (type === 'income' || type === 'expense' || type === 'investment') {
+      cents[type] += ledgerCents(row.amount) * allocationSign({ source: row.source ?? '' });
+    }
+  }
+  return { income: cents.income / 100, expense: cents.expense / 100, investment: cents.investment / 100 };
 }
 
 async function ownedClient(organizationId: number, clientId: number | null) {
@@ -55,14 +62,11 @@ async function ownedClient(organizationId: number, clientId: number | null) {
   return client ?? null;
 }
 
-type FinanceTx = Parameters<Parameters<Database['transaction']>[0]>[0];
 const transactionScope = (organizationId: number, id: number) => and(
   eq(financialTransactions.id, id), eq(financialTransactions.organizationId, organizationId),
 );
 
 async function changeTransaction(user: SessionUser, id: number, action: (tx: FinanceTx, entry: typeof financialTransactions.$inferSelect) => Promise<void>) {
-  const ready = await ensureSubscriptionBillingSchema();
-  if (!ready) throw new SubscriptionError('Não foi possível verificar vínculos de assinatura. Tente novamente.', 503);
   const db = getDb();
   const scope = transactionScope(user.organizationId, id);
   const [reference] = await db.select({ clientId: financialTransactions.clientId }).from(financialTransactions).where(scope).limit(1);
@@ -74,8 +78,11 @@ async function changeTransaction(user: SessionUser, id: number, action: (tx: Fin
     const [link] = await tx.select({ id: subscriptionEvents.id }).from(subscriptionEvents).where(and(
       eq(subscriptionEvents.organizationId, user.organizationId), eq(subscriptionEvents.financialTransactionId, id),
     )).limit(1);
-    if (link || existing.status === 'cancelled') {
-      throw new SubscriptionError('Este lançamento faz parte do histórico de uma assinatura e está protegido.', 409);
+    const [details] = await tx.select({ id: financeEntryDetails.transactionId }).from(financeEntryDetails).where(and(
+      eq(financeEntryDetails.organizationId, user.organizationId), eq(financeEntryDetails.transactionId, id),
+    )).limit(1);
+    if (link || details || existing.status === 'cancelled') {
+      throw new SubscriptionError('Este lançamento faz parte do histórico de uma assinatura ou do fluxo financeiro auditado.', 409);
     }
     await action(tx, existing);
   });
@@ -83,62 +90,31 @@ async function changeTransaction(user: SessionUser, id: number, action: (tx: Fin
   else await change(db);
 }
 
+async function financeReady() {
+  return (await Promise.all([
+    ensureFinancialPlanningSchema(), ensureSubscriptionBillingSchema(), ensureEnterpriseFinanceSchema(),
+  ])).every(Boolean);
+}
+
 export async function GET(request: Request) {
   try {
     const user = await requireFinanceAccess(request);
-    if (!await ensureFinancialPlanningSchema()) return json({ error: 'Não foi possível preparar o planejamento financeiro.' }, 503);
+    if (!await financeReady()) return json({ error: 'Não foi possível preparar o planejamento financeiro.' }, 503);
     const bounds = periodBounds(new URL(request.url).searchParams);
     const today = saoPauloDateKey();
-    const db = getDb();
-    const subscriptionsReady = await ensureSubscriptionBillingSchema();
-    const [rawTransactions, clientRows, receiptLinks] = await Promise.all([
-      db.select({
-        id: financialTransactions.id,
-        clientId: financialTransactions.clientId,
-        clientName: clients.name,
-        createdByName: users.name,
-        type: financialTransactions.type,
-        category: financialTransactions.category,
-        description: financialTransactions.description,
-        amount: financialTransactions.amount,
-        transactionDate: financialTransactions.transactionDate,
-        status: financialTransactions.status,
-        settledDate: financialTransactions.settledDate,
-        source: financialTransactions.source,
-        createdAt: financialTransactions.createdAt,
-      }).from(financialTransactions)
-        .leftJoin(clients, and(eq(financialTransactions.clientId, clients.id), eq(clients.organizationId, user.organizationId)))
-        .leftJoin(users, eq(financialTransactions.createdBy, users.id))
-        .where(eq(financialTransactions.organizationId, user.organizationId))
-        .orderBy(desc(financialTransactions.transactionDate), desc(financialTransactions.id)),
-      db.select({
-        id: clients.id,
-        name: clients.name,
-        amount: clients.amount,
-        dueDate: clients.dueDate,
-        billingStatus: clients.billingStatus,
-        billingEndsAt: clients.billingEndsAt,
-      }).from(clients).where(eq(clients.organizationId, user.organizationId)).orderBy(clients.name),
-      subscriptionsReady ? db.select({ id: subscriptionEvents.financialTransactionId, action: subscriptionEvents.action }).from(subscriptionEvents)
-        .where(and(eq(subscriptionEvents.organizationId, user.organizationId), isNotNull(subscriptionEvents.financialTransactionId))) : [],
-    ]);
-
-    const lockedReceipts = new Set(receiptLinks.map(link => link.id));
-    const cancelled = new Set(receiptLinks.filter(link => link.action === cancelledChargeAction).map(link => link.id));
-    const transactionRows = rawTransactions.map(row => ({ ...row, status: cancelled.has(row.id) ? 'cancelled' : row.status }));
-    const plannedSubscriptions = transactionRows.filter(row =>
-      row.status === 'planned' && row.type === 'income' && row.clientId !== null && isSubscriptionCharge(row));
-    const coverageFrom = plannedSubscriptions.reduce((date, row) => row.transactionDate < date ? row.transactionDate : date, today);
-    const billing = subscriptionsReady ? await loadOrganizationBilling(user.organizationId, coverageFrom) : null;
-    const coveredCharges = new Set(plannedSubscriptions.filter(row => row.clientId !== null
-      && currentCoverage(billing?.periods.get(row.clientId) ?? [], row.transactionDate)?.kind === 'paid').map(row => row.id));
+    const { entries: transactionRows, clientRows, subscriptionDues } = await getDb().transaction(tx =>
+      loadFinanceLedger(user.organizationId, today, tx));
     const transactions = transactionRows.filter((row) => {
       const effectiveDate = row.status === 'realized' ? (row.settledDate || row.transactionDate) : row.transactionDate;
       return isInPeriod(effectiveDate, bounds.start, bounds.next);
-    }).map(row => ({ ...row, immutable: row.status === 'cancelled' || lockedReceipts.has(row.id) }));
+    }).map(({ details, protected: locked, covered: _covered, ...row }) => ({
+      ...row, immutable: row.status === 'cancelled' || locked || Boolean(details),
+    }));
     const realizedAll = transactionRows.filter((row) => row.status === 'realized');
     const realizedPeriod = transactions.filter((row) => row.status === 'realized');
-    const plannedPeriod = transactions.filter((row) => row.status === 'planned' && !coveredCharges.has(row.id));
+    const titles = openTitles(transactionRows, subscriptionDues, today, new Map()).filter(row => row.openCents > 0);
+    const plannedPeriod = titles.flatMap(row => row.entry && isInPeriod(row.dueDate, bounds.start, bounds.next)
+      ? [{ type: row.entry.type, amount: row.openCents / 100 }] : []);
     const ledgerTotals = sumByType(realizedAll);
     const realizedTotals = sumByType(realizedPeriod);
     const plannedTotals = sumByType(plannedPeriod);
@@ -155,58 +131,27 @@ export async function GET(request: Request) {
         };
       }
     }
-    const plannedIncome = transactionRows.filter(row => row.status === 'planned' && row.type === 'income' && !coveredCharges.has(row.id));
-    const plannedClientDueKeys = new Set(plannedIncome.filter(row => row.clientId).map(row => `${row.clientId}:${row.transactionDate}`));
-    const clientReceivables = clientRows
-      .filter((client) => client.amount > 0
-        && chargeAllowed(client, billing?.periods.get(client.id) ?? [], today)
-        && !plannedClientDueKeys.has(`${client.id}:${client.dueDate}`))
-      .map((client) => ({
-        id: `client-${client.id}-${client.dueDate}`,
-        source: 'client_due',
-        clientId: client.id,
-        clientName: client.name,
-        description: `Assinatura de ${client.name}`,
-        dueDate: client.dueDate,
-        amount: cycleCharge(client.amount, billing?.settings.get(client.id)),
-        overdue: client.dueDate < today,
-      }));
-    const plannedReceivables = plannedIncome
-      .map((row) => ({
-        id: `transaction-${row.id}`,
-        transactionId: row.id,
-        source: 'planned_transaction',
-        clientId: row.clientId,
-        clientName: row.clientName,
-        description: row.description,
-        dueDate: row.transactionDate,
-        amount: row.amount,
-        overdue: row.transactionDate < today,
-      }));
-    const payables = transactionRows
-      .filter((row) => row.status === 'planned' && (row.type === 'expense' || row.type === 'investment'))
-      .map((row) => ({
-        id: `transaction-${row.id}`,
-        transactionId: row.id,
-        source: 'planned_transaction',
-        type: row.type,
-        description: row.description,
-        dueDate: row.transactionDate,
-        amount: row.amount,
-        overdue: row.transactionDate < today,
-      }));
-    const receivables = [...clientReceivables, ...plannedReceivables];
+    const toAccount = (row: typeof titles[number]) => ({
+      id: row.entry ? 'transaction-' + row.id : row.id, transactionId: row.entry?.id,
+      source: row.entry ? 'planned_transaction' : 'client_due', type: row.entry?.type,
+      clientId: row.clientId, clientName: row.counterparty, description: row.description,
+      dueDate: row.dueDate, amount: row.openCents / 100, overdue: row.overdue,
+    });
+    const receivables = titles.filter(isReceivable).map(toAccount);
+    const payables = titles.filter(row => !isReceivable(row)).map(toAccount);
     const inScopeOrOverdue = <T extends { dueDate: string; overdue: boolean }>(row: T) => row.overdue || isInPeriod(row.dueDate, bounds.start, bounds.next);
     const scopedReceivables = receivables.filter(inScopeOrOverdue);
     const scopedPayables = payables.filter(inScopeOrOverdue);
-    const currentBalance = ledgerTotals.income - ledgerTotals.expense - ledgerTotals.investment;
-    const receivable = receivables.reduce((total, row) => total + row.amount, 0);
-    const payable = payables.reduce((total, row) => total + row.amount, 0);
+    const currentBalance = cashLines(transactionRows).filter(line => line.date <= today)
+      .reduce((total, line) => total + line.cashDelta, 0) / 100;
+    const sumAccounts = (rows: Array<{ amount: number }>) => rows.reduce((total, row) => total + ledgerCents(row.amount), 0) / 100;
+    const receivable = sumAccounts(receivables);
+    const payable = sumAccounts(payables);
 
     return json({
       ...bounds,
       transactions,
-      clients: clientRows.map(({ billingStatus: _billingStatus, billingEndsAt: _billingEndsAt, ...client }) => client),
+      clients: clientRows.map(({ id, name, amount, dueDate }) => ({ id, name, amount, dueDate })),
       accounts: { receivable: scopedReceivables, payable: scopedPayables },
       comparison,
       summary: {
@@ -217,8 +162,8 @@ export async function GET(request: Request) {
         receivable,
         payable,
         projectedBalance: currentBalance + receivable - payable,
-        overdueReceivable: receivables.filter((row) => row.overdue).reduce((total, row) => total + row.amount, 0),
-        overduePayable: payables.filter((row) => row.overdue).reduce((total, row) => total + row.amount, 0),
+        overdueReceivable: sumAccounts(receivables.filter(row => row.overdue)),
+        overduePayable: sumAccounts(payables.filter(row => row.overdue)),
       },
     });
   } catch (error) {
@@ -230,7 +175,7 @@ export async function POST(request: Request) {
   try {
     ensureSameOrigin(request);
     const user = await requireFinanceAccess(request);
-    if (!await ensureFinancialPlanningSchema()) return json({ error: 'Não foi possível preparar o planejamento financeiro.' }, 503);
+    if (!await financeReady()) return json({ error: 'Não foi possível preparar o planejamento financeiro.' }, 503);
     const body = await request.json() as Record<string, unknown>;
     const action = textValue(body.action);
     const db = getDb();
@@ -241,17 +186,17 @@ export async function POST(request: Request) {
       const status = (textValue(body.status) || 'realized') as TransactionStatus;
       const category = textValue(body.category).trim().slice(0, 100);
       const description = textValue(body.description).trim().slice(0, 300);
-      const amount = Number(body.amount);
+      const cents = readCents(body.amount);
       const transactionDate = textValue(body.transactionDate);
       const clientId = body.clientId ? Number(body.clientId) : null;
       if (!['income', 'expense', 'investment'].includes(type) || !['realized', 'planned'].includes(status)
-        || !category || !description || !Number.isFinite(amount) || amount <= 0 || !datePattern.test(transactionDate)) {
+        || !category || !description || !cents || !isDateKey(transactionDate)) {
         return json({ error: 'Preencha tipo, situação, categoria, descrição, valor e data corretamente.' }, 400);
       }
       if (clientId && !await ownedClient(user.organizationId, clientId)) return json({ error: 'Cliente inválido para esta empresa.' }, 400);
       if (type !== 'income' && clientId) return json({ error: 'Somente receitas podem ser vinculadas a clientes.' }, 400);
       const values = {
-        clientId, type, category, description, amount, transactionDate, status,
+        clientId, type, category, description, amount: cents / 100, transactionDate, status,
         settledDate: status === 'realized' ? transactionDate : null,
       };
       if (action === 'createTransaction') {
@@ -274,7 +219,7 @@ export async function POST(request: Request) {
     } else if (action === 'settleTransaction') {
       const id = Number(body.id);
       const settledDate = textValue(body.settledDate) || saoPauloDateKey();
-      if (!Number.isInteger(id) || !datePattern.test(settledDate)) return json({ error: 'Lançamento ou data de baixa inválidos.' }, 400);
+      if (!Number.isInteger(id) || !isDateKey(settledDate)) return json({ error: 'Lançamento ou data de baixa inválidos.' }, 400);
       await changeTransaction(user, id, async (tx, existing) => {
         if (existing.status !== 'planned') throw new SubscriptionError('Este lançamento já está realizado.', 409);
         if (existing.clientId && existing.type === 'income' && isSubscriptionCharge(existing)) {
@@ -287,32 +232,10 @@ export async function POST(request: Request) {
         await writeAudit(user, 'settle_financial_transaction', 'financial_transaction', id, `${settledDate}: ${existing.description}`, tx);
       });
     } else if (action === 'reconcileBalance') {
-      const targetBalance = Number(body.targetBalance);
-      const transactionDate = textValue(body.transactionDate) || saoPauloDateKey();
-      if (!Number.isFinite(targetBalance) || !datePattern.test(transactionDate)) return json({ error: 'Informe o saldo real da conta e a data da conciliação.' }, 400);
-      const rows = await db.select({ type: financialTransactions.type, amount: financialTransactions.amount })
-        .from(financialTransactions)
-        .where(and(eq(financialTransactions.organizationId, user.organizationId), eq(financialTransactions.status, 'realized')));
-      const totals = sumByType(rows);
-      const currentBalance = totals.income - totals.expense - totals.investment;
-      const difference = Math.round((targetBalance - currentBalance) * 100) / 100;
-      if (Math.abs(difference) >= 0.01) {
-        const type: TransactionType = difference > 0 ? 'income' : 'expense';
-        const [created] = await db.insert(financialTransactions).values({
-          organizationId: user.organizationId,
-          createdBy: user.id,
-          type,
-          category: 'Conciliação de saldo',
-          description: `Ajuste de conciliação para saldo real de ${targetBalance.toFixed(2)}`,
-          amount: Math.abs(difference),
-          transactionDate,
-          status: 'realized',
-          settledDate: transactionDate,
-          source: 'balance_adjustment',
-          createdAt: new Date().toISOString(),
-        }).$returningId();
-        await writeAudit(user, 'reconcile_financial_balance', 'financial_transaction', created.id, `saldo ${currentBalance.toFixed(2)} → ${targetBalance.toFixed(2)}`);
-      }
+      await runFinanceAction(user, {
+        action: 'adjustBalance', requestId: randomUUID(), amount: body.targetBalance,
+        transactionDate: textValue(body.transactionDate) || saoPauloDateKey(), reason: 'Conciliação do caixa geral',
+      });
     } else if (action === 'deleteTransaction') {
       const id = Number(body.id);
       if (!Number.isInteger(id)) return json({ error: 'Lançamento inválido.' }, 400);
@@ -325,6 +248,7 @@ export async function POST(request: Request) {
     }
     return json({ ok: true });
   } catch (error) {
+    if (error instanceof FinanceError) return json({ error: error.message }, error.status);
     return authErrorResponse(error) ?? subscriptionErrorResponse(error)
       ?? json({ error: error instanceof Error ? error.message : 'Falha ao salvar o lançamento.' }, 500);
   }

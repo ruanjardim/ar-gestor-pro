@@ -10,6 +10,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '../lib/business-date.ts';
+import { accountsBalances, preparedFinance } from '../lib/finance-analytics.ts';
+import { financialResult } from '../lib/enterprise-finance.ts';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const mock = new URL('./fixtures/subscription-whatsapp.mjs', import.meta.url).href;
@@ -490,6 +492,120 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     const [messageLogs] = await conn.query('SELECT client_id, status FROM message_logs');
     assert.deepEqual(messageLogs.map(row => [row.client_id, row.status]), [[105, 'delivered']]);
     t.diagnostic('Três execuções da automação realizaram um envio simulado, com retorno assinado do webhook.');
+
+    await t.test('livro Enterprise preserva o principal, saldos e isolamento em operações concorrentes', async () => {
+      const path = '/api/finance/enterprise';
+      const initial = await withOwner(path);
+      assert.equal(initial.status, 200, JSON.stringify(initial.body));
+      assert.equal((await request(path, { cookie: member })).status, 403);
+      const read = async (cookie = owner) => {
+        const result = await request(path, { cookie });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        return result.body;
+      };
+      const send = (action, fields, cookie = owner, requestId = randomUUID()) =>
+        request(path, { cookie, body: { action, requestId, ...fields } });
+      const save = async (action, fields, cookie = owner) => {
+        const result = await send(action, fields, cookie);
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        return result.body;
+      };
+      const baseline = preparedFinance(initial.body);
+      assert.ok(baseline.titles.some(row => row.subscription && row.status === 'settled'));
+      assert.equal(baseline.titles.filter(row => row.clientId === 101 && row.openCents > 0 && row.dueDate === combinedMonths).length, 1);
+      assert.ok(!baseline.titles.some(row => row.clientId === 101 && row.subscription && row.openCents > 0 && row.dueDate < combinedMonths));
+      await save('account', { name: 'Banco QA', kind: 'bank', amount: '1000,01', transactionDate: today });
+      await save('account', { name: 'Caixa QA', kind: 'cash', amount: '0', transactionDate: today });
+      await save('account', { name: 'Banco isolado', kind: 'bank', amount: '999', transactionDate: today }, other);
+      const [catalog, isolated] = await Promise.all([read(), read(other)]);
+      const bank = catalog.accounts.find(row => row.name === 'Banco QA').id;
+      const cash = catalog.accounts.find(row => row.name === 'Caixa QA').id;
+      const foreign = isolated.accounts.find(row => row.name === 'Banco isolado').id;
+      const transfer = { fromAccountId: bank, toAccountId: cash, amount: '200,10', transactionDate: today, description: 'Transferência QA' };
+      const key = randomUUID();
+      const repeats = await Promise.all([send('transfer', transfer, owner, key), send('transfer', transfer, owner, key)]);
+      assert.deepEqual(repeats.map(row => row.status), [200, 200]);
+      assert.deepEqual(repeats.map(row => row.body.replayed).sort((a, b) => Number(a) - Number(b)), [false, true]);
+      assert.equal((await send('transfer', { ...transfer, amount: '10' }, owner, key)).status, 409);
+      assert.equal((await send('transfer', { ...transfer, toAccountId: foreign })).status, 400);
+      let data = await read();
+      let model = preparedFinance(data);
+      assert.equal(data.entries.filter(row => row.type === 'transfer').length, 2);
+      assert.equal(accountsBalances(model.cash, today).get(bank), 79991);
+      assert.equal(accountsBalances(model.cash, today).get(cash), 20010);
+      assert.deepEqual(financialResult(model.cash), financialResult(baseline.cash));
+
+      await save('classification', { kind: 'category', type: 'expense', name: 'Tecnologia' });
+      await save('classification', { kind: 'cost_center', name: 'Operações' });
+      await save('classification', { kind: 'supplier', name: 'Fornecedor QA', reference: 'financeiro@example.test' });
+      const classification = (await read()).classifications;
+      const parentId = classification.find(row => row.name === 'Tecnologia').id;
+      const costCenterId = classification.find(row => row.kind === 'cost_center').id;
+      const supplierId = classification.find(row => row.kind === 'supplier').id;
+      await save('classification', { kind: 'category', type: 'expense', name: 'Software', parentId });
+      const categoryId = (await read()).classifications.find(row => row.name === 'Software').id;
+
+      await save('schedule', { type: 'expense', description: 'Software QA', amount: '100,01', categoryId, costCenterId, supplierId,
+        issueDate: today, competenceDate: addDaysToDateKey(today, -1), transactionDate: today });
+      const initialTitle = preparedFinance(await read()).titles.find(row => row.description === 'Software QA');
+      const id = initialTitle.entry.id;
+      const partial = { id, principal: '60', interest: '1,13', penalty: '0,20', discount: '1,33', transactionDate: today, accountId: bank };
+      await save('settle', partial);
+      data = await read();
+      model = preparedFinance(data);
+      assert.equal(model.titles.find(row => row.entry?.id === id).openCents, 4001);
+      assert.equal(model.titles.find(row => row.entry?.id === id).status, 'partial');
+      const first = data.entries.find(row => row.details?.obligationId === id);
+      assert.equal(first.amount, 60);
+      assert.equal(first.details.categoryId, categoryId);
+      assert.equal((await withOwner('/api/finance', { action: 'deleteTransaction', id })).status, 409);
+      assert.equal((await send('settle', partial, other)).status, 404);
+      const simultaneous = await Promise.all(Array.from({ length: 2 }, () => send('settle', {
+        id, principal: '40,01', transactionDate: today, accountId: bank,
+      })));
+      assert.deepEqual(simultaneous.map(row => row.status).sort((a, b) => a - b), [200, 409]);
+      const afterSettlement = preparedFinance(await read());
+      assert.equal(afterSettlement.titles.find(row => row.entry?.id === id).status, 'settled');
+      assert.equal(accountsBalances(afterSettlement.cash, today).get(bank), 69990);
+      await save('reverse', { id: first.id, transactionDate: today, reason: 'Estorno confirmado pelo fornecedor' });
+      assert.equal((await send('reverse', { id: first.id, transactionDate: today, reason: 'Repetição' })).status, 409);
+      await save('reconcile', { id: first.id, transactionDate: today, reference: 'Extrato QA' });
+      const file = { id, name: 'comprovante.pdf', bytes: Buffer.from('%PDF-1.7\ncomprovante QA\n').toString('base64') };
+      await save('attach', file);
+      await save('attach', file);
+      assert.equal((await send('attach', { ...file, bytes: Buffer.from('formato indevido').toString('base64') })).status, 400);
+      data = await read();
+      model = preparedFinance(data);
+      assert.equal(model.titles.find(row => row.entry?.id === id).openCents, 6000);
+      assert.equal(accountsBalances(model.cash, today).get(bank), 75990);
+      assert.equal(financialResult(model.cash).expense - financialResult(baseline.cash).expense, 4001);
+      assert.equal(financialResult(model.accrual).expense - financialResult(baseline.accrual).expense, 10001);
+      assert.equal(data.entries.find(row => row.id === first.id).details.reconciliationReference, 'Extrato QA');
+      assert.ok(data.history.some(row => row.action === 'reverse' && row.detail.includes('Estorno confirmado')));
+      const files = data.receipts.filter(row => row.transactionId === id);
+      assert.equal(files.length, 1);
+      const receipt = await request(path + '?receipt=' + files[0].id, { cookie: owner });
+      assert.equal(receipt.status, 200);
+      assert.match(receipt.headers.get('content-disposition'), /attachment/);
+      assert.equal((await request(path + '?receipt=' + files[0].id, { cookie: other })).status, 404);
+      assert.ok(!(await read(other)).entries.some(row => row.id === id));
+      assert.equal((await send('cancel', { id, reason: 'Ainda tem baixas' })).status, 409);
+
+      await save('schedule', { type: 'income', description: 'Recebível parcelado QA', amount: '100,01', category: 'Serviço',
+        issueDate: today, competenceDate: today, transactionDate: today, schedule: 'installments', count: 3, interval: 1 });
+      const allTitles = preparedFinance(await read()).titles;
+      const installments = allTitles.filter(row => row.description.startsWith('Recebível parcelado QA'));
+      assert.equal(installments.length, 3);
+      assert.equal(installments.reduce((sum, row) => sum + row.cents, 0), 10001);
+      await save('cancel', { id: installments[0].entry.id, reason: 'Ocorrência anulada com justificativa' });
+      assert.equal(preparedFinance(await read()).titles.find(row => row.id === installments[0].id).status, 'cancelled');
+      const transferId = data.entries.find(row => row.type === 'transfer').id;
+      await save('reverse', { id: transferId, transactionDate: today, reason: 'Transferência devolvida' });
+      const reversedTransfer = preparedFinance(await read());
+      assert.equal(accountsBalances(reversedTransfer.cash, today).get(cash), 0);
+      assert.equal(accountsBalances(reversedTransfer.cash, today).get(bank), 96000);
+      assert.deepEqual(financialResult(reversedTransfer.cash), financialResult(model.cash));
+    });
   } catch (error) {
     if (log) t.diagnostic(log);
     throw error;
