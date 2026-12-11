@@ -1,7 +1,7 @@
 import { and, count, desc, eq, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import { ensureBillingPushSchema, ensureSubscriptionBillingSchema, getDb, withBillingPushJobLock, type Database } from '@/db';
 import { billingPushDeliveries, billingPushNotifications, billingPushPreferences, billingPushSubscriptions, clients, organizations, users } from '@/db/schema';
-import { billingAlertText, billingAlertTitle, billingLocalTime, defaultBillingPreferences, selectBillingAlerts, summarizeBillingAlerts, type BillingInbox, type BillingPreferences, type BillingSummary } from '@/lib/billing-alerts';
+import { billingAlertText, billingAlertTitle, billingLocalTime, defaultBillingPreferences, selectBillingAlerts, summarizeBillingAlerts, type BillingInbox, type BillingNotificationSettings, type BillingPreferences, type BillingSummary } from '@/lib/billing-alerts';
 import { billingVapidDetails, pushEndpointHash, pushErrorStatus, sendBillingPush, type DeviceSubscription } from '@/lib/billing-push-transport';
 import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { chargeAllowed, cycleCharge } from '@/lib/subscription-billing';
@@ -23,16 +23,35 @@ const noticeColumns = {
   overdueCents: billingPushNotifications.overdueCents,
 };
 
+const billingNoticeScope = (user: Owner) => and(
+  eq(billingPushNotifications.organizationId, user.organizationId), eq(billingPushNotifications.userId, user.id),
+);
+
+export async function getBillingNotificationSettings(user: Owner): Promise<BillingNotificationSettings> {
+  const [preferences] = await getDb().select(preferenceColumns).from(billingPushPreferences)
+    .where(and(eq(billingPushPreferences.organizationId, user.organizationId), eq(billingPushPreferences.userId, user.id))).limit(1);
+  return { preferences: preferences ?? defaultBillingPreferences, vapidPublicKey: billingVapidDetails()?.publicKey ?? null };
+}
+
+export async function countBillingNotices(user: Owner) {
+  const [counts] = await getDb().select({
+    total: count(),
+    unread: sql<number>`COALESCE(SUM(${billingPushNotifications.readAt} IS NULL), 0)`.mapWith(Number),
+  }).from(billingPushNotifications).where(billingNoticeScope(user));
+  return counts;
+}
+
+export function listBillingNotices(user: Owner, limit: number, unreadOnly = false) {
+  return getDb().select(noticeColumns).from(billingPushNotifications)
+    .where(and(billingNoticeScope(user), unreadOnly ? isNull(billingPushNotifications.readAt) : undefined))
+    .orderBy(desc(billingPushNotifications.createdAt), desc(billingPushNotifications.id)).limit(limit);
+}
+
 export async function getBillingInbox(user: Owner): Promise<BillingInbox> {
-  const db = getDb();
-  const scope = and(eq(billingPushNotifications.organizationId, user.organizationId), eq(billingPushNotifications.userId, user.id));
-  const [[preferences], notifications, [unread]] = await Promise.all([
-    db.select(preferenceColumns).from(billingPushPreferences)
-      .where(and(eq(billingPushPreferences.organizationId, user.organizationId), eq(billingPushPreferences.userId, user.id))).limit(1),
-    db.select(noticeColumns).from(billingPushNotifications).where(scope).orderBy(desc(billingPushNotifications.id)).limit(50),
-    db.select({ total: count() }).from(billingPushNotifications).where(and(scope, isNull(billingPushNotifications.readAt))),
+  const [settings, notifications, counts] = await Promise.all([
+    getBillingNotificationSettings(user), listBillingNotices(user, 50), countBillingNotices(user),
   ]);
-  return { preferences: preferences ?? defaultBillingPreferences, notifications, unread: unread.total, vapidPublicKey: billingVapidDetails()?.publicKey ?? null };
+  return { ...settings, notifications, unread: counts.unread };
 }
 
 export async function saveBillingPreferences(user: Owner, preferences: BillingPreferences) {
@@ -40,9 +59,9 @@ export async function saveBillingPreferences(user: Owner, preferences: BillingPr
     .onDuplicateKeyUpdate({ set: preferences });
 }
 
-export async function markBillingRead(user: Owner, id?: number) {
-  await getDb().update(billingPushNotifications).set({ readAt: new Date().toISOString() }).where(and(
-    eq(billingPushNotifications.organizationId, user.organizationId), eq(billingPushNotifications.userId, user.id),
+export async function markBillingRead(user: Owner, id?: number, db: Pick<Database, 'update'> = getDb()) {
+  await db.update(billingPushNotifications).set({ readAt: new Date().toISOString() }).where(and(
+    billingNoticeScope(user),
     isNull(billingPushNotifications.readAt), id === undefined ? undefined : eq(billingPushNotifications.id, id),
   ));
 }
@@ -101,7 +120,7 @@ export async function testBillingDevice(user: Owner, endpoint: string) {
   try {
     await sendBillingPush(toDeviceSubscription(device), {
       title: 'AR Gestor Pro — Teste de notificações',
-      body: 'Este dispositivo pode receber os alertas da Central Inteligente de Cobranças.',
+      body: 'Este dispositivo pode receber os alertas de cobrança do AR Gestor Pro.',
       tag: 'billing-push-test',
     }, 60);
   } catch (error) {

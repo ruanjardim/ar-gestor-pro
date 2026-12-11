@@ -6,6 +6,7 @@ import {
   index,
   int,
   mysqlTable,
+  primaryKey,
   text,
   uniqueIndex,
   varchar,
@@ -78,6 +79,13 @@ export const billingPushDeliveries = mysqlTable('billing_push_deliveries', {
   uniqueIndex('idx_billing_push_delivery').on(table.notificationId, table.subscriptionId),
   index('idx_billing_push_queue').on(table.state, table.billingDay, table.nextAttemptAt),
 ]);
+
+export const notificationReads = mysqlTable('notification_reads', {
+  organizationId: int('organization_id').notNull(),
+  userId: int('user_id').notNull(),
+  notificationKey: varchar('notification_key', { length: 100 }).notNull(),
+  readAt: varchar('read_at', { length: 35 }).notNull(),
+}, (table) => [primaryKey({ columns: [table.organizationId, table.userId, table.notificationKey] })]);
 
 export const categories = mysqlTable('categories', {
   id: int('id').autoincrement().primaryKey(),

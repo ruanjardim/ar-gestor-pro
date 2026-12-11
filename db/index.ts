@@ -8,6 +8,7 @@ import { applySubscriptionBillingSchema, hasSubscriptionBillingSchema } from '..
 import { applyBillingPushSchema, hasBillingPushSchema } from '../scripts/billing-push-schema.mjs';
 import { applyEnterpriseFinanceSchema, hasEnterpriseFinanceSchema } from '../scripts/enterprise-finance-schema.mjs';
 import { applyAppLicenseSchema, hasAppLicenseSchema } from '../scripts/app-license-schema.mjs';
+import { applyNotificationReadSchema, hasNotificationReadSchema } from '../scripts/notification-read-schema.mjs';
 import * as schema from './schema';
 
 export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
@@ -25,6 +26,7 @@ const globalDatabase = globalThis as unknown as {
   arGestorBillingPushSchema?: Promise<boolean>;
   arGestorEnterpriseFinanceSchema?: Promise<boolean>;
   arGestorAppLicenseSchema?: Promise<boolean>;
+  arGestorNotificationReadSchema?: Promise<boolean>;
 };
 
 const clientDevicesSchemaSql = `
@@ -352,6 +354,27 @@ export function ensureAppLicenseSchema() {
     return ready;
   });
   return globalDatabase.arGestorAppLicenseSchema;
+}
+
+export function ensureNotificationReadSchema() {
+  globalDatabase.arGestorNotificationReadSchema ??= (async () => {
+    const pool = getPool();
+    if (await hasNotificationReadSchema(pool)) return true;
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 5) AS acquired', [schemaMigrationsLock]);
+      if (Number(rows[0]?.acquired) !== 1) return false;
+      await applyNotificationReadSchema(connection);
+      return true;
+    } finally { connection.destroy(); }
+  })().catch(() => {
+    console.error('[database] Não foi possível preparar o registro de leitura das notificações.');
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorNotificationReadSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorNotificationReadSchema;
 }
 
 export class ClientBillingLockTimeoutError extends Error {

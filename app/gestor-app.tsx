@@ -3,7 +3,7 @@
 import { type SyntheticEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  AlarmClock, ArrowLeft, BarChart3, Building2, CalendarDays, ChevronDown, ChevronRight,
+  AlarmClock, ArrowLeft, BarChart3, Bell, Building2, CalendarDays, ChevronDown, ChevronRight,
   CreditCard, Download, FileText, FileUp, Gem, Gift, Info, KeyRound, Landmark, LayoutDashboard, LogOut,
   Lock, MessageCircle, MessagesSquare, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings,
   ShieldCheck, StickyNote, Tags, Trash2, Unlock, UserPlus, Users, WalletCards, X,
@@ -28,7 +28,8 @@ import ClientPhonesEditor from '@/app/client-phones-editor';
 import ClientRegistrationBilling from '@/app/client-registration-billing';
 import { CustomerDuplicateDialog, CustomerDuplicateReportDialog } from '@/app/customer-duplicate-dialog';
 import { DashboardOverview } from '@/components/dashboard/dashboard-overview';
-import { BillingNotificationCenter } from '@/components/dashboard/billing-notification-center';
+import { NotificationCenter } from '@/components/dashboard/notification-center';
+import { NotificationPreferences } from '@/components/dashboard/notification-preferences';
 import { PortfolioChart } from '@/components/finance/finance-charts';
 import { BillingWhatsAppDialog, type BillingWhatsAppDraft } from '@/app/billing-whatsapp-dialog';
 import { BrandLockup } from '@/components/brand-mark';
@@ -232,6 +233,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const registrationRequestId = useRef('');
   const fromBillingAlert = typeof window !== 'undefined' && window.location.pathname + window.location.search === billingPendingPath;
   const [view,setView]=useState<View>(fromBillingAlert ? 'due' : 'dashboard');
+  const [showNotificationPreferences,setShowNotificationPreferences]=useState(false);
   const [financeSection,setFinanceSection]=useState<FinanceSection>('overview');
   const [financeMenuOpen,setFinanceMenuOpen]=useState<boolean|null>(null);
   const [financeRevision,setFinanceRevision]=useState(0);
@@ -245,6 +247,9 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       document.getElementById('client-list-title')?.focus();
     }
   }, [view]);
+  useEffect(() => {
+    if (view === 'profile' && showNotificationPreferences) document.getElementById('profile-notification-title')?.focus();
+  }, [view, showNotificationPreferences]);
   const [data,setData]=useState<DataState>(emptyData);
   const [dataLoading,setDataLoading]=useState(true);
   const [customerOpen,setCustomerOpen]=useState(false);
@@ -303,13 +308,18 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const resetCustomerForm=()=>{registrationRequestId.current='';setEditingClient(null);setClientName('');setClientWhatsapp('');setClientPhones([emptyClientPhone('Principal')]);setClientDevices([emptyClientDevice()]);resetDuplicateState()};
   const selectView = (next: View) => {
     if (registeringClient) {
-      if (customerSaving || duplicateBusy) return;
+      if (customerSaving || duplicateBusy) return false;
       resetCustomerForm();
       router.replace('/dashboard');
     }
     if (next === 'clients') setClientFilter('all');
     if (next === 'due') setPendingOnly(false);
+    if (next === 'profile') setShowNotificationPreferences(false);
     setView(next);
+    return true;
+  };
+  const openNotificationPreferences = () => {
+    if (selectView('profile')) setShowNotificationPreferences(true);
   };
   const openNewClient = () => {
     resetCustomerForm();
@@ -785,7 +795,30 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     <Panel><div className="section-toolbar"><span>{team.users.length} conta(s)</span><Button variant="outline" onClick={()=>void loadTeam()}><RefreshCw/>Atualizar</Button></div><OperationalTable rows={team.users} ordering={teamOrdering} searchLabel="Buscar pessoa na equipe" searchText={person=>[person.name,person.email].join(' ')}>{visible=><Table className="responsive-table"><TableHeader><TableRow><TableHead>Pessoa</TableHead><TableHead>Permissão</TableHead><TableHead>Status</TableHead><TableHead>Financeiro</TableHead><TableHead>Último acesso</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{visible.map(person=><TableRow key={person.id}><TableCell data-label="Pessoa"><strong>{person.name}</strong><small>{person.email}</small></TableCell><TableCell data-label="Permissão"><span className="role-pill">{person.role==='master'?'Master':'Colaborador'}</span></TableCell><TableCell data-label="Status"><span className={'status '+(person.status==='active'?'status-em-dia':'status-vencido')}>{person.status==='active'?'Ativo':'Bloqueado'}</span></TableCell><TableCell data-label="Financeiro"><span className={'status '+((person.financeAccess||person.platformAdmin)?'status-em-dia':'status-vencido')}>{person.financeAccess||person.platformAdmin?'Liberado':'Sem acesso'}</span></TableCell><TableCell data-label="Último acesso">{person.lastLoginAt?new Date(person.lastLoginAt).toLocaleString('pt-BR'):'Nunca entrou'}</TableCell><TableCell data-label="Ações"><div className="team-actions"><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setRole',{id:person.id,role:person.role==='master'?'member':'master'}).catch(error=>setNotice((error as Error).message))}>{person.role==='master'?'Tornar colaborador':'Tornar Master'}</Button><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setStatus',{id:person.id,status:person.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message))}>{person.status==='active'?'Bloquear':'Ativar'}</Button>{currentUser.platformAdmin&&!person.platformAdmin&&<Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setFinanceAccess',{id:person.id,financeAccess:!person.financeAccess}).then(()=>setNotice(person.financeAccess?'Acesso financeiro removido.':'Acesso financeiro liberado.')).catch(error=>setNotice((error as Error).message))}>{person.financeAccess?'Retirar financeiro':'Liberar financeiro'}</Button>}<Button size="sm" variant="outline" onClick={()=>{const password=prompt('Digite a nova senha temporária (mínimo 10 caracteres):');if(password)void manageUser('resetPassword',{id:person.id,password}).then(()=>setNotice('Senha redefinida.')).catch(error=>setNotice((error as Error).message))}}><KeyRound/>Nova senha</Button></div></TableCell></TableRow>)}</TableBody></Table>}</OperationalTable></Panel>
     <Panel><div className="activity-heading"><div><h2>Atividade recente</h2><p>Acompanhe separadamente as alterações em clientes e colaboradores.</p></div><fieldset className="activity-filters"><legend className="sr-only">Filtrar atividades</legend><Button className={activityFilter==='all'?'activity-filter-active':''} size="sm" variant={activityFilter==='all'?'default':'outline'} onClick={()=>setActivityFilter('all')}>Ver todas <span>{team.audit.length}</span></Button><Button className={activityFilter==='clients'?'activity-filter-active':''} size="sm" variant={activityFilter==='clients'?'default':'outline'} onClick={()=>setActivityFilter('clients')}>Clientes <span>{team.audit.filter(entry=>entry.entityType==='client').length}</span></Button><Button className={activityFilter==='team'?'activity-filter-active':''} size="sm" variant={activityFilter==='team'?'default':'outline'} onClick={()=>setActivityFilter('team')}>Colaboradores <span>{team.audit.filter(entry=>entry.entityType==='user'||entry.entityType==='session').length}</span></Button></fieldset></div><div className="audit-list">{filteredAudit.length?filteredAudit.map(entry=><div key={entry.id}><strong>{entry.userName}</strong><span>{activityLabels[entry.action]??entry.action.replaceAll('_',' ')}{entry.details?' · '+entry.details:''}</span><time>{new Date(entry.createdAt).toLocaleString('pt-BR')}</time></div>):<p className="empty-copy">Nenhuma atividade nesta categoria.</p>}</div></Panel>
   </>;
-  const profile=<><Heading icon={Settings} title="Gerenciar Perfil" subtitle="Sua conta e preferências"/><div className="team-grid"><Panel><h2>{currentUser.name}</h2><p>{currentUser.email}</p><span className="role-pill">{currentUser.role==='master'?'Master':'Colaborador'}</span><div className="profile-setting"><div><h3>Modo escuro</h3><p>Preferência salva neste dispositivo.</p></div><button className="profile-theme-switch" type="button" role="switch" aria-label="Ativar ou desativar o modo escuro" aria-checked={theme==='dark'} onClick={()=>setTheme(theme==='dark'?'light':'dark')}><span/></button></div><div className='profile-setting'><VersionLabel/><Button size='sm' variant='outline' onClick={()=>selectView('about')}><Info/>Sobre o sistema</Button></div></Panel><Panel><h2>Alterar senha</h2><form className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const response=await fetch('/api/auth',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'changePassword',currentPassword:f.get('currentPassword'),newPassword:f.get('newPassword')})});const result=await response.json() as {error?:string};if(!response.ok)throw new Error(result.error||'Não foi possível alterar a senha.');alert('Senha alterada. Entre novamente com a nova senha.');onLogout()}catch(error){setNotice((error as Error).message)}}}><Field label="Senha atual"><Input name="currentPassword" type="password" required/></Field><Field label="Nova senha"><Input name="newPassword" type="password" minLength={10} required/></Field><Button type="submit"><KeyRound/>Alterar senha</Button></form></Panel></div></>;
+  const profile = showNotificationPreferences ? <>
+    <Heading icon={Bell} id="profile-notification-title" title="Notificações" subtitle="Horários, tipos de alerta e dispositivos"/>
+    <NotificationPreferences />
+  </> : <>
+    <Heading icon={Settings} title="Gerenciar Perfil" subtitle="Sua conta e preferências"/>
+    <div className="team-grid">
+      <Panel>
+        <h2>{currentUser.name}</h2>
+        <p>{currentUser.email}</p>
+        <span className="role-pill">{currentUser.role==='master'?'Master':'Colaborador'}</span>
+        <div className="profile-setting"><VersionLabel/><Button size="sm" variant="outline" onClick={()=>selectView('about')}><Info/>Sobre o sistema</Button></div>
+      </Panel>
+      <Panel>
+        <h2>Preferências</h2>
+        <div className="profile-setting"><div><h3>Modo escuro</h3><p>Preferência salva neste dispositivo.</p></div>
+          <button className="profile-theme-switch" type="button" role="switch" aria-label="Ativar ou desativar o modo escuro" aria-checked={theme==='dark'} onClick={()=>setTheme(theme==='dark'?'light':'dark')}><span/></button>
+        </div>
+        <Button className="profile-notification-link" variant="ghost" onClick={openNotificationPreferences}>
+          <Bell aria-hidden="true"/>Notificações<ChevronRight aria-hidden="true"/>
+        </Button>
+      </Panel>
+      <Panel><h2>Alterar senha</h2><form className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const response=await fetch('/api/auth',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'changePassword',currentPassword:f.get('currentPassword'),newPassword:f.get('newPassword')})});const result=await response.json() as {error?:string};if(!response.ok)throw new Error(result.error||'Não foi possível alterar a senha.');alert('Senha alterada. Entre novamente com a nova senha.');onLogout()}catch(error){setNotice((error as Error).message)}}}><Field label="Senha atual"><Input name="currentPassword" type="password" required/></Field><Field label="Nova senha"><Input name="newPassword" type="password" minLength={10} required/></Field><Button type="submit"><KeyRound/>Alterar senha</Button></form></Panel>
+    </div>
+  </>;
   const about=<><Heading icon={Info} title="Sobre o sistema"/><AboutSystem/></>;
   const viewContent:{[K in View]:React.ReactNode}={dashboard,clients,categories,search,due,notes,reports,charts,reminders,export:exportView,whatsapp,messages,pix,finance,billing,team:teamView,organizations:organizationsView,profile,about};
 
@@ -830,9 +863,11 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     </form>
   </div>;
 
+  const notificationPreferencesView = !registeringClient && view === 'profile' && showNotificationPreferences;
   const currentPage = registeringClient ? 'Cadastrar cliente'
     : view === 'due' && pendingOnly ? 'Cobranças pendentes'
-      : view === 'finance' ? financeSections[financeSection] : views.find(item => item.key === view)?.label;
+      : notificationPreferencesView ? 'Notificações'
+        : view === 'finance' ? financeSections[financeSection] : views.find(item => item.key === view)?.label;
 
   return <div className="gestor-root">
     <a className="skip-link" href="#workspace-content">Ir para o conteúdo</a>
@@ -856,9 +891,16 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
               <span aria-hidden="true">{currentUser.name.slice(0,1).toUpperCase()}</span>
               <div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div>
             </button>
-            <BillingNotificationCenter onOpenPending={()=>{selectView('due');setPendingOnly(true)}} onOpenLicense={clientId=>{
-              const client=data.clients.find(item=>item.id===clientId);
-              if(client){selectView('clients');openEditClient(client);}
+            <NotificationCenter onOpenPreferences={openNotificationPreferences} onNavigate={async destination => {
+              if (destination.page === 'pending-billing') {
+                if (selectView('due')) setPendingOnly(true);
+                return;
+              }
+              if (!selectView('clients')) return;
+              const available = dataLoading ? await load() : data;
+              const client = available?.clients.find(item => item.id === destination.clientId);
+              if (client) openEditClient(client);
+              else setNotice('O cadastro vinculado a esta notificação está indisponível.');
             }}/>
             <ThemeToggle/>
             <Button variant="outline" size="lg" aria-label="Sair" onClick={onLogout}><LogOut aria-hidden="true"/><span className="logout-text">Sair</span></Button>
@@ -872,6 +914,12 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
               <li aria-hidden="true"><ChevronRight/></li>
               {registeringClient&&<>
                 <li><button type="button" onClick={()=>selectView('clients')}>Meus Clientes</button></li>
+                <li aria-hidden="true"><ChevronRight/></li>
+              </>}
+              {notificationPreferencesView && <>
+                <li><button type="button" onClick={() => selectView('profile')}>Perfil</button></li>
+                <li aria-hidden="true"><ChevronRight/></li>
+                <li>Preferências</li>
                 <li aria-hidden="true"><ChevronRight/></li>
               </>}
               <li aria-current="page">{currentPage}</li>

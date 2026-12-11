@@ -1,6 +1,8 @@
+export const saoPauloTimeZone = 'America/Sao_Paulo';
+
 export function saoPauloDateKey(date = new Date()) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Sao_Paulo',
+    timeZone: saoPauloTimeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',

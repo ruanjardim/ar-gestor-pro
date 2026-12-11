@@ -1,7 +1,7 @@
 import { ensureBillingPushSchema } from '@/db';
 import { authErrorResponse, ensureSameOrigin, requireUser } from '@/lib/auth';
 import { billingAlertTypes, isBillingTime, type BillingPreferences } from '@/lib/billing-alerts';
-import { BillingPushError, billingDeviceRegistered, getBillingInbox, markBillingRead, registerBillingDevice, revokeBillingDevice, saveBillingPreferences, testBillingDevice } from '@/lib/billing-push';
+import { BillingPushError, billingDeviceRegistered, getBillingInbox, getBillingNotificationSettings, markBillingRead, registerBillingDevice, revokeBillingDevice, saveBillingPreferences, testBillingDevice } from '@/lib/billing-push';
 import { parseDeviceSubscription, parsePushEndpoint } from '@/lib/billing-push-transport';
 import { readAppLicenseAlerts } from '@/lib/app-license-service';
 
@@ -22,6 +22,9 @@ export async function GET(request: Request) {
   try {
     const user = await requireUser(request);
     await ready();
+    if (new URL(request.url).searchParams.get('view') === 'preferences') {
+      return json(await getBillingNotificationSettings(user));
+    }
     const [inbox, appLicenses] = await Promise.all([
       getBillingInbox(user), readAppLicenseAlerts(user.organizationId).catch(() => []),
     ]);

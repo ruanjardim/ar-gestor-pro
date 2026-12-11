@@ -23,6 +23,7 @@ export type AppLicenseDraft = {
 
 export type AppLicenseAlert = {
   id: number; clientId: number; clientName: string; app: string; device: string; expiresOn: string; expired: boolean;
+  activatedOn: string; createdAt: string;
 };
 
 export function licenseEnd(activation: string) {

@@ -4,6 +4,7 @@ import { applySubscriptionBillingSchema, subscriptionMigrationName } from './sub
 import { applyBillingPushSchema, billingPushMigrationName } from './billing-push-schema.mjs';
 import { applyEnterpriseFinanceSchema, enterpriseFinanceMigrationName } from './enterprise-finance-schema.mjs';
 import { applyAppLicenseSchema, appLicenseMigrationName } from './app-license-schema.mjs';
+import { applyNotificationReadSchema, notificationReadMigrationName } from './notification-read-schema.mjs';
 
 const clientDevicesMigrationName = '0004_client_devices';
 const deviceLocationMigrationName = '0005_client_device_location';
@@ -246,6 +247,12 @@ async function run() {
       [appLicenseMigrationName, new Date().toISOString()],
     );
     console.log(`[migrations] ${appLicenseMigrationName} disponível.`);
+    await applyNotificationReadSchema(connection);
+    await connection.query(
+      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+      [notificationReadMigrationName, new Date().toISOString()],
+    );
+    console.log(`[migrations] ${notificationReadMigrationName} disponível.`);
   } finally {
     if (lockAcquired) await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
     await connection.end();

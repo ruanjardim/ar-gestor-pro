@@ -1,5 +1,13 @@
 # Histórico de atualizações
 
+## [0.5.0] - 2026-12-10
+
+### Alterado
+
+- O sino abre um histórico compacto com resumo, data e ação para marcar cada aviso como lido. Os filtros ficam no menu de opções.
+- Horário, tipos de alerta e controles do aparelho ficam em Perfil → Preferências → Notificações.
+- O contador inclui os avisos de cobrança e de licenças. A leitura dos avisos de licença é registrada por usuário.
+
 ## [0.4.0] - 2026-12-10
 
 ### Adicionado

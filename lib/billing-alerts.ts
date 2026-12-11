@@ -1,4 +1,4 @@
-import { dateKeyDifference, isDateKey } from './business-date.ts';
+import { dateKeyDifference, isDateKey, saoPauloTimeZone } from './business-date.ts';
 
 export const billingPendingPath = '/dashboard?cobrancas=pendentes';
 export const billingAlertTitle = 'AR Gestor Pro — Alerta Financeiro';
@@ -12,11 +12,13 @@ export type BillingAlertType = (typeof billingAlertTypes)[number]['key'];
 export type BillingPreferences = Record<BillingAlertType, boolean> & { enabled: boolean; sendAt: string };
 export type BillingSummary = Record<BillingAlertType, number> & { overdueCents: number };
 export type BillingNotice = BillingSummary & { id: number; createdAt: string; readAt: string | null };
-export type BillingInbox = {
+export type BillingNotificationSettings = {
   preferences: BillingPreferences;
+  vapidPublicKey: string | null;
+};
+export type BillingInbox = BillingNotificationSettings & {
   notifications: BillingNotice[];
   unread: number;
-  vapidPublicKey: string | null;
 };
 
 export const defaultBillingPreferences: BillingPreferences = {
@@ -24,7 +26,7 @@ export const defaultBillingPreferences: BillingPreferences = {
 };
 
 const timeInSaoPaulo = new Intl.DateTimeFormat('en-GB', {
-  timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  timeZone: saoPauloTimeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 
 export function billingLocalTime(now: Date) {

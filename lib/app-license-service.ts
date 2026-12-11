@@ -21,7 +21,7 @@ export async function ensureAppLicenseBilling() {
 async function readLicenses(db: Reader, org: number, deviceId?: number) {
   return db.select({
     id: deviceAppLicenses.id, clientId: deviceAppLicenses.clientId, deviceId: deviceAppLicenses.deviceId,
-    app: deviceAppLicenses.app, activatedOn: deviceAppLicenses.activatedOn, expiresOn: deviceAppLicenses.expiresOn,
+    app: deviceAppLicenses.app, activatedOn: deviceAppLicenses.activatedOn, expiresOn: deviceAppLicenses.expiresOn, createdAt: deviceAppLicenses.createdAt,
     titleId: deviceAppLicenses.titleId, paymentMethod: deviceAppLicenses.paymentMethod,
     titleStatus: financialTransactions.status, amount: financialTransactions.amount, dueOn: financialTransactions.transactionDate,
     currentApp: clientDevices.app, tv: clientDevices.tv, location: clientDevices.location, clientName: clients.name,
@@ -94,7 +94,7 @@ export async function readAppLicenseAlerts(organizationId: number): Promise<AppL
     .map(row => ({
       id: row.id, clientId: row.clientId, clientName: row.clientName, app: row.app,
       device: [row.tv, row.location].filter(Boolean).join(' · '),
-      expiresOn: row.expiresOn, expired: row.expiresOn <= today,
+      expiresOn: row.expiresOn, expired: row.expiresOn <= today, activatedOn: row.activatedOn, createdAt: row.createdAt,
     }));
 }
 

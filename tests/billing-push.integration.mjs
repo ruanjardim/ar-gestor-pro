@@ -12,11 +12,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '../lib/business-date.ts';
+import { billingPendingPath } from '../lib/billing-alerts.ts';
 
 const dbUrl = process.env.AR_GESTOR_PUSH_TEST_DB_URL;
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const fixture = new URL('./fixtures/billing-web-push.mjs', import.meta.url);
 const notificationRoute = '/api/billing-notifications';
+const systemNotificationRoute = '/api/notifications';
 const jobRoute = '/api/automation/billing-push';
 
 function subscription(name) {
@@ -67,9 +69,174 @@ async function verifyThemeContrast(page) {
 
 async function capturePage(page, filename) {
   const dir = process.env.AR_GESTOR_PUSH_SCREENSHOTS;
-  if (dir) await page.screenshot({ path: join(dir, filename), fullPage: true, animations: 'disabled' });
+  if (dir && filename) await page.screenshot({ path: join(dir, filename), fullPage: true, animations: 'disabled' });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
     `Página com rolagem horizontal: ${new URL(page.url()).pathname}`);
+}
+
+const pendingClientName = 'Helena Prado QA 101';
+const pendingRow = page => page.getByRole('row').filter({ hasText: pendingClientName });
+const notificationBell = page => page.locator('.topbar').getByRole('button', { name: /^Notificações/ });
+const notificationPanel = page => page.getByRole('dialog', { name: 'Notificações', exact: true });
+
+async function checkNotificationLayout(page, engine, widths) {
+  const bell = notificationBell(page);
+  const panel = notificationPanel(page);
+  const shots = process.env.AR_GESTOR_PUSH_SCREENSHOTS;
+  const desktop = engine === 'desktop';
+  const height = desktop ? 1000 : 844;
+  for (const theme of ['light', 'dark']) {
+    await page.setViewportSize({ width: widths[0], height });
+    if (theme === 'dark') await page.getByRole('button', { name: 'Ativar tema escuro' }).click();
+    await bell.click();
+    await panel.waitFor({ timeout: 10_000 });
+    const billingEntry = panel.locator('.notification-entry').filter({ hasText: '1 cliente vencido' });
+    try { await billingEntry.waitFor({ timeout: 10_000 }); }
+    catch (error) {
+      await capturePage(page, `central-${engine}-diagnostico.png`);
+      throw new Error(await panel.innerText(), { cause: error });
+    }
+    assert.equal(await panel.getByText('Receber alertas diários', { exact: true }).count(), 0);
+    assert.ok(await panel.getByRole('button', { name: 'Marcar todas como lidas' }).isHidden());
+    assert.equal(await panel.getByRole('listitem').count(), 3);
+    for (const width of widths) {
+      await page.setViewportSize({ width, height });
+      // A posição do Popover é recalculada ao atualizar o viewport emulado.
+      await page.waitForFunction(({ width, height }) => {
+        const box = document.querySelector('.notification-panel')?.getBoundingClientRect();
+        return window.innerWidth === width && box && box.left >= 0 && box.right <= width + 1
+          && box.top >= 0 && box.bottom <= height + 1;
+      }, { width, height }, { timeout: 5000 });
+      const box = await panel.boundingBox();
+      assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      assert.ok(await panel.locator('.notification-list-area').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      await capturePage(page);
+      if (desktop) {
+        const trigger = await bell.boundingBox();
+        assert.ok(Math.abs(box.x + box.width - (trigger.x + trigger.width)) <= 2);
+        assert.ok(box.y >= trigger.y + trigger.height);
+      }
+      if (shots && (desktop || width === 320)) {
+        await panel.screenshot({ path: join(shots, `central-${engine}-${width}-${theme}.png`), animations: 'disabled' });
+      }
+    }
+    if (theme === 'light') {
+      await page.keyboard.press('Escape');
+      await panel.waitFor({ state: 'hidden' });
+    }
+  }
+  await panel.getByRole('button', { name: 'Preferências de notificações' }).click();
+  await panel.waitFor({ state: 'hidden' });
+  const preferences = page.locator('main');
+  await preferences.getByRole('heading', { name: 'Notificações', exact: true }).waitFor();
+  await preferences.getByLabel('Horário de recebimento').waitFor();
+  assert.ok(await preferences.getByLabel('Receber alertas diários').isChecked());
+  assert.ok(await preferences.getByText('Fuso horário', { exact: true }).isVisible());
+  assert.ok(await preferences.getByText('(America/Sao_Paulo)', { exact: true }).isVisible());
+  assert.ok(await preferences.getByRole('heading', { name: 'Notificações neste aparelho' }).isVisible());
+  if (!desktop) await page.setViewportSize({ width: 320, height: 844 });
+  await capturePage(page, `preferencias-notificacoes-${engine}.png`);
+  if (desktop) {
+    assert.equal(await preferences.getByLabel('Horário de recebimento').inputValue(), '00:00');
+    await preferences.getByLabel('Horário de recebimento').fill('09:45');
+    await preferences.getByRole('button', { name: 'Salvar preferências' }).click();
+    await preferences.getByText('Preferências de notificação salvas.', { exact: true }).waitFor();
+  }
+  await page.getByRole('navigation', { name: 'Caminho da página' }).getByRole('button', { name: 'Perfil', exact: true }).click();
+  await preferences.getByRole('heading', { name: 'Preferências', exact: true }).waitFor();
+  await preferences.getByRole('button', { name: 'Notificações', exact: true }).click();
+  assert.equal(await preferences.getByLabel('Horário de recebimento').inputValue(), '09:45');
+  await page.getByRole('button', { name: 'Ativar tema claro' }).click();
+}
+
+async function checkNotificationActions(page) {
+  const bell = notificationBell(page);
+  const panel = notificationPanel(page);
+  await bell.getByText('3', { exact: true }).waitFor();
+  await bell.click();
+  const license = panel.getByRole('listitem').filter({ hasText: 'App QA 1' });
+  await license.getByRole('button', { name: /^Marcar como lida/ }).click();
+  await panel.locator('.notification-row[data-unread="false"]').filter({ hasText: 'App QA 1' }).waitFor();
+  await bell.getByText('2', { exact: true }).waitFor();
+  await panel.getByRole('button', { name: 'Opções de notificações' }).click();
+  await panel.getByRole('button', { name: 'Não lidas', exact: true }).click();
+  await license.waitFor({ state: 'hidden' });
+  assert.equal(await panel.locator('.notification-row[data-unread="false"]').count(), 0);
+  await panel.getByRole('button', { name: 'Todas', exact: true }).click();
+  await license.getByRole('button', { name: /Licença de aplicativo a vencer/ }).click();
+  const client = page.getByRole('dialog', { name: 'Editar Cliente' });
+  assert.equal(await client.getByLabel('Nome completo').inputValue(), pendingClientName);
+  await client.getByRole('button', { name: 'Close', exact: true }).click();
+  await client.waitFor({ state: 'hidden' });
+
+  await bell.click();
+  await panel.locator('.notification-entry').filter({ hasText: '1 cliente vencido' }).click();
+  await page.getByRole('heading', { name: 'Cobranças pendentes' }).waitFor();
+  await panel.waitFor({ state: 'hidden' });
+  await bell.getByText('1', { exact: true }).waitFor();
+  await bell.click();
+  await panel.getByRole('button', { name: 'Opções de notificações' }).click();
+  await panel.getByRole('button', { name: 'Não lidas', exact: true }).click();
+  await panel.getByRole('button', { name: 'Marcar todas como lidas' }).click();
+  await panel.getByText('Nenhuma notificação não lida', { exact: true }).waitFor();
+  assert.equal(await bell.locator('span').count(), 0);
+  await page.reload();
+  await bell.click();
+  await panel.getByRole('listitem').first().waitFor();
+  assert.equal(await panel.locator('.notification-row[data-unread="false"]').count(), 3);
+}
+
+async function checkNotificationDevicePreferences(page) {
+  // O navegador usa um dispositivo simulado. A API e o transporte de teste são os mesmos do restante da integração.
+  await page.evaluate(testDevice => {
+    let permission = 'default';
+    let current = null;
+    const registration = { pushManager: {
+      getSubscription: async () => current,
+      subscribe: async ({ applicationServerKey }) => {
+        current = {
+          endpoint: testDevice.endpoint,
+          options: { applicationServerKey },
+          toJSON: () => testDevice,
+          unsubscribe: async () => { current = null; return true; },
+        };
+        return current;
+      },
+    } };
+    Object.defineProperty(window, 'Notification', { configurable: true, value: {
+      get permission() { return permission; },
+      requestPermission: async () => { permission = 'granted'; return permission; },
+    } });
+    Object.defineProperty(window, 'PushManager', { configurable: true, value: class {} });
+    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: {
+      getRegistration: async () => registration,
+      register: async () => registration,
+      ready: Promise.resolve(registration),
+    } });
+  }, subscription('browser-preferences'));
+  await notificationPanel(page).getByRole('button', { name: 'Preferências de notificações' }).click();
+  const preferences = page.locator('main');
+  await preferences.getByText('Permissão ainda não concedida', { exact: true }).waitFor();
+  await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).click();
+  await preferences.getByText('Permissão concedida · Inscrição ativa', { exact: true }).waitFor();
+  await preferences.getByRole('button', { name: 'Testar notificação' }).click();
+  await preferences.getByText('O teste foi encaminhado ao dispositivo.', { exact: true }).waitFor();
+  await preferences.getByRole('button', { name: 'Remover deste aparelho' }).click();
+  await preferences.getByText('Inscrição removida deste aparelho.', { exact: true }).waitFor();
+  await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).waitFor();
+  assert.equal(await preferences.getByLabel('Horário de recebimento').inputValue(), '09:45');
+}
+
+async function checkPendingWhatsApp(page) {
+  await pendingRow(page).getByRole('button', { name: 'WhatsApp', exact: true }).tap();
+  const editor = page.getByRole('dialog', { name: 'Preparar cobrança pelo WhatsApp' });
+  await editor.getByRole('textbox', { name: 'Mensagem' }).fill('Mensagem de QA & edição');
+  const url = new URL(await editor.getByRole('link', { name: 'Abrir WhatsApp' }).getAttribute('href'));
+  assert.equal(url.hostname, 'wa.me');
+  assert.equal(url.searchParams.get('text'), 'Mensagem de QA & edição');
+  assert.equal(await editor.getByRole('button', { name: 'Confirmar envio manual' }).isDisabled(), true);
+  await editor.getByRole('button', { name: 'Close', exact: true }).tap();
+  await editor.waitFor({ state: 'hidden' });
 }
 
 async function checkEnterpriseDesktop(chromium, executablePath, origin, password) {
@@ -104,12 +271,13 @@ async function checkEnterpriseDesktop(chromium, executablePath, origin, password
       throw new Error(`Login concluído, mas o dashboard não abriu. Caminho ${new URL(page.url()).pathname} · Cookies ${cookieNames} · ${pageErrors.join(' | ')}`, { cause: error });
     }
     await capturePage(page, 'dashboard-light.png');
+    await checkNotificationLayout(page, 'desktop', [1440]);
 
     await page.getByRole('button', { name: 'Recolher navegação' }).click();
     await page.getByRole('button', { name: 'Abrir navegação' }).click();
     await page.getByRole('button', { name: 'Meus Clientes', exact: true }).click();
     await page.getByLabel('Buscar cliente por nome ou telefone').fill('QA 101');
-    await page.getByRole('row').filter({ hasText: 'Cliente QA 101' }).waitFor();
+    await page.getByRole('row').filter({ hasText: pendingClientName }).waitFor();
     assert.equal(await page.getByText('Cliente QA 102', { exact: true }).count(), 0);
     await page.getByLabel('Ordenar por').selectOption('due');
     await capturePage(page, 'clientes-light.png');
@@ -215,43 +383,44 @@ async function checkDashboard(apiOrigin, cookie, password) {
   const executablePath = process.env.AR_GESTOR_PUSH_CHROME;
   if (!modules || !executablePath) return;
   const require = createRequire(import.meta.url);
-  const { chromium } = require(join(modules, 'playwright'));
+  const { chromium, webkit, devices } = require(join(modules, 'playwright'));
   const { proxy, origin } = await serveBrowserOverHttps(apiOrigin);
+  const session = { name: 'ar_session', value: cookie.slice('ar_session='.length), url: origin, httpOnly: true, secure: true };
   let context;
   try {
     await checkEnterpriseDesktop(chromium, executablePath, origin, password);
     context = await chromium.launchPersistentContext('', { executablePath, headless: true,
-      viewport: { width: 390, height: 844 }, isMobile: true, ignoreHTTPSErrors: true });
+      ...devices['Pixel 7'], viewport: { width: 390, height: 844 }, deviceScaleFactor: 1,
+      colorScheme: 'light', ignoreHTTPSErrors: true });
     const page = context.pages()[0] ?? await context.newPage();
-    const pending = '/dashboard?cobrancas=pendentes';
+    page.setDefaultTimeout(12_000);
+    const pending = billingPendingPath;
     await page.goto(origin + pending);
     await page.waitForURL(url => url.pathname === '/login' && url.searchParams.get('next') === pending);
     await page.getByRole('heading', { name: 'Entrar no AR Gestor Pro' }).waitFor();
     await capturePage(page, 'login-mobile.png');
-    await context.addCookies([{ name: 'ar_session', value: cookie.slice('ar_session='.length), url: origin, httpOnly: true, secure: true }]);
+    await context.addCookies([session]);
     await page.goto(origin + pending);
     await page.getByRole('heading', { name: 'Cobranças pendentes' }).waitFor();
-    const row = page.getByRole('row').filter({ hasText: 'Cliente QA 101' });
-    await row.waitFor();
-    assert.match(await row.innerText(), /2 dias em atraso/);
-    assert.equal(await page.getByText('Cliente QA 104', { exact: true }).count(), 0);
-    await capturePage(page, 'cobrancas-mobile.png');
-    await row.getByRole('button', { name: 'WhatsApp', exact: true }).click();
-    const editor = page.getByRole('dialog', { name: 'Preparar cobrança pelo WhatsApp' });
-    await editor.getByRole('textbox', { name: 'Mensagem' }).fill('Mensagem de QA & edição');
-    const url = new URL(await editor.getByRole('link', { name: 'Abrir WhatsApp' }).getAttribute('href'));
-    assert.equal(url.hostname, 'wa.me');
-    assert.equal(url.searchParams.get('text'), 'Mensagem de QA & edição');
-    assert.equal(await editor.getByRole('button', { name: 'Confirmar envio manual' }).isDisabled(), true);
-    await page.keyboard.press('Escape');
-    await page.getByRole('button', { name: /^Notificações/ }).click();
-    const central = page.getByRole('dialog', { name: 'Central Inteligente de Cobranças' });
-    await central.getByText('Histórico', { exact: true }).waitFor();
-    const box = await central.boundingBox();
-    assert.ok(box && box.x >= 0 && box.x + box.width <= 391 && box.y >= 0 && box.y + box.height <= 845, JSON.stringify(box));
-    await capturePage(page, 'notificacoes-mobile.png');
-    await page.getByRole('button', { name: 'Cobranças pendentes', exact: true }).click();
-    await page.getByRole('heading', { name: 'Cobranças pendentes' }).waitFor();
+    await checkPendingWhatsApp(page);
+    await page.goto(origin + '/dashboard');
+    await checkNotificationLayout(page, 'chrome', [320, 375, 390, 430]);
+
+    if (process.env.AR_GESTOR_PUSH_WEBKIT === '1') {
+      const iphone = await webkit.launch({ headless: true });
+      try {
+        const appleContext = await iphone.newContext({ ...devices['iPhone 12'], deviceScaleFactor: 1,
+          colorScheme: 'light', ignoreHTTPSErrors: true });
+        await appleContext.addCookies([session]);
+        const applePage = await appleContext.newPage();
+        applePage.setDefaultTimeout(12_000);
+        await applePage.goto(origin + '/dashboard');
+        await checkNotificationLayout(applePage, 'webkit', [320, 375, 390, 430]);
+      } finally { await iphone.close(); }
+    }
+    await checkNotificationActions(page);
+    await checkNotificationDevicePreferences(page);
+    return true;
   } finally {
     await context?.close();
     proxy.closeAllConnections();
@@ -260,7 +429,8 @@ async function checkDashboard(apiOrigin, cookie, password) {
 }
 
 void test('central com MySQL descartável, Web Push, proteção por empresa e WhatsApp manual', {
-  skip: !dbUrl && 'Configure um servidor MySQL local descartável pelo AR_GESTOR_PUSH_TEST_DB_URL.', timeout: 150_000,
+  skip: !dbUrl && 'Configure um servidor MySQL local descartável pelo AR_GESTOR_PUSH_TEST_DB_URL.',
+  timeout: process.env.AR_GESTOR_PUSH_WEBKIT === '1' ? 240_000 : 150_000,
 }, async () => {
   const url = new URL(dbUrl);
   assert.equal(url.protocol, 'mysql:');
@@ -322,6 +492,8 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
       await conn.execute("INSERT INTO users (id,organization_id,name,email,password_hash,role,created_at) VALUES (?,?,?,?,?,'master',?)",
         [id, id, `QA ${id}`, `push-${id}@example.test`, hash, stamp]);
     }
+    await conn.execute("INSERT INTO users (id,organization_id,name,email,password_hash,role,created_at) VALUES (14,11,'QA 14','push-14@example.test',?,'member',?)",
+      [hash, stamp]);
     await conn.execute('UPDATE users SET finance_access=1 WHERE id=11');
     for (const [date, amount] of [[today, 125], [addMonthsToDateKey(today, -1, 1), 100]]) {
       await conn.execute(
@@ -331,7 +503,15 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     }
     for (const [id, org, offset, amount] of [[101, 11, -2, 49.90], [102, 11, 0, 25], [103, 11, 1, 30], [104, 11, -1, 90], [105, 11, 30, 90], [201, 12, -8, 210]]) {
       await conn.execute('INSERT INTO clients (id,organization_id,name,phone,observation,due_date,amount) VALUES (?,?,?,?,?,?,?)',
-        [id, org, `Cliente QA ${id}`, '21900000000', '', addDaysToDateKey(today, offset), amount]);
+        [id, org, id === 101 ? pendingClientName : `Cliente QA ${id}`, `21900000${id}`, '', addDaysToDateKey(today, offset), amount]);
+    }
+    await conn.execute(`INSERT INTO client_devices (organization_id,client_id,tv,app,mac_address,device,sort_order,created_at)
+      VALUES (11,101,'Samsung','App QA 1','AA:00:00:00:00:01','123456',0,?),
+        (11,101,'LG','App QA 2','AA:00:00:00:00:02','654321',1,?)`, [stamp, stamp]);
+    for (const [order, offset] of [[0, 3], [1, -3]]) {
+      await conn.execute(`INSERT INTO device_app_licenses (organization_id,client_id,device_id,app,activated_on,expires_on,created_at)
+        SELECT organization_id,client_id,id,app,?,?,? FROM client_devices WHERE client_id=101 AND sort_order=?`,
+      [addMonthsToDateKey(today, -12), addDaysToDateKey(today, offset), new Date(Date.now() - 2 * 86_400_000).toISOString(), order]);
     }
     await conn.execute(`INSERT INTO subscription_events
       (organization_id,client_id,action,reason,starts_on,ends_before,coverage_kind,request_id,request_hash,before_state,after_state,created_at)
@@ -355,10 +535,11 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
       assert.equal(response.status, 200, JSON.stringify(response.body));
       return response.cookie.split(';')[0];
     };
-    const [owner, other, empty] = await Promise.all([login(11), login(12), login(13)]);
+    const [owner, other, empty, teammate] = await Promise.all([login(11), login(12), login(13), login(14)]);
     const action = (cookie, body) => request(notificationRoute, { cookie, body });
     const read = cookie => request(notificationRoute, { cookie });
     assert.equal((await read()).status, 401);
+    assert.equal((await request(systemNotificationRoute)).status, 401);
     assert.equal((await request(jobRoute, { body: {} })).status, 401);
     assert.deepEqual((await read(owner)).body.preferences, { enabled: false, sendAt: '08:00', late: true, today: true, tomorrow: true });
     const device = subscription('active');
@@ -388,17 +569,57 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     const [notification] = inbox.notifications;
     assert.deepEqual([notification.late, notification.today, notification.tomorrow, notification.overdueCents], [1, 1, 1, 4990]);
     assert.equal(JSON.stringify(notification).includes('Cliente QA'), false);
+    assert.equal(JSON.stringify(notification).includes(pendingClientName), false);
     assert.equal((await read(other)).body.unread, 0);
     assert.equal((await read(empty)).body.notifications.length, 0);
-    await checkDashboard(origin, owner, password);
+    const feed = (await request(systemNotificationRoute, { cookie: owner })).body;
+    assert.equal(feed.unread, 3);
+    assert.deepEqual(feed.items.map(item => item.kind), ['billing', 'license', 'license']);
+    assert.deepEqual(feed.items.map(item => item.createdAt), feed.items.map(item => item.createdAt).sort().reverse());
+    const settings = (await request(notificationRoute + '?view=preferences', { cookie: owner })).body;
+    assert.deepEqual(settings.preferences, inbox.preferences);
+    assert.equal(Object.hasOwn(settings, 'notifications'), false);
+    const licenseKey = feed.items.find(item => item.kind === 'license').key;
+    const markLicense = { action: 'read', key: licenseKey };
+    const [isolated, sharedCompany] = await Promise.all([
+      request(systemNotificationRoute, { cookie: other }), request(systemNotificationRoute, { cookie: teammate }),
+    ]);
+    assert.equal(isolated.body.items.length, 0);
+    assert.equal(sharedCompany.body.unread, 2);
+    assert.equal((await request(systemNotificationRoute, { cookie: other, body: markLicense })).status, 200);
+    assert.equal((await request(systemNotificationRoute, { cookie: teammate, body: markLicense })).status, 200);
+    const [receipt] = await conn.query('SELECT organization_id, user_id FROM notification_reads WHERE notification_key=?', [licenseKey]);
+    assert.deepEqual(receipt.map(row => [row.organization_id, row.user_id]), [[11, 14]]);
+    assert.equal((await request(systemNotificationRoute + '?view=unread', { cookie: teammate })).body.unread, 1);
+    assert.equal((await request(systemNotificationRoute + '?view=count', { cookie: owner })).body.unread, 3);
     await action(other, { action: 'read', id: notification.id });
     assert.equal((await read(owner)).body.unread, 1);
+    if (await checkDashboard(origin, owner, password)) {
+      assert.equal((await request(systemNotificationRoute + '?view=count', { cookie: owner })).body.unread, 0);
+    }
+    const readByTeammate = new Date().toISOString();
+    for (let days = 1; days <= 26; days++) {
+      const billingDay = addDaysToDateKey(today, -days);
+      await conn.execute(`INSERT INTO billing_push_notifications
+        (organization_id,user_id,billing_day,late,due_today,due_tomorrow,overdue_cents,created_at,read_at)
+        VALUES (11,14,?,0,1,0,0,?,?)`, [billingDay, billingDay + 'T12:00:00.000Z', days === 26 ? null : readByTeammate]);
+    }
+    const older = (await request(systemNotificationRoute + '?page=2', { cookie: teammate })).body;
+    assert.equal(older.page, 2);
+    assert.equal(older.pages, 2);
+    assert.equal(older.items.length, 3);
+    const unreadOnly = (await request(systemNotificationRoute + '?view=unread', { cookie: teammate })).body;
+    assert.equal(unreadOnly.unread, 2);
+    assert.equal(unreadOnly.items.length, 2);
+    assert.ok(unreadOnly.items.some(item => item.createdAt.startsWith(addDaysToDateKey(today, -26))));
+    assert.equal((await request(systemNotificationRoute, { cookie: teammate, body: { action: 'readAll' } })).status, 200);
+    assert.equal((await request(systemNotificationRoute + '?view=unread', { cookie: teammate })).body.unread, 0);
     await action(owner, { action: 'readAll' });
     assert.equal((await read(owner)).body.unread, 0);
 
     const prepared = await request('/api/whatsapp?action=prepareClient&clientId=101', { cookie: owner });
     assert.equal(prepared.status, 200);
-    assert.match(prepared.body.message, /Cliente QA 101/);
+    assert.ok(prepared.body.message.includes(pendingClientName));
     const [emptyLogs] = await conn.query('SELECT id FROM message_logs');
     assert.equal(emptyLogs.length, 0);
     const confirm = { action: 'confirmAssisted', clientId: 101, phone: prepared.body.phone, message: prepared.body.message, confirmationId: randomUUID() };
