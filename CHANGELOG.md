@@ -1,6 +1,6 @@
 # Histórico de atualizações
 
-## [0.8.1] - 2026-12-12
+## [0.8.1] - 2026-12-13
 
 ### Corrigido
 

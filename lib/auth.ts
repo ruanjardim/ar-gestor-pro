@@ -1,5 +1,5 @@
-import { and, eq, gt } from 'drizzle-orm';
-import { getDb } from '@/db';
+import { and, eq, gt, sql } from 'drizzle-orm';
+import { ensureOperationalNotificationSchema, getDb } from '@/db';
 import { auditLogs, organizations, sessions, users } from '@/db/schema';
 import { operationalActivityRule } from '@/lib/operational-activity-rules';
 
@@ -126,6 +126,8 @@ export async function getSessionUser(request: Request): Promise<SessionUser | nu
 export async function requireUser(request: Request) {
   const user = await getSessionUser(request);
   if (!user) throw new AuthError(401, 'Sua sessão expirou. Entre novamente.');
+  // Managed hosts can run Next.js without the npm start migration hook.
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) await ensureOperationalNotificationSchema();
   return user;
 }
 
@@ -160,21 +162,25 @@ export async function writeAudit(
   entityType: string,
   entityId?: string | number | null,
   details = '',
-  db: Pick<ReturnType<typeof getDb>, 'insert'> = getDb(),
+  db: Pick<ReturnType<typeof getDb>, 'execute'> = getDb(),
   options: { notify?: boolean; transactionId?: number } = {},
 ) {
-  const notificationPending = options.notify !== false && Boolean(operationalActivityRule(action));
-  await db.insert(auditLogs).values({
-    userId: user.id,
-    organizationId: user.organizationId,
-    action,
-    entityType,
-    entityId: entityId == null ? null : String(entityId),
-    details: details.slice(0, 500),
-    createdAt: new Date().toISOString(),
-    notificationPending,
-    notificationTransactionId: notificationPending ? options.transactionId : null,
-  });
+  const fields = sql`organization_id, user_id, action, entity_type, entity_id, details, created_at`;
+  const values = sql`${user.organizationId}, ${user.id}, ${action}, ${entityType},
+    ${entityId == null ? null : String(entityId)}, ${details.slice(0, 500)}, ${new Date().toISOString()}`;
+  if (options.notify !== false && operationalActivityRule(action)) {
+    try {
+      await db.execute(sql`INSERT INTO ${auditLogs} (${fields}, notification_pending, notification_transaction_id)
+        VALUES (${values}, true, ${options.transactionId ?? null})`);
+      return;
+    } catch (error) {
+      const cause = error && typeof error === 'object' && 'cause' in error ? error.cause : error;
+      if (!(cause instanceof Error && 'code' in cause && cause.code === 'ER_BAD_FIELD_ERROR'
+        && /notification_(?:pending|transaction_id)/.test(cause.message))) throw error;
+    }
+  }
+  // Routine audits and login still work with the original table during rollout.
+  await db.execute(sql`INSERT INTO ${auditLogs} (${fields}) VALUES (${values})`);
 }
 
 export function ensureSameOrigin(request: Request, format: 'application/json' | 'multipart/form-data' = 'application/json') {

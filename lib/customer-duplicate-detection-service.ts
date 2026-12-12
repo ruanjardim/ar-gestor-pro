@@ -22,7 +22,7 @@ export type CustomerDuplicateDecision =
 export class CustomerDuplicateDetectionService {
   constructor(
     private readonly organizationId: number,
-    private readonly db: Pick<Database, 'select' | 'insert'> = getDb(),
+    private readonly db: Pick<Database, 'select' | 'insert' | 'execute'> = getDb(),
   ) {}
 
   private async listCandidates() {
