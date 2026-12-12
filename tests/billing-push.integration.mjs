@@ -332,6 +332,22 @@ async function checkPendingWhatsApp(page) {
   await editor.waitFor({ state: 'hidden' });
 }
 
+async function checkCollectionsInterface(page, widths) {
+  const root = page.locator('main');
+  await root.getByRole('heading', { name: 'Central de Cobranças', exact: true }).waitFor();
+  await root.getByRole('tab', { name: 'Configurações', exact: true }).click();
+  await root.getByRole('heading', { name: 'Regras de envio', exact: true }).waitFor();
+  assert.equal(await root.getByLabel('Horário · 3 dias antes', { exact: true }).inputValue(), '09:00');
+  assert.equal(await root.getByLabel('Horário · Pagamento confirmado', { exact: true }).inputValue(), '09:00');
+  assert.equal(await root.getByRole('checkbox', { name: 'Ativar envios automáticos' }).isChecked(), false);
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 844 });
+    await capturePage(page);
+  }
+  await root.getByRole('tab', { name: 'Próximos disparos', exact: true }).click();
+  await root.getByText('Nenhuma mensagem programada.', { exact: true }).waitFor();
+}
+
 async function checkEnterpriseDesktop(chromium, executablePath, origin, password) {
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
@@ -440,6 +456,8 @@ async function checkEnterpriseDesktop(chromium, executablePath, origin, password
     assert.equal(await tick.evaluate(node => getComputedStyle(node).fill),
       await page.locator('.enterprise-finance-card .finance-muted').first().evaluate(node => getComputedStyle(node).color));
     await capturePage(page, 'financeiro-desktop-dark.png');
+    await page.getByRole('button', { name: 'Central de Cobranças', exact: true }).click();
+    await checkCollectionsInterface(page, [1440]);
     await page.getByRole('button', { name: 'Inteligência de Negócios', exact: true }).click();
     await page.getByRole('heading', { name: 'Resultado mensal', exact: true }).waitFor();
     await capturePage(page, 'bi-desktop-dark.png');
@@ -499,6 +517,9 @@ async function checkDashboard(apiOrigin, cookie, password) {
     await page.getByRole('heading', { name: 'Cobranças pendentes' }).waitFor();
     await checkPendingWhatsApp(page);
     await page.goto(origin + '/dashboard');
+    await page.getByRole('button', { name: 'Cobrar pelo WhatsApp', exact: true }).click();
+    await checkCollectionsInterface(page, [320, 375, 390, 430]);
+    await page.goto(origin + '/dashboard');
     await checkNotificationLayout(page, 'chrome', [320, 375, 390, 430]);
 
     if (process.env.AR_GESTOR_PUSH_WEBKIT === '1') {
@@ -509,6 +530,9 @@ async function checkDashboard(apiOrigin, cookie, password) {
         await appleContext.addCookies([session]);
         const applePage = await appleContext.newPage();
         applePage.setDefaultTimeout(12_000);
+        await applePage.goto(origin + '/dashboard');
+        await applePage.getByRole('button', { name: 'Cobrar pelo WhatsApp', exact: true }).click();
+        await checkCollectionsInterface(applePage, [320, 390, 430]);
         await applePage.goto(origin + '/dashboard');
         await checkNotificationLayout(applePage, 'webkit', [320, 375, 390, 430]);
         await applePage.goto(origin + '/dashboard?financeiro=payable');

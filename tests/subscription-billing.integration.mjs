@@ -13,6 +13,7 @@ import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '../lib/bu
 import { accountsBalances, preparedFinance } from '../lib/finance-analytics.ts';
 import { financialResult } from '../lib/enterprise-finance.ts';
 import { appRecovery, licenseEnd } from '../lib/app-license.ts';
+import { collectionLocalTime, collectionMoney } from '../lib/whatsapp-collection-rules.ts';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const mock = new URL('./fixtures/subscription-whatsapp.mjs', import.meta.url).href;
@@ -82,7 +83,7 @@ async function configureMock(conn) {
   const iv = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', createHash('sha256').update(credentialsKey).digest(), iv);
   const encrypted = Buffer.concat([
-    cipher.update(JSON.stringify({ phoneNumberId: '999999', accessToken: 'token-ficticio' })), cipher.final(), cipher.getAuthTag(),
+    cipher.update(JSON.stringify({ phoneNumberId: '999999', businessAccountId: '888888', accessToken: 'token-ficticio' })), cipher.final(), cipher.getAuthTag(),
   ]);
   const secret = `v1.${iv.toString('base64')}.${encrypted.toString('base64')}`;
   await conn.execute("INSERT INTO whatsapp_connections (organization_id,provider,secret_data,status,updated_at) VALUES (11,'meta',?,'connected',?)",
@@ -119,7 +120,9 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     const [before] = await conn.query('SELECT id, due_date, amount, block_status FROM clients ORDER BY id');
     const env = { ...process.env, DATABASE_URL: url.href, NEXT_TELEMETRY_DISABLED: '1',
       AR_BILLING_CAPTURE_FILE: captureFile, CREDENTIALS_KEY: credentialsKey,
-      META_APP_SECRET: webhookSecret, AUTOMATION_SECRET: 'segredo-sintetico-automacao' };
+      META_APP_SECRET: webhookSecret, META_APP_ID: '777777', WHATSAPP_WEBHOOK_VERIFY_TOKEN: 'verificacao-local',
+      AUTOMATION_SECRET: 'segredo-sintetico-automacao' };
+    delete env.WHATSAPP_ORGANIZATION_ID;
     server = spawn(process.execPath, ['--import', mock, 'node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], {
       cwd: repo, env, windowsHide: true,
     });
@@ -479,21 +482,6 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.deepEqual(courtesyDetails.receipts, []);
     t.diagnostic('O cadastro confirmou primeiro recebimento, extensão, cortesia e periodicidade futura, com uma única receita.');
 
-    await configureMock(conn);
-    const runs = await Promise.all(Array.from({ length: 3 }, () => withOwner('/api/whatsapp', { action: 'runAutomationNow' })));
-    assert.ok(runs.every(result => result.status === 200), JSON.stringify(runs));
-    assert.equal(runs.reduce((sent, result) => sent + result.body.sent, 0), 1);
-    const delivered = (await readFile(captureFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.equal(delivered.length, 1);
-    assert.equal(delivered[0].payload.to, '5521955550105');
-    assert.equal((await withOwner('/api/whatsapp', { action: 'sendClient', clientId: 105, kind: 'due' })).status, 409);
-    const callback = { object: 'whatsapp_business_account', entry: [{ changes: [{ value: { statuses: [{ id: delivered[0].id, status: 'delivered' }] } }] }] };
-    const signature = 'sha256=' + createHmac('sha256', webhookSecret).update(JSON.stringify(callback)).digest('hex');
-    assert.equal((await request('/api/whatsapp/webhook', { body: callback, headers: { 'x-hub-signature-256': signature } })).status, 200);
-    const [messageLogs] = await conn.query('SELECT client_id, status FROM message_logs');
-    assert.deepEqual(messageLogs.map(row => [row.client_id, row.status]), [[105, 'delivered']]);
-    t.diagnostic('Três execuções da automação realizaram um envio simulado, com retorno assinado do webhook.');
-
     await t.test('livro Enterprise preserva o principal, saldos e isolamento em operações concorrentes', async () => {
       const path = '/api/finance/enterprise';
       const initial = await withOwner(path);
@@ -725,6 +713,130 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       assert.equal(accountsBalances(model.cash, today).get(accountId), 1200);
       assert.equal(data.entries.filter(appsOnly).length, 3);
       assert.equal(data.entries.filter(row => row.description === existing.description).length, 1);
+    });
+
+    await t.test('cobranças oficiais conferem pagamento, consentimento, duplicidade e webhooks', async () => {
+      const path = '/api/whatsapp/collections';
+      const webhook = '/api/whatsapp/webhook';
+      const run = () => request('/api/automation', { body: {}, headers: { 'x-ar-automation-secret': env.AUTOMATION_SECRET } });
+      const read = async () => (await readFile(captureFile, 'utf8').catch(error => {
+        if (error.code === 'ENOENT') return '';
+        throw error;
+      })).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      const statusFor = (id, kind, due = null) => conn.execute(
+        'SELECT state FROM whatsapp_collection_messages WHERE client_id=? AND kind=? AND (? IS NULL OR due_date=?) ORDER BY id DESC LIMIT 1',
+        [id, kind, due, due],
+      )
+        .then(([rows]) => rows[0]?.state);
+      const waitFor = async (check, expected) => {
+        for (let index = 0; index < 22; index++) {
+          const result = await check();
+          if (result === expected) return;
+          await delay(150);
+        }
+        assert.equal(await check(), expected);
+      };
+      const before = new Date(Date.now() - 86_400_000).toISOString();
+      const localTime = collectionLocalTime(new Date()).slice(11);
+      const currency = value => collectionMoney(value).replace(/\s+/g, ' ');
+      await configureMock(conn);
+      assert.equal((await run()).status, 200);
+      assert.deepEqual(await read(), []);
+      assert.equal((await request(path, { cookie: member })).status, 403);
+      assert.equal((await request(path + '?clientId=105', { cookie: other })).status, 404);
+      assert.equal((await withOwner('/api/whatsapp', { action: 'getQr' })).status, 410);
+      assert.equal((await request(webhook + '?hub.mode=subscribe&hub.verify_token=verificacao-local&hub.challenge=123456')).body, '123456');
+      const verified = await withOwner(path, { action: 'verify' });
+      assert.equal(verified.status, 200, JSON.stringify(verified.body));
+      const summary = (await withOwner(path)).body;
+      assert.equal(summary.settings.enabled, false);
+      assert.equal(summary.settings.approved.length, 7);
+      const rules = summary.settings.rules;
+      for (const rule of Object.values(rules)) { rule.time = localTime; rule.enabled = false; }
+      rules.due0.enabled = true;
+      rules.payment.enabled = true;
+      assert.equal((await withOwner(path, { action: 'saveRules', enabled: true, rules })).status, 200);
+      await conn.execute('UPDATE whatsapp_collection_settings SET enabled_at=? WHERE organization_id=11', [before]);
+      await conn.execute("UPDATE clients SET whatsapp='(21) 95555-0105' WHERE id=105");
+      assert.equal((await withOwner(path, { action: 'sendReminder', clientId: 105 })).status, 409);
+      assert.equal((await withOwner(path, { action: 'grant', clientId: 105, phone: '+5521955550105', automatic: true, evidence: 'Aceite de avisos no atendimento QA.' })).status, 200);
+      await conn.execute('UPDATE whatsapp_collection_contacts SET consent_at=?,automatic_since=? WHERE client_id=105', [before, before]);
+
+      const runs = await Promise.all([run(), run(), run()]);
+      assert.ok(runs.every(result => result.status === 200), JSON.stringify(runs));
+      assert.equal(runs.reduce((sum, result) => sum + (result.body.whatsapp.accepted ?? 0), 0), 1, JSON.stringify(runs));
+      const [sent] = await read();
+      assert.equal(sent.payload.to, '5521955550105');
+      assert.equal(sent.payload.template.name, 'ar_assinatura_d0_v1');
+      assert.equal(await statusFor(105, 'due0'), 'accepted');
+      assert.equal((await withOwner(path, { action: 'sendReminder', clientId: 105 })).status, 409);
+      const seconds = () => String(Math.floor(Date.now() / 1000));
+      const signed = (value, sender = '999999') => {
+        const body = { object: 'whatsapp_business_account', entry: [{ id: '888888', changes: [{ field: 'messages',
+          value: { ...value, metadata: { phone_number_id: sender } } }] }] };
+        const signature = 'sha256=' + createHmac('sha256', webhookSecret).update(JSON.stringify(body)).digest('hex');
+        return request(webhook, { body, headers: { 'x-hub-signature-256': signature } });
+      };
+      const callback = { id: sent.id, status: 'delivered', timestamp: seconds(), biz_opaque_callback_data: sent.payload.biz_opaque_callback_data };
+      assert.equal((await request(webhook, { body: {}, headers: { 'x-hub-signature-256': 'sha256=' + '0'.repeat(64) } })).status, 401);
+      assert.equal((await signed({ statuses: [callback] }, '999998')).status, 200);
+      assert.equal(await statusFor(105, 'due0'), 'accepted');
+      assert.equal((await signed({ statuses: [callback, { ...callback, status: 'sent' }, callback] })).status, 200);
+      assert.equal(await statusFor(105, 'due0'), 'delivered');
+      const stop = { from: '5521955550105', type: 'text', text: { body: 'SAIR' }, timestamp: seconds() };
+      assert.equal((await signed({ messages: [stop, stop] })).status, 200);
+      const revoked = (await withOwner(path + '?clientId=105')).body;
+      assert.equal(revoked.authorized, false);
+      assert.equal(revoked.consentHistory.filter(item => item.action === 'revoked').length, 1);
+
+      const registered = async (suffix, automatic) => {
+        const name = { '0901': 'Eliana Machado Ramos', '0902': 'César Almeida Pinto', '0903': 'Norberto Leal Siqueira' }[suffix];
+        const result = await withOwner('/api/data', { action: 'createClient', name, amount: '30', whatsapp: `(21) 95555-${suffix}`,
+          dueDate: addDaysToDateKey(today, 1), registration: { requestId: randomUUID(), whatsappConsent: {
+            automatic, evidence: 'Aceite no cadastro de validação local.',
+          } } });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        return result.body.id;
+      };
+      const renewed = await registered('0901', true);
+      assert.equal((await withOwner(path + '?clientId=' + renewed)).body.automatic, true);
+      assert.equal((await run()).status, 200);
+      assert.equal(await statusFor(renewed, 'due0'), 'scheduled');
+      await commit({ clientId: renewed, action: 'renew', expectedDueDate: addDaysToDateKey(today, 1) });
+      for (let index = 0; index < 8 && await statusFor(renewed, 'renewal') !== 'accepted'; index++) {
+        await delay(200);
+        assert.equal((await run()).status, 200);
+      }
+      assert.equal(await statusFor(renewed, 'due0', addDaysToDateKey(today, 1)), 'canceled');
+      assert.equal(await statusFor(renewed, 'renewal'), 'accepted');
+      const confirmation = (await read()).find(item => item.payload.to.endsWith('0901'));
+      const params = confirmation.payload.template.components[0].parameters.map(item => item.text);
+      assert.equal(params[1], currency(3000));
+      assert.equal(params[2], (await readClient(renewed)).dueDate.split('-').reverse().join('/'));
+
+      const unknown = await registered('0902', false);
+      assert.equal((await withOwner(path, { action: 'sendReminder', clientId: unknown })).status, 202);
+      await waitFor(() => statusFor(unknown, 'manual'), 'uncertain');
+      await conn.execute("UPDATE whatsapp_collection_messages SET state='sending',updated_at=? WHERE client_id=?", [before, unknown]);
+      await run();
+      assert.equal(await statusFor(unknown, 'manual'), 'uncertain');
+      assert.equal((await read()).filter(item => item.payload.to.endsWith('0902')).length, 1);
+      const delayed = (await read()).find(item => item.payload.to.endsWith('0902'));
+      assert.equal((await signed({ statuses: [{ id: delayed.id, status: 'delivered', timestamp: seconds(),
+        biz_opaque_callback_data: delayed.payload.biz_opaque_callback_data }] })).status, 200);
+      assert.equal(await statusFor(unknown, 'manual'), 'delivered');
+
+      const throttled = await registered('0903', false);
+      assert.equal((await withOwner(path, { action: 'sendReminder', clientId: throttled })).status, 202);
+      await waitFor(async () => (await read()).filter(item => item.payload.to.endsWith('0903')).length, 1);
+      await waitFor(() => statusFor(throttled, 'manual'), 'scheduled');
+      await run();
+      assert.equal((await read()).filter(item => item.payload.to.endsWith('0903')).length, 1);
+      await conn.execute("UPDATE whatsapp_collection_settings SET retry_after_at=NULL WHERE organization_id=11");
+      await conn.execute("UPDATE whatsapp_collection_messages SET next_attempt_at='' WHERE client_id=?", [throttled]);
+      assert.equal((await run()).status, 200);
+      assert.equal(await statusFor(throttled, 'manual'), 'accepted');
+      assert.equal((await read()).filter(item => item.payload.to.endsWith('0903')).length, 2);
     });
   } catch (error) {
     if (log) t.diagnostic(log);

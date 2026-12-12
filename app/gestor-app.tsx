@@ -20,7 +20,7 @@ import {
   SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem,
   SidebarMenuSub, SidebarMenuSubButton, SidebarMenuSubItem, SidebarProvider, SidebarTrigger, useSidebar,
 } from '@/components/ui/sidebar';
-import WhatsAppPanel, { AutomationSettingsForm, type BillingClient } from '@/app/whatsapp-panel';
+import WhatsAppPanel, { ClientCollectionSettings, NewCollectionConsent, type BillingClient } from '@/app/whatsapp-panel';
 import FinancePanel from '@/app/finance-panel';
 import SubscriptionDialog, { type SubscriptionView } from '@/app/subscription-dialog';
 import ClientDevicesEditor from '@/app/client-devices-editor';
@@ -198,7 +198,7 @@ function Navigation({view,onSelect,currentUser,financeSection,onFinance,financeE
       <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
       <SidebarGroupContent><SidebarMenu className="nav-menu">
         {items.map(({key,label,icon:Icon})=>key==='finance' ? <SidebarMenuItem key={key}>
-          <SidebarMenuButton isActive={view==='finance'} aria-expanded={financeExpanded} aria-controls={financeExpanded?'finance-navigation':undefined}
+          <SidebarMenuButton isActive={view==='finance'||view==='whatsapp'} aria-expanded={financeExpanded} aria-controls={financeExpanded?'finance-navigation':undefined}
             tooltip={label} onClick={()=>{
               if (!isMobile && state==='collapsed') { setOpen(true); setFinanceExpanded(true); }
               else setFinanceExpanded(view!=='finance'||!financeExpanded);
@@ -210,6 +210,10 @@ function Navigation({view,onSelect,currentUser,financeSection,onFinance,financeE
             <Icon aria-hidden="true"/><span>{label}</span><ChevronDown aria-hidden="true" className="finance-nav-chevron"/>
           </SidebarMenuButton>
           {financeExpanded && <SidebarMenuSub id="finance-navigation" className="finance-navigation">
+            <SidebarMenuSubItem>
+              <SidebarMenuSubButton render={<button type="button" aria-label="Central de Cobranças" />} isActive={view==='whatsapp'} aria-current={view==='whatsapp'?'page':undefined}
+                onClick={()=>select('whatsapp')}>Central de Cobranças</SidebarMenuSubButton>
+            </SidebarMenuSubItem>
             {(Object.entries(financeSections) as Array<[FinanceSection,string]>).map(([section,title])=>
               <SidebarMenuSubItem key={section}>
                 <SidebarMenuSubButton render={<button type="button" aria-label={title}/>} isActive={view==='finance'&&financeSection===section}
@@ -468,6 +472,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       const paymentMode = fields.get('initialPaymentMode');
       payload.registration = {
         requestId: registrationRequestId.current,
+        whatsappConsent: fields.get('waConsent') === 'yes'
+          ? { evidence: fields.get('waEvidence'), automatic: fields.get('waAutomatic') === 'yes' } : null,
         subscription: manageSubscriptions ? {
           planName: fields.get('planName'), cycle: fields.get('cycle'), nextRegularCycle: fields.get('nextRegularCycle') || null,
           manualDue: fields.get('manualDue') === 'yes',
@@ -733,7 +739,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       return <TableRow key={c.id}>
         <TableCell data-label="Nome"><strong>{c.name}</strong>{!displayDevices.length&&c.observation&&<small className="client-observation-preview" title={c.observation}>{c.observation}</small>}{clientActions(c,hasBillingRelief,status,showBillingActions)}</TableCell>
         <TableCell className="client-technical-cell" data-label="Cadastro técnico" title={clientDeviceTitle(c)}><ClientTechnicalDetails client={c}/></TableCell>
-        <TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}{c.whatsapp&&<span><strong>WhatsApp</strong>{formatBrazilianPhone(c.whatsapp)}</span>}</div></TableCell>
+        <TableCell data-label="Telefone"><div className="client-phone-summary">{phones.map((item,index)=><span key={`${item.phone}-${index}`}><strong>{index===0?'Principal':item.label}</strong>{formatBrazilianPhone(item.phone)}</span>)}{c.whatsapp&&<span><strong>WhatsApp</strong>{c.whatsapp}</span>}</div></TableCell>
         <TableCell data-label="Categoria">{c.categoryName||'Sem categoria'}</TableCell>
         <TableCell data-label="Vencimento">{new Date(c.dueDate+'T12:00:00').toLocaleDateString('pt-BR')}{showBillingActions && status.overdueDays > 0 && <small className="billing-overdue-days">{status.overdueDays} {status.overdueDays === 1 ? 'dia' : 'dias'} em atraso</small>}</TableCell>
         <TableCell data-label={showBillingActions ? 'Valor pendente' : 'Valor do ciclo'}>{money(c.cycleAmount??c.amount)}</TableCell>
@@ -802,11 +808,18 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     if(kind==='pix') return <Panel><form key={'pix-'+data.settings.pixKey} className="stack-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void saveSettings({pixType:formText(f,'pixType'),pixKey:formText(f,'pixKey'),pixName:formText(f,'pixName'),pixBank:formText(f,'pixBank'),pixAccount:formText(f,'pixAccount'),pixCity:formText(f,'pixCity')})}}><Field label="Tipo de chave"><select name="pixType" defaultValue={data.settings.pixType||''}><option value="">Selecione</option><option>CPF</option><option>CNPJ</option><option>Telefone</option><option>E-mail</option><option>Chave aleatória</option></select></Field><Field label="Chave PIX"><Input name="pixKey" defaultValue={data.settings.pixKey||''}/></Field><Field label="Nome do recebedor"><Input name="pixName" defaultValue={data.settings.pixName||''}/></Field><Field label="Banco / instituição"><Input name="pixBank" defaultValue={data.settings.pixBank||''}/></Field><Field label="Agência e conta (opcional)"><Input name="pixAccount" defaultValue={data.settings.pixAccount||''}/></Field><Field label="Cidade"><Input name="pixCity" defaultValue={data.settings.pixCity||''}/></Field><Button type="submit"><WalletCards/>Salvar PIX</Button></form><p className="security-note"><ShieldCheck/>Estes dados pertencem somente à empresa {currentUser.organizationName} e podem ser inseridos automaticamente nas mensagens.</p></Panel>;
     return <form key={'messages-'+data.settings.dueMessage} className="message-grid" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void saveSettings({dueMessage:formText(f,'dueMessage'),lateMessage:formText(f,'lateMessage'),renewMessage:formText(f,'renewMessage')})}}>{[['dueMessage','Mensagem de Vencimento'],['lateMessage','Mensagem de Vencido'],['renewMessage','Mensagem de Renovação']].map(([key,label])=><Panel key={key}><h3>{label}</h3><Textarea name={key} defaultValue={data.settings[key]||defaults[key as keyof typeof defaults]}/><small>Variáveis: {'{nome} {empresa} {vencimento} {valor} {pix_chave} {pix_tipo} {pix_recebedor} {pix_banco} {pix_conta}'}</small></Panel>)}<Button type="submit" className="settings-save">Salvar mensagens</Button></form>;
   };
-  const reminders=<><Heading icon={AlarmClock} title="Dias de Cobrança" subtitle="Escolha os dias e horários das cobranças automáticas"/><AutomationSettingsForm settings={data.settings} onSave={saveSettings} onNotice={setNotice}/></>;
+  const openCollectionClient=(id:number)=>{
+    const client=data.clients.find(item=>item.id===id);
+    if(client)openEditClient(client);
+    else setNotice('Este cadastro não está mais disponível.');
+  };
+  const reminders=<WhatsAppPanel key="whatsapp-rules" initialTab="settings" allowed={manageSubscriptions}
+    isMaster={currentUser.role==='master'} onClient={openCollectionClient} onAssisted={()=>{if(selectView('due'))setPendingOnly(true);}}/>;
 
   const exportCsv=()=>{const header=['Nome','Telefones','WhatsApp','Categoria','TVs / aparelhos','Aplicativos','MAC Addresses','Chaves / Device Keys','Observação','Vencimento','Valor','Situação','Motivo do benefício','Benefício até'];const lines=data.clients.map(c=>{const devices=clientDisplayDevices(c);const phones=(c.phones?.length?c.phones:[{id:0,label:'Principal',phone:c.phone}]).map((item,index)=>`${index===0?'Principal':item.label}: ${item.phone}`).join(' | ');return [c.name,phones,c.whatsapp,c.categoryName||'',devices.map(item=>item.tv).filter(Boolean).join(' | '),devices.map(item=>item.app).filter(Boolean).join(' | '),devices.map(item=>item.macAddress).filter(Boolean).join(' | '),devices.map(item=>item.device).filter(Boolean).join(' | '),c.observation,c.dueDate,c.amount.toFixed(2),clientDisplayStatus(c).label,c.billingReason,c.billingEndsAt||''].map(v=>'"'+String(v).replaceAll('"','""')+'"').join(';')});const blob=new Blob(['\uFEFF'+[header.join(';'),...lines].join('\n')],{type:'text/csv;charset=utf-8'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='clientes.csv';a.click();URL.revokeObjectURL(a.href)};
   const exportView=<><Heading icon={FileUp} title="Exportação de Dados" subtitle="Exporte seus dados sem enviá-los a outro serviço"/><div className="summary-strip"><span><strong>{data.clients.length}</strong>Total de Clientes</span><span><strong>{money(total)}</strong>Valor Total</span></div><Panel><h2>Exportar Dados</h2><p>O arquivo é gerado diretamente a partir desta base.</p><Button onClick={exportCsv}><Download/>Exportar CSV</Button></Panel></>;
-  const whatsapp=<WhatsAppPanel organizationName={currentUser.organizationName} isMaster={currentUser.role==='master'} clients={data.clients} settings={data.settings} onSave={saveSettings} onNotice={setNotice} onAssisted={openAssistedWhatsapp} onOpenMessages={()=>setView('messages')} onOpenPix={()=>setView('pix')}/>;
+  const whatsapp=<WhatsAppPanel key="whatsapp-center" allowed={manageSubscriptions} isMaster={currentUser.role==='master'}
+    onClient={openCollectionClient} onAssisted={()=>{if(selectView('due'))setPendingOnly(true);}}/>;
   const messages=<><Heading icon={MessagesSquare} title="Configuração de Mensagens" subtitle="Personalize os textos das cobranças"/>{settingsForm('messages')}</>;
   const pix=<><Heading icon={Gem} title="Configurar PIX" subtitle="Cadastre o PIX usado nas cobranças desta equipe"/>{settingsForm('pix')}</>;
   const finance=financialWorkspace(financeSection);
@@ -848,7 +861,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const customerContacts = <>
     <div className="client-form-grid">
       <Field label="Nome completo"><Input name="name" required maxLength={191} placeholder="Nome do cliente" value={clientName} onChange={event=>{setClientName(event.currentTarget.value);clearDuplicatePreview()}} className={duplicateHighlights.includes('name')?'duplicate-input-highlight':''}/></Field>
-      <Field label="WhatsApp (opcional)"><Input name="whatsapp" type="tel" inputMode="numeric" placeholder="(21) 99163-5584" pattern="\([0-9]{2}\) [0-9]{4,5}-[0-9]{4}" title="Informe o DDD e o WhatsApp no formato (21) 99163-5584" value={clientWhatsapp} onChange={event=>{setClientWhatsapp(formatBrazilianPhone(event.currentTarget.value));clearDuplicatePreview()}} className={duplicateHighlights.includes('whatsapp')?'duplicate-input-highlight':''}/></Field>
+      <Field label="WhatsApp (opcional)"><Input name="whatsapp" type="tel" inputMode="tel" maxLength={40} placeholder="+55 (21) 99163-5584" value={clientWhatsapp} onChange={event=>{setClientWhatsapp(event.currentTarget.value);clearDuplicatePreview()}} className={duplicateHighlights.includes('whatsapp')?'duplicate-input-highlight':''}/></Field>
       <Field label="Chat ID do Telegram (opcional)"><Input name="telegramChatId" defaultValue={editingClient?.telegramChatId??''}/></Field>
       <Field label="Categoria"><select name="categoryId" defaultValue={editingClient?.categoryId??''}><option value="">Sem categoria</option>{data.categories.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
     </div>
@@ -874,6 +887,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
         <section className="client-registration-card stack-form" aria-labelledby="registration-client-title">
           <h2 id="registration-client-title">Dados do cliente</h2>
           {customerContacts}
+          {manageSubscriptions && <NewCollectionConsent />}
           {customerNotes}
         </section>
         <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} licenseAccounts={data.licenseAccounts}/>
@@ -965,6 +979,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
         <DialogHeader><DialogTitle>Editar Cliente</DialogTitle><DialogDescription>Atualize os dados do cliente e salve as alterações.</DialogDescription></DialogHeader>
         {editingClient && <form key={editingClient.id} className="stack-form" onSubmit={submitCustomer}>
           {customerContacts}
+          {manageSubscriptions && <ClientCollectionSettings key={editingClient.id} id={editingClient.id} draftPhone={clientWhatsapp} />}
           <ClientDevicesEditor devices={clientDevices} onChange={setClientDevices} licenseAccounts={data.licenseAccounts}/>
           {customerNotes}
           <div className="client-form-grid">

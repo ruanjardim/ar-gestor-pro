@@ -7,6 +7,7 @@ import { applyAppLicenseSchema, appLicenseMigrationName } from './app-license-sc
 import { applyNotificationReadSchema, notificationReadMigrationName } from './notification-read-schema.mjs';
 import { applyFinanceDocumentSchema, financeDocumentMigrationName } from './finance-document-schema.mjs';
 import { applyOperationalNotificationSchema, operationalNotificationMigrationName } from './operational-notification-schema.mjs';
+import { applyWhatsAppCollectionSchema, whatsappCollectionMigrationName } from './whatsapp-collection-schema.mjs';
 
 const clientDevicesMigrationName = '0004_client_devices';
 const deviceLocationMigrationName = '0005_client_device_location';
@@ -267,6 +268,12 @@ async function run() {
       [operationalNotificationMigrationName, new Date().toISOString()],
     );
     console.log('[migrations] ' + operationalNotificationMigrationName + ' disponível.');
+    await applyWhatsAppCollectionSchema(connection);
+    await connection.query(
+      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+      [whatsappCollectionMigrationName, new Date().toISOString()],
+    );
+    console.log('[migrations] ' + whatsappCollectionMigrationName + ' disponível.');
   } finally {
     if (lockAcquired) await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
     await connection.end();

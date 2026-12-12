@@ -8,6 +8,7 @@ import {
   ensureCustomerDuplicateSchema,
   ensureFinancialPlanningSchema,
   ensureSubscriptionBillingSchema,
+  ensureWhatsAppCollectionSchema,
   getDb,
   migrateLegacyClientDevices,
   migrateLegacyClientPhones,
@@ -31,7 +32,9 @@ import {
   type CustomerDuplicateResolution,
 } from '@/lib/customer-duplicate-detection';
 import { CustomerDuplicateDetectionService } from '@/lib/customer-duplicate-detection-service';
-import { formatBrazilianPhone, isValidBrazilianPhone } from '@/lib/phone';
+import { formatBrazilianPhone } from '@/lib/phone';
+import { normalizeCollectionPhone } from '@/lib/whatsapp-collection-rules';
+import { initialCollectionConsent, revokeChangedCollectionPhone } from '@/lib/whatsapp-collection-state';
 import { chargeAllowed, coverageSummary, currentCoverage, cycleCharge, legacySubscription } from '@/lib/subscription-billing';
 import {
   canManageSubscriptions, commitSubscription, loadClientBilling, loadOrganizationBilling, previewSubscription, recordClientRegistration,
@@ -52,8 +55,9 @@ function textValue(value: unknown) {
 function parseOptionalWhatsapp(value: unknown) {
   const whatsapp = typeof value === 'string' ? value.trim() : '';
   if (!whatsapp) return '';
-  if (!isValidBrazilianPhone(whatsapp)) throw new Error('Revise o WhatsApp. Informe DDD e número.');
-  return formatBrazilianPhone(whatsapp);
+  const phone = normalizeCollectionPhone(whatsapp);
+  if (!phone) throw new Error('Revise o WhatsApp. Informe DDD e número ou use + seguido do código do país.');
+  return phone.startsWith('55') ? formatBrazilianPhone(phone) : '+' + phone;
 }
 
 function duplicateResolutionFrom(value: unknown): CustomerDuplicateResolution | undefined {
@@ -266,6 +270,7 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   const subscription = registrationObject(registration?.subscription);
   const payment = registrationObject(registration?.payment);
   const benefit = registrationObject(registration?.benefit);
+  const whatsappConsent = registrationObject(registration?.whatsappConsent);
   let registrationRequest: { requestId: string; requestHash: string } | null = null;
   if (registration) {
     const requestId = textValue(registration.requestId);
@@ -273,7 +278,7 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
       throw new SubscriptionError('Identificador do cadastro inválido. Abra um novo formulário de cadastro.');
     }
     if (!isDateKey(dueDate)) throw new SubscriptionError('Informe uma data válida para a próxima cobrança.');
-    if (subscription || payment || benefit) requireSubscriptionPermission(user);
+    if (subscription || payment || benefit || whatsappConsent) requireSubscriptionPermission(user);
     registrationRequest = {
       requestId: requestId.toLowerCase(),
       requestHash: subscriptionRequestHash({ actorId: user.id, fields: { ...body, duplicateResolution: undefined } }),
@@ -293,6 +298,13 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   } catch (error) {
     return json({ error: error instanceof Error ? error.message : 'Revise os dados do cliente.' }, 400);
   }
+  const consentPhone = whatsappConsent && requestedWhatsapp ? normalizeCollectionPhone(requestedWhatsapp) : null;
+  const evidence = textValue(whatsappConsent?.evidence).trim();
+  if (whatsappConsent && (!consentPhone || evidence.length < 4 || evidence.length > 300 || typeof whatsappConsent.automatic !== 'boolean')) {
+    return json({ error: 'Informe um WhatsApp válido e como o cliente autorizou os avisos.' }, 400);
+  }
+  const collectionReady = (Boolean(whatsappConsent) || (updating && requestedWhatsapp !== undefined)) && await ensureWhatsAppCollectionSchema();
+  if (whatsappConsent && !collectionReady) return json({ error: 'Não foi possível registrar a autorização do WhatsApp. Tente novamente.' }, 503);
 
   const replaceDevices = !updating || body.devices !== undefined;
   const withLicenses = licenseDrafts.some(Boolean);
@@ -380,8 +392,14 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
         ...clientValues, organizationId, createdAt, lastPaidAt,
       }).$returningId();
       savedId = created.id;
+      if (whatsappConsent && consentPhone) {
+        await initialCollectionConsent(tx, user, savedId, consentPhone, evidence, whatsappConsent.automatic === true, createdAt);
+      }
     } else {
       await tx.update(clients).set(clientValues).where(clientScope);
+      if (collectionReady && requestedWhatsapp !== undefined) {
+        await revokeChangedCollectionPhone(tx, organizationId, clientId, whatsapp, createdAt, user.id);
+      }
       await tx.delete(clientPhones).where(and(
         eq(clientPhones.organizationId, organizationId), eq(clientPhones.clientId, clientId),
       ));

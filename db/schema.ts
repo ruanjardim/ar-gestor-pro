@@ -295,6 +295,77 @@ export const messageLogs = mysqlTable('message_logs', {
   index('idx_message_logs_schedule').on(table.organizationId, table.clientId, table.kind, table.scheduledFor),
 ]);
 
+export const whatsappCollectionSettings = mysqlTable('whatsapp_collection_settings', {
+  organizationId: int('organization_id').primaryKey(),
+  enabled: boolean('enabled').notNull().default(false),
+  enabledAt: varchar('enabled_at', { length: 35 }),
+  rules: text('rules').notNull(),
+  approvedTemplates: text('approved_templates').notNull(),
+  phoneNumberId: varchar('phone_number_id', { length: 32 }),
+  businessAccountId: varchar('business_account_id', { length: 32 }),
+  verifiedAt: varchar('verified_at', { length: 35 }),
+  displayPhone: varchar('display_phone', { length: 40 }),
+  connectionDigest: varchar('connection_digest', { length: 64 }),
+  lastJobAt: varchar('last_job_at', { length: 35 }),
+  retryAfterAt: varchar('retry_after_at', { length: 35 }),
+}, table => [uniqueIndex('idx_wa_collection_sender').on(table.phoneNumberId)]);
+
+export const whatsappCollectionContacts = mysqlTable('whatsapp_collection_contacts', {
+  organizationId: int('organization_id').notNull(),
+  clientId: int('client_id').notNull(),
+  phone: varchar('phone', { length: 15 }).notNull(),
+  automatic: boolean('automatic').notNull().default(false),
+  automaticSince: varchar('automatic_since', { length: 35 }),
+  consentAt: varchar('consent_at', { length: 35 }).notNull(),
+  revokedAt: varchar('revoked_at', { length: 35 }),
+}, table => [
+  primaryKey({ columns: [table.organizationId, table.clientId] }),
+  index('idx_wa_collection_contact_phone').on(table.organizationId, table.phone),
+]);
+
+export const whatsappCollectionConsents = mysqlTable('whatsapp_collection_consents', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  clientId: int('client_id').notNull(),
+  phone: varchar('phone', { length: 15 }).notNull(),
+  action: varchar('action', { length: 16 }).notNull(),
+  evidence: varchar('evidence', { length: 300 }).notNull(),
+  actorId: int('actor_id'),
+  recordedAt: varchar('recorded_at', { length: 35 }).notNull(),
+}, table => [index('idx_wa_collection_consent_history').on(table.organizationId, table.clientId, table.id)]);
+
+export const whatsappCollectionMessages = mysqlTable('whatsapp_collection_messages', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  clientId: int('client_id').notNull(),
+  eventKey: varchar('event_key', { length: 96 }).notNull(),
+  kind: varchar('kind', { length: 16 }).notNull(),
+  dueDate: varchar('due_date', { length: 10 }),
+  paymentId: int('payment_id'),
+  scheduledFor: varchar('scheduled_for', { length: 16 }).notNull(),
+  nextAttemptAt: varchar('next_attempt_at', { length: 35 }).notNull().default(''),
+  state: varchar('state', { length: 16 }).notNull().default('scheduled'),
+  attempts: int('attempts').notNull().default(0),
+  correlationId: varchar('correlation_id', { length: 36 }),
+  providerMessageId: varchar('provider_message_id', { length: 191 }),
+  phoneNumberId: varchar('phone_number_id', { length: 32 }),
+  businessAccountId: varchar('business_account_id', { length: 32 }),
+  recipient: varchar('recipient', { length: 15 }),
+  templateName: varchar('template_name', { length: 120 }),
+  amountCents: bigint('amount_cents', { mode: 'number' }),
+  requestedBy: int('requested_by'),
+  reason: varchar('reason', { length: 240 }).notNull().default(''),
+  createdAt: varchar('created_at', { length: 35 }).notNull(),
+  updatedAt: varchar('updated_at', { length: 35 }).notNull(),
+  providerStatusAt: varchar('provider_status_at', { length: 35 }),
+}, table => [
+  uniqueIndex('idx_wa_collection_event').on(table.organizationId, table.eventKey),
+  uniqueIndex('idx_wa_collection_callback').on(table.correlationId),
+  uniqueIndex('idx_wa_collection_provider').on(table.providerMessageId),
+  index('idx_wa_collection_queue').on(table.organizationId, table.state, table.scheduledFor, table.nextAttemptAt, table.id),
+  index('idx_wa_collection_history').on(table.organizationId, table.clientId, table.id),
+]);
+
 export const loginAttempts = mysqlTable('login_attempts', {
   key: varchar('key', { length: 64 }).primaryKey(),
   failures: int('failures').notNull().default(0),

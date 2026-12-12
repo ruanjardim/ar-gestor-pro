@@ -1,5 +1,17 @@
 # Histórico de atualizações
 
+## [0.7.0] - 2026-12-12
+
+### Adicionado
+
+- Central de Cobranças no Financeiro com programação, regras por horário de Brasília e acompanhamento das mensagens de utilidade da Meta.
+- Autorização de WhatsApp por cliente, registro de revogação, resposta SAIR e envio manual pela Cloud API.
+- Fila persistente com conferência do saldo antes do envio, prevenção de duplicidade e confirmação de entrega por webhook assinado.
+
+### Alterado
+
+- Os disparos automáticos usam a Meta Cloud API e exigem conexão validada, modelos aprovados e autorização registrada. Os históricos anteriores continuam disponíveis no cadastro.
+
 ## [0.6.2] - 2026-12-12
 
 ### Corrigido

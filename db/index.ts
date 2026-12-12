@@ -11,6 +11,7 @@ import { applyAppLicenseSchema, hasAppLicenseSchema } from '../scripts/app-licen
 import { applyNotificationReadSchema, hasNotificationReadSchema } from '../scripts/notification-read-schema.mjs';
 import { applyFinanceDocumentSchema, hasFinanceDocumentSchema } from '../scripts/finance-document-schema.mjs';
 import { applyOperationalNotificationSchema, hasOperationalNotificationSchema } from '../scripts/operational-notification-schema.mjs';
+import { applyWhatsAppCollectionSchema, hasWhatsAppCollectionSchema } from '../scripts/whatsapp-collection-schema.mjs';
 import * as schema from './schema';
 
 export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
@@ -31,6 +32,7 @@ const globalDatabase = globalThis as unknown as {
   arGestorNotificationReadSchema?: Promise<boolean>;
   arGestorFinanceDocumentSchema?: Promise<boolean>;
   arGestorOperationalNotificationSchema?: Promise<boolean>;
+  arGestorWhatsAppCollectionSchema?: Promise<boolean>;
 };
 
 const clientDevicesSchemaSql = `
@@ -127,15 +129,23 @@ export function ensureBillingPushSchema() {
   return globalDatabase.arGestorBillingPushSchema;
 }
 
-export async function withBillingPushJobLock<T>(work: (db: Database) => Promise<T>) {
+async function withJobLock<T>(name: string, work: (db: Database) => Promise<T>) {
   const connection = await getPool().getConnection();
   try {
-    const [rows] = await connection.query<LockRow[]>("SELECT GET_LOCK(CONCAT('ar_billing_push:', SHA1(DATABASE())), 0) AS acquired");
+    const [rows] = await connection.query<LockRow[]>("SELECT GET_LOCK(CONCAT(?, ':', SHA1(DATABASE())), 0) AS acquired", [name]);
     if (Number(rows[0]?.acquired) !== 1) return null;
     return await work(drizzle(connection, { schema, mode: 'default' }));
   } finally {
     connection.destroy();
   }
+}
+
+export function withBillingPushJobLock<T>(work: (db: Database) => Promise<T>) {
+  return withJobLock('ar_billing_push', work);
+}
+
+export function withWhatsAppCollectionJobLock<T>(work: (db: Database) => Promise<T>) {
+  return withJobLock('ar_whatsapp_collections', work);
 }
 
 export async function clientWhatsappSelection() {
@@ -423,6 +433,27 @@ export function ensureOperationalNotificationSchema() {
     return ready;
   });
   return globalDatabase.arGestorOperationalNotificationSchema;
+}
+
+export function ensureWhatsAppCollectionSchema() {
+  globalDatabase.arGestorWhatsAppCollectionSchema ??= (async () => {
+    const pool = getPool();
+    if (await hasWhatsAppCollectionSchema(pool)) return true;
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 5) AS acquired', [schemaMigrationsLock]);
+      if (Number(rows[0]?.acquired) !== 1) return false;
+      await applyWhatsAppCollectionSchema(connection);
+      return true;
+    } finally { connection.destroy(); }
+  })().catch(() => {
+    console.error('[database] Não foi possível preparar a Central de Cobranças.');
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorWhatsAppCollectionSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorWhatsAppCollectionSchema;
 }
 
 export class ClientBillingLockTimeoutError extends Error {

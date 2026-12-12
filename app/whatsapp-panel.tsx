@@ -1,18 +1,21 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import Image from 'next/image';
-import {
-  AlarmClock, CheckCircle2, History, KeyRound, MessageCircle, QrCode,
-  RefreshCw, Send, Settings2, ShieldCheck, Smartphone, WalletCards,
-} from 'lucide-react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
+import { Check, Clock3, MessageCircle, RefreshCw, Send, ShieldCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { clientDisplayStatus, daysUntil, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
-import { reminderDays, type BillingCycle, type Coverage } from '@/lib/subscription-billing';
+import { Textarea } from '@/components/ui/textarea';
+import { OperationalTable } from '@/components/operational-table';
+import type { ClientBillingStatus, ClientBlockStatus } from '@/lib/client-status';
+import type { BillingCycle, Coverage } from '@/lib/subscription-billing';
+import type { collectionClientSummary, collectionSummary } from '@/lib/whatsapp-collection-state';
+import {
+  collectionDate, collectionLabels, collectionMoney, collectionRules, collectionStates, collectionTemplateLanguage,
+  collectionTemplates, normalizeCollectionPhone, type CollectionKind, type CollectionRules,
+} from '@/lib/whatsapp-collection-rules';
 
 export type BillingClient = {
   id: number;
@@ -37,229 +40,330 @@ export type BillingClient = {
   coverage?: { kind: Coverage['kind'] | null; accessUntil: string | null; advancePaid?: boolean };
 };
 
-type WhatsAppConnection = {
-  provider: 'meta' | 'evolution';
-  displayPhone: string;
-  status: string;
-  verifiedName: string;
-  lastCheckedAt: string | null;
-  hasSecret: boolean;
-  baseUrl?: string;
-  instanceName?: string;
-  phoneNumberId?: string;
-  businessAccountId?: string;
-  templateName?: string;
-  templateLanguage?: string;
-};
+type Summary = Awaited<ReturnType<typeof collectionSummary>>;
+type ClientSummary = Awaited<ReturnType<typeof collectionClientSummary>>;
+type Message = Summary['history'][number];
+type PortfolioRow = Summary['near'][number] | Summary['payments'][number];
+type Tab = 'near' | 'overdue' | 'payments' | 'queue' | 'history' | 'settings';
 
-type MessageLog = {
-  id: number;
-  clientId: number | null;
-  kind: string;
-  status: string;
-  recipient: string;
-  messagePreview: string;
-  error: string;
-  scheduledFor: string | null;
-  createdAt: string;
-};
+const endpoint = '/api/whatsapp/collections';
+const dateTime = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Sao_Paulo' });
+const formatted = (value?: string | null) => value && Number.isFinite(Date.parse(value)) ? dateTime.format(new Date(value)) : '—';
+const civilTime = (value: string) => collectionDate(value) + ' às ' + value.slice(11, 16);
+const labelForState = (state: string) => collectionStates[state as keyof typeof collectionStates]
+  ?? (state === 'manual_confirmed' ? 'Envio assistido confirmado' : state);
+const labelForKind = (kind: string) => collectionLabels[kind as CollectionKind]
+  ?? ({ due: 'Vencimento', late: 'Vencida', renew: 'Renovação', test: 'Teste' } as Record<string, string>)[kind] ?? kind;
 
-type WhatsAppSummary = { connection: WhatsAppConnection | null; logs: MessageLog[] };
-
-type AutomationSettingsProps = {
-  settings: Record<string, string>;
-  onSave: (values: Record<string, string | boolean>) => Promise<void>;
-  onNotice: (message: string) => void;
-};
-
-type WhatsAppPanelProps = AutomationSettingsProps & {
-  organizationName: string;
-  isMaster: boolean;
-  clients: BillingClient[];
-  onAssisted: (client: BillingClient) => void;
-  onOpenMessages: () => void;
-  onOpenPix: () => void;
-};
-
-const weekDays = [
-  ['1', 'Seg'], ['2', 'Ter'], ['3', 'Qua'], ['4', 'Qui'],
-  ['5', 'Sex'], ['6', 'Sáb'], ['7', 'Dom'],
-] as const;
-
-const money = (value: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value);
-const diffDays = daysUntil;
-const maskedPhone = (value: string) => {
-  const digits = value.replace(/\D/g, '');
-  return digits.length > 4 ? `${'*'.repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}` : value;
-};
-const formText = (form: FormData, key: string, fallback = '') => {
-  const value = form.get(key);
-  return typeof value === 'string' && value ? value : fallback;
-};
-const resultCount = (value: unknown) => typeof value === 'number' ? value : 0;
-const deliveryStatusLabel = (status: string) => ({
-  sent: 'Enviada', delivered: 'Entregue', read: 'Lida', failed: 'Falhou', processing: 'Processando', manual_confirmed: 'Envio manual confirmado',
-} as Record<string, string>)[status] || status;
-
-function Panel({ children, className = '' }: { children: React.ReactNode; className?: string }) {
-  return <Card className={`content-card ${className}`}><CardContent>{children}</CardContent></Card>;
+async function collectionRequest<T>(query = '', body?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(endpoint + query, {
+    cache: 'no-store', signal,
+    ...(body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  });
+  const result = await response.json() as T & { error?: string };
+  if (!response.ok) throw new Error(result.error || 'Não foi possível atualizar a Central de Cobranças.');
+  return result;
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return <label className="field-label"><span>{label}</span>{children}</label>;
+function Panel({ children, className = '' }: { children: ReactNode; className?: string }) {
+  return <Card className={`content-card wa-collection-card ${className}`}><CardContent>{children}</CardContent></Card>;
 }
 
-export function AutomationSettingsForm({ settings, onSave, onNotice }: AutomationSettingsProps) {
-  const enabledDays = new Set((settings.weekdays || '1,2,3,4,5,6,7').split(',').filter(Boolean));
-  const activeReminders = new Set(reminderDays(settings));
-  const reminderOptions = [...new Set([15, 7, 3, 1, 0, ...activeReminders])].sort((left, right) => right - left);
-  const formKey = [settings.whatsappEnabled, settings.sendCount, settings.sendTime1, settings.sendTime2, settings.sendTime3, settings.weekdays, settings.daysBefore, settings.reminderDays, settings.sendLateMessages, settings.lateFrequencyDays, settings.includePix].join('-');
+function DeliveryStatus({ state }: { state: string }) {
+  const tone = state === 'failed' ? 'vencido' : state === 'uncertain' ? 'hoje'
+    : ['delivered', 'read', 'sent'].includes(state) ? 'em-dia' : 'proximo';
+  return <span className={`status status-${tone}`}>{labelForState(state)}</span>;
+}
 
-  const submit = async (event: { preventDefault: () => void; currentTarget: HTMLFormElement }) => {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const whatsappEnabled = form.get('whatsappEnabled') === 'on';
-    const weekdays = weekDays.filter(([value]) => form.get(`weekday-${value}`) === 'on').map(([value]) => value);
-    if (!weekdays.length) {
-      onNotice('Escolha pelo menos um dia da semana.');
-      return;
-    }
-    if (whatsappEnabled && settings.whatsappEnabled !== 'true' && !window.confirm('Ativar a automação permitirá o envio de cobranças reais nos horários escolhidos quando o WhatsApp estiver conectado. Deseja continuar?')) return;
-    await onSave({
-      whatsappEnabled,
-      sendCount: formText(form, 'sendCount', '1'),
-      sendTime1: formText(form, 'sendTime1', '10:00'),
-      sendTime2: formText(form, 'sendTime2', '14:00'),
-      sendTime3: formText(form, 'sendTime3', '18:00'),
-      weekdays: weekdays.join(','),
-      reminderDays: reminderOptions.filter(days => form.get(`lead-${days}`) === 'on').join(','),
-      sendLateMessages: form.get('sendLateMessages') === 'on',
-      lateFrequencyDays: formText(form, 'lateFrequencyDays', '3'),
-      includePix: form.get('includePix') === 'on',
-    });
-  };
+function HistoryPager({ page, pages, onPage }: { page: number; pages: number; onPage: (page: number) => void }) {
+  if (page === 1 && pages === 1) return null;
+  return <nav className="wa-collection-actions" aria-label="Páginas do histórico">
+    <Button size="sm" type="button" variant="outline" disabled={page === 1} onClick={() => onPage(page - 1)}>Página anterior</Button>
+    <span>Página {page} de {pages}</span>
+    <Button size="sm" type="button" variant="outline" disabled={page >= pages} onClick={() => onPage(page + 1)}>Próxima página</Button>
+  </nav>;
+}
 
-  return <form key={formKey} className="settings-grid automation-settings" onSubmit={submit}>
+function MessageTable({ rows, upcoming, onClient }: { rows: Message[]; upcoming?: boolean; onClient: (id: number) => void }) {
+  if (!rows.length) return <p>{upcoming ? 'Nenhuma mensagem programada.' : 'Nenhuma atualização neste filtro.'}</p>;
+  return <OperationalTable rows={rows} ordering={[]} searchText={row => [row.name, labelForKind(row.kind), labelForState(row.state)].join(' ')}
+    searchLabel={upcoming ? 'Buscar mensagens programadas' : 'Buscar nesta página do histórico'}>{(visible, filtered) => visible.length ? (
+      <Table className="responsive-table">
+        <TableHeader><TableRow><TableHead>Cliente e mensagem</TableHead><TableHead>Horário</TableHead><TableHead>Situação</TableHead></TableRow></TableHeader>
+        <TableBody>{visible.map(row => <TableRow key={row.id}>
+          <TableCell data-label="Cliente e mensagem">
+            <Button type="button" variant="link" size="sm" className="wa-client-link" onClick={() => onClient(row.clientId)}>{row.name || `Cliente #${row.clientId}`}</Button>
+            <small>{labelForKind(row.kind)}{row.amountCents === null ? '' : ' · ' + collectionMoney(row.amountCents)}</small>
+          </TableCell>
+          <TableCell data-label="Horário">{upcoming ? civilTime(row.scheduledFor) : formatted(row.updatedAt)}
+            {upcoming && row.nextAttemptAt && <small>Nova tentativa {formatted(row.nextAttemptAt)}</small>}
+            {upcoming && row.dueDate && <small>Vencimento {collectionDate(row.dueDate)}</small>}
+          </TableCell>
+          <TableCell data-label="Situação"><DeliveryStatus state={row.state} />{row.reason && <small>{row.reason}</small>}</TableCell>
+        </TableRow>)}</TableBody>
+      </Table>
+    ) : <p>{filtered ? 'Nenhuma mensagem encontrada na busca.' : 'Nenhuma mensagem registrada.'}</p>}</OperationalTable>;
+}
+
+function PortfolioTable({ rows, onClient, paid }: { rows: PortfolioRow[]; onClient: (id: number) => void; paid?: boolean }) {
+  if (!rows.length) return <p>{paid ? 'Nenhum pagamento confirmado nos últimos sete dias.' : 'Nenhuma assinatura nesta situação.'}</p>;
+  return <OperationalTable rows={rows} ordering={[]} searchText={row => row.name} searchLabel="Buscar cliente">{visible => visible.length ? (
+    <Table className="responsive-table">
+      <TableHeader><TableRow><TableHead>Cliente</TableHead><TableHead>{paid ? 'Confirmação' : 'Vencimento'}</TableHead><TableHead>{paid ? 'Valor recebido' : 'Saldo em aberto'}</TableHead></TableRow></TableHeader>
+      <TableBody>{visible.map(row => <TableRow key={'id' in row ? row.id : row.clientId}>
+        <TableCell data-label="Cliente"><Button type="button" variant="link" size="sm" className="wa-client-link" onClick={() => onClient(row.clientId)}>{row.name}</Button></TableCell>
+        <TableCell data-label={paid ? 'Confirmação' : 'Vencimento'}>{'recordedAt' in row ? formatted(row.recordedAt) : collectionDate(row.dueDate)}</TableCell>
+        <TableCell data-label={paid ? 'Valor recebido' : 'Saldo em aberto'}>{collectionMoney(row.cents)}</TableCell>
+      </TableRow>)}</TableBody>
+    </Table>
+  ) : <p>Nenhum cliente encontrado na busca.</p>}</OperationalTable>;
+}
+
+function CollectionSettings({ settings, isMaster, busy, action }: {
+  settings: Summary['settings']; isMaster: boolean; busy: boolean;
+  action: (values: Record<string, unknown>, success: string) => Promise<void>;
+}) {
+  const [rules, setRules] = useState<CollectionRules>(settings.rules);
+  const [enabled, setEnabled] = useState(settings.enabled);
+  return <div className="wa-collection-settings">
     <Panel>
-      <div className="card-title-row"><div><h3>Automação do WhatsApp</h3><p>Envia cobranças sem precisar abrir cada conversa.</p></div><AlarmClock /></div>
-      <label className="toggle-row"><input aria-label="Ativar cobranças automáticas" type="checkbox" name="whatsappEnabled" defaultChecked={settings.whatsappEnabled === 'true'} /><span><strong>Ativar cobranças automáticas</strong><small>Funciona somente com uma conexão verificada.</small></span></label>
-      <label className="toggle-row"><input aria-label="Incluir PIX na mensagem" type="checkbox" name="includePix" defaultChecked={settings.includePix !== 'false'} /><span><strong>Incluir PIX na mensagem</strong><small>Usa os dados cadastrados na área PIX.</small></span></label>
-      <label className="toggle-row"><input aria-label="Cobrar clientes vencidos" type="checkbox" name="sendLateMessages" defaultChecked={settings.sendLateMessages === 'true'} /><span><strong>Cobrar clientes vencidos</strong><small>Repete conforme a frequência definida, sem duplicar a mesma janela.</small></span></label>
-      <Field label="Repetir vencidos a cada"><select name="lateFrequencyDays" defaultValue={settings.lateFrequencyDays || '3'}><option value="1">1 dia</option><option value="2">2 dias</option><option value="3">3 dias</option><option value="7">7 dias</option><option value="15">15 dias</option></select></Field>
+      <div className="wa-collection-heading">
+        <div><h2>Conexão oficial da Meta</h2>
+          <p>{settings.verified ? settings.displayPhone || 'Número comercial verificado' : settings.configured ? 'Aguardando verificação da conta' : 'Credenciais do número comercial pendentes no servidor'}</p>
+        </div>
+        {settings.verified && <Check aria-hidden="true" />}
+      </div>
+      <p>{settings.webhook ? 'Credenciais do webhook configuradas.' : 'Credenciais do webhook pendentes.'}
+        {settings.verifiedAt && ' Última verificação em ' + formatted(settings.verifiedAt) + '.'}</p>
+      {isMaster && <Button size="sm" type="button" variant="outline" disabled={busy || !settings.configured || !settings.webhook}
+        onClick={() => void action({ action: 'verify' }, 'Conexão e modelos consultados na Meta.')}>
+        <ShieldCheck aria-hidden="true" />Verificar conexão e modelos
+      </Button>}
+      <details><summary>Configuração do servidor e do webhook</summary>
+        <p>Cadastre o token, os IDs da Meta e a empresa nas variáveis de ambiente. O webhook fica em <code>/api/whatsapp/webhook</code>. No painel da Meta, vincule o aplicativo à conta e assine o campo <code>messages</code>.</p>
+      </details>
     </Panel>
     <Panel>
-      <div className="card-title-row"><div><h3>Agenda de envios</h3><p>Horário de Brasília, com até três janelas por dia.</p></div><Settings2 /></div>
-      <Field label="Quantidade de envios por dia"><select name="sendCount" defaultValue={settings.sendCount || '1'}><option value="1">1 envio</option><option value="2">2 envios</option><option value="3">3 envios</option></select></Field>
-      <div className="time-grid"><Field label="1º horário"><Input type="time" name="sendTime1" defaultValue={settings.sendTime1 || settings.sendTime || '10:00'} required /></Field><Field label="2º horário"><Input type="time" name="sendTime2" defaultValue={settings.sendTime2 || '14:00'} /></Field><Field label="3º horário"><Input type="time" name="sendTime3" defaultValue={settings.sendTime3 || '18:00'} /></Field></div>
-      <fieldset className="weekday-field"><legend>Lembretes de vencimento</legend><div>
-        {reminderOptions.map(days => <label key={days}><input type="checkbox" name={`lead-${days}`} defaultChecked={activeReminders.has(days)} /><span>{days === 0 ? 'No próprio dia' : days === 1 ? '1 dia antes' : `${days} dias antes`}</span></label>)}
-      </div></fieldset>
-      <fieldset className="weekday-field"><legend>Dias da semana</legend><div>{weekDays.map(([value, label]) => <label key={value}><input type="checkbox" name={`weekday-${value}`} defaultChecked={enabledDays.has(value)} /><span>{label}</span></label>)}</div></fieldset>
+      <h2>Regras de envio</h2>
+      <p>Horário de Brasília. A confirmação entra na fila depois do registro do pagamento, a partir do horário escolhido.</p>
+      <form className="stack-form" onSubmit={event => {
+        event.preventDefault();
+        if (enabled && !settings.enabled && !window.confirm('Ativar o envio de cobranças por WhatsApp para os clientes que autorizaram?')) return;
+        void action({ action: 'saveRules', rules, enabled }, 'Configuração da automação salva.');
+      }}>
+        <fieldset className="wa-rule-list" disabled={!isMaster || busy}>
+          {collectionRules.map(key => <div className="wa-rule-row" key={key}>
+            <label><input type="checkbox" checked={rules[key].enabled} onChange={event => {
+              const checked = event.currentTarget.checked;
+              setRules(current => ({ ...current, [key]: { ...current[key], enabled: checked } }));
+            }} /> {collectionLabels[key]}</label>
+            <Input type="time" aria-label={`Horário · ${collectionLabels[key]}`} required value={rules[key].time} onChange={event => {
+              const time = event.currentTarget.value;
+              setRules(current => ({ ...current, [key]: { ...current[key], time } }));
+            }} />
+          </div>)}
+          <label className="wa-auto-toggle"><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.currentTarget.checked)} />Ativar envios automáticos</label>
+        </fieldset>
+        {isMaster && <Button type="submit" disabled={busy}>Salvar regras</Button>}
+      </form>
     </Panel>
-    <p className="security-note automation-note"><ShieldCheck />Cada cliente recebe no máximo uma mensagem por horário configurado. Falhas ficam registradas para conferência.</p>
-    <Button type="submit" className="settings-save"><CheckCircle2 />Salvar automação</Button>
-  </form>;
+    <Panel className="wa-collection-templates">
+      <h2>Modelos de utilidade</h2>
+      <p>Use estes nomes e parâmetros ao cadastrar os modelos em Português (Brasil) no Gerenciador do WhatsApp.</p>
+      {(Object.keys(collectionTemplates) as CollectionKind[]).map(kind => {
+        const template = collectionTemplates[kind];
+        return <details key={kind}>
+          <summary><span>{collectionLabels[kind]}</span><span>{settings.approved.includes(kind) ? 'Aprovado' : 'Aguardando aprovação'}</span></summary>
+          <p><code>{template.name}</code> · {collectionTemplateLanguage}</p>
+          <pre>{template.body}</pre>
+          <ul>{template.samples.map((sample, index) => <li key={sample}><code>{`{{${index + 1}}}`}</code> {sample}</li>)}</ul>
+        </details>;
+      })}
+    </Panel>
+  </div>;
 }
 
-export default function WhatsAppPanel({ organizationName, isMaster, clients, settings, onSave, onNotice, onAssisted, onOpenMessages, onOpenPix }: WhatsAppPanelProps) {
-  const [summary, setSummary] = useState<WhatsAppSummary>({ connection: null, logs: [] });
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState('');
-  const [qrCode, setQrCode] = useState('');
-
-  const load = useCallback(async () => {
-    try {
-      const response = await fetch('/api/whatsapp', { cache: 'no-store' });
-      const result = await response.json() as WhatsAppSummary & { error?: string };
-      if (!response.ok) throw new Error(result.error || 'Não foi possível carregar a integração.');
-      setSummary(result);
-    } catch (error) {
-      onNotice(error instanceof Error ? error.message : 'Não foi possível carregar a integração.');
-    } finally {
-      setLoading(false);
-    }
-  }, [onNotice]);
-
+export default function WhatsAppPanel({ isMaster, allowed, initialTab = 'near', onClient, onAssisted }: {
+  isMaster: boolean; allowed: boolean; initialTab?: Tab; onClient: (id: number) => void; onAssisted?: () => void;
+}) {
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [tab, setTab] = useState<Tab>(initialTab);
+  const [filter, setFilter] = useState('');
+  const [historyPage, setHistoryPage] = useState(1);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean } | null>(null);
+  const query = '?' + new URLSearchParams({ page: String(historyPage), state: filter }).toString();
   useEffect(() => {
-    const timeout = window.setTimeout(() => void load(), 0);
-    return () => window.clearTimeout(timeout);
-  }, [load]);
+    if (!allowed) return;
+    const controller = new AbortController();
+    void collectionRequest<Summary>(query, undefined, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setSummary(result); })
+      .catch(error => { if (!controller.signal.aborted) setFeedback({ text: error.message, error: true }); });
+    return () => controller.abort();
+  }, [allowed, query]);
 
-  const action = async (name: string, payload: Record<string, unknown> = {}) => {
-    setBusy(name);
+  async function action(values: Record<string, unknown> | null, success: string) {
+    setBusy(true);
+    setFeedback(null);
     try {
-      const response = await fetch('/api/whatsapp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: name, ...payload }) });
-      const result = await response.json() as Record<string, unknown> & { error?: string };
-      if (!response.ok) throw new Error(result.error || 'A operação não foi concluída.');
-      if (name === 'getQr') setQrCode(typeof result.qrCode === 'string' ? result.qrCode : '');
-      else await load();
-      return result;
-    } finally {
-      setBusy('');
-    }
-  };
+      if (values) await collectionRequest('', values);
+      setSummary(await collectionRequest<Summary>(query));
+      if (success) setFeedback({ text: success });
+    } catch (error) { setFeedback({ text: error instanceof Error ? error.message : 'Falha ao atualizar a central.', error: true }); }
+    finally { setBusy(false); }
+  }
 
-  const saveEvolutionConnection = async (event: { preventDefault: () => void; currentTarget: HTMLFormElement }) => {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
+  const totals = summary?.totals ?? {};
+  const delivered = (totals.delivered ?? 0) + (totals.read ?? 0);
+  const metrics = [
+    { title: 'Vencimentos próximos', total: summary?.near.length, key: 'near' },
+    { title: 'Vencidos', total: summary?.overdue.length, key: 'overdue' },
+    { title: 'Pagamentos confirmados', total: summary?.payments.length, key: 'payments' },
+    { title: 'Mensagens programadas', total: totals.scheduled ?? 0, key: 'queue' },
+    { title: 'Mensagens enviadas', total: (totals.sent ?? 0) + delivered, key: 'history', filter: 'sent' },
+    { title: 'Mensagens entregues', total: delivered, key: 'history', filter: 'delivered' },
+    { title: 'Falhas de envio', total: totals.failed ?? 0, key: 'history', filter: 'failed' },
+  ] satisfies Array<{ title: string; total?: number; key: Tab; filter?: string }>;
+
+  return <div className="wa-collection">
+    <div className="wa-collection-heading">
+      <div><h1>Central de Cobranças</h1><p>WhatsApp Business Cloud API</p></div>
+      <div className="wa-collection-actions">
+        {onAssisted && <Button type="button" variant="outline" onClick={onAssisted}><MessageCircle aria-hidden="true" />Cobranças pendentes</Button>}
+        {allowed && <Button type="button" variant="outline" onClick={() => void action(null, '')} disabled={busy}><RefreshCw aria-hidden="true" />Atualizar</Button>}
+      </div>
+    </div>
+    {feedback && <p className="notification-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>}
+    {!allowed && <Panel><p>A automação e o histórico financeiro ficam disponíveis para os perfis autorizados. Use Cobranças pendentes para preparar um envio assistido.</p></Panel>}
+    {allowed && !summary && !feedback && <output>Carregando cobranças…</output>}
+    {summary && <>
+      <div className="wa-collection-run">
+        <span className={`status ${summary.settings.enabled && summary.settings.verified ? 'status-em-dia' : 'status-proximo'}`}>
+          {summary.settings.enabled && summary.settings.verified ? 'Automação ativa' : 'Automação inativa'}
+        </span>
+        {summary.settings.lastJobAt && <small>Última execução {formatted(summary.settings.lastJobAt)}</small>}
+      </div>
+      <div className="wa-collection-metrics">
+        {metrics.map(item => <button type="button" key={item.title} aria-pressed={tab === item.key && (item.key !== 'history' || filter === item.filter)}
+          onClick={() => { setTab(item.key); setFilter(item.filter ?? ''); setHistoryPage(1); }}>
+          <span>{item.title}</span><strong>{item.total ?? 0}</strong>
+        </button>)}
+      </div>
+      <Tabs value={tab} onValueChange={value => { setTab(value as Tab); if (value !== 'history') { setFilter(''); setHistoryPage(1); } }}>
+        <TabsList variant="line" className="wa-collection-tabs" aria-label="Áreas da Central de Cobranças">
+          <TabsTrigger value="near">Próximos</TabsTrigger><TabsTrigger value="overdue">Vencidos</TabsTrigger>
+          <TabsTrigger value="payments">Pagamentos</TabsTrigger><TabsTrigger value="queue">Próximos disparos</TabsTrigger>
+          <TabsTrigger value="history">Histórico</TabsTrigger><TabsTrigger value="settings">Configurações</TabsTrigger>
+        </TabsList>
+        <TabsContent value="near"><Panel><h2>Vencimentos nos próximos sete dias</h2><PortfolioTable rows={summary.near} onClient={onClient} /></Panel></TabsContent>
+        <TabsContent value="overdue"><Panel><h2>Assinaturas vencidas com saldo em aberto</h2><PortfolioTable rows={summary.overdue} onClient={onClient} /></Panel></TabsContent>
+        <TabsContent value="payments"><Panel><h2>Pagamentos confirmados nos últimos sete dias</h2><PortfolioTable rows={summary.payments} paid onClient={onClient} /></Panel></TabsContent>
+        <TabsContent value="queue"><Panel><h2>Mensagens programadas</h2><MessageTable rows={summary.upcoming} upcoming onClient={onClient} /></Panel></TabsContent>
+        <TabsContent value="history"><Panel>
+          <div className="wa-collection-heading"><h2>Histórico de envios</h2>
+            <label>Situação <select value={filter} onChange={event => { setFilter(event.currentTarget.value); setHistoryPage(1); }}>
+              <option value="">Todas</option><option value="accepted">Aceitas pela Meta</option><option value="sent">Enviadas</option>
+              <option value="delivered">Entregues e lidas</option><option value="failed">Falhas</option><option value="uncertain">A confirmar</option>
+              <option value="canceled">Canceladas</option>
+            </select></label>
+          </div>
+          <MessageTable key={filter + historyPage} rows={summary.history} onClient={onClient} />
+          <HistoryPager page={historyPage} pages={summary.historyPages} onPage={setHistoryPage} />
+        </Panel></TabsContent>
+        <TabsContent value="settings"><CollectionSettings key={JSON.stringify([summary.settings.rules, summary.settings.enabled])}
+          settings={summary.settings} isMaster={isMaster} busy={busy} action={action} /></TabsContent>
+      </Tabs>
+    </>}
+  </div>;
+}
+
+export function NewCollectionConsent() {
+  const [authorized, setAuthorized] = useState(false);
+  const evidenceId = useId();
+  return <fieldset className="wa-client-collection">
+    <legend>Avisos pelo WhatsApp</legend>
+    <label><input type="checkbox" name="waConsent" value="yes" checked={authorized} onChange={event => setAuthorized(event.currentTarget.checked)} /> O cliente autorizou avisos de cobrança e confirmação de pagamento.</label>
+    {authorized && <>
+      <label className="field-label" htmlFor={evidenceId}><span>Como o cliente autorizou</span><Input id={evidenceId} required minLength={4} maxLength={300} name="waEvidence" /></label>
+      <label><input type="checkbox" name="waAutomatic" value="yes" /> Ativar cobranças automáticas para este cliente</label>
+    </>}
+  </fieldset>;
+}
+
+export function ClientCollectionSettings({ id, draftPhone }: { id: number; draftPhone: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [client, setClient] = useState<ClientSummary | null>(null);
+  const [automatic, setAutomatic] = useState(false);
+  const [authorized, setAuthorized] = useState(false);
+  const [evidence, setEvidence] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean } | null>(null);
+  const [historyPage, setHistoryPage] = useState(1);
+  const evidenceId = useId();
+  const query = '?clientId=' + id + '&page=' + historyPage;
+  useEffect(() => {
+    if (!expanded) return;
+    const controller = new AbortController();
+    void collectionRequest<ClientSummary>(query, undefined, controller.signal).then(data => {
+      if (!controller.signal.aborted) { setClient(data); setAutomatic(data.automatic); }
+    }).catch(error => { if (!controller.signal.aborted) setFeedback({ text: error.message, error: true }); });
+    return () => controller.abort();
+  }, [expanded, query]);
+  async function load() {
+    const data = await collectionRequest<ClientSummary>(query);
+    setClient(data);
+    setAutomatic(data.automatic);
+  }
+  async function perform(action: string) {
+    setBusy(true);
+    setFeedback(null);
     try {
-      await action('saveConnection', {
-        provider: 'evolution',
-        displayPhone: form.get('displayPhone'),
-        baseUrl: form.get('baseUrl'),
-        instanceName: form.get('instanceName'),
-        apiKey: form.get('apiKey'),
-      });
-      onNotice('Integração salva. Agora verifique a conexão ou gere o QR Code.');
-    } catch (error) { onNotice(error instanceof Error ? error.message : 'Não foi possível salvar a integração.'); }
-  };
+      await collectionRequest('', { action, clientId: id, automatic, phone: draftPhone, evidence });
+      await load();
+      setEvidence('');
+      setAuthorized(false);
+      setFeedback({ text: action === 'sendReminder' ? 'Lembrete programado. Acompanhe o envio no histórico.' : 'Preferências de WhatsApp atualizadas.' });
+    } catch (error) { setFeedback({ text: error instanceof Error ? error.message : 'Não foi possível concluir a operação.', error: true }); }
+    finally { setBusy(false); }
+  }
 
-  const saveMetaConnection = async (event: { preventDefault: () => void; currentTarget: HTMLFormElement }) => {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    if (!window.confirm('Trocar para a Meta Cloud API? A conexão atual só será substituída depois que número, conta e modelo aprovado forem validados.')) return;
-    try {
-      await action('saveConnection', {
-        provider: 'meta',
-        accessToken: form.get('accessToken'),
-        phoneNumberId: form.get('phoneNumberId'),
-        businessAccountId: form.get('businessAccountId'),
-        templateName: form.get('templateName'),
-        templateLanguage: form.get('templateLanguage'),
-      });
-      onNotice('Meta Cloud API validada e conectada com um modelo aprovado.');
-    } catch (error) { onNotice(error instanceof Error ? error.message : 'Não foi possível validar a Meta Cloud API.'); }
-  };
-
-  const connection = summary.connection;
-  const connected = connection?.status === 'connected';
-  const leadDays = Math.max(-1, ...reminderDays(settings));
-  const queue = useMemo(() => [...clients].filter(client => {
-    const key = clientDisplayStatus(client).key;
-    return client.canSendCharge !== false && (client.cycleAmount ?? client.amount) > 0
-      && diffDays(client.dueDate) <= leadDays && key !== 'paid';
-  }).sort((a, b) => a.dueDate.localeCompare(b.dueDate)), [clients, leadDays]);
-  const clientNames = useMemo(() => new Map(clients.map(client => [client.id, client.name])), [clients]);
-
-  const sendNow = async (client: BillingClient) => {
-    if (!window.confirm(`Enviar agora uma cobrança real para ${client.name}?`)) return;
-    try {
-      await action('sendClient', { clientId: client.id, kind: diffDays(client.dueDate) < 0 ? 'late' : 'due' });
-      onNotice(`Cobrança enviada para ${client.name}.`);
-    } catch (error) { onNotice(error instanceof Error ? error.message : 'Não foi possível enviar a cobrança.'); }
-  };
-
-  const chargeTable = (rows: BillingClient[]) => <Panel><Table className="responsive-table"><TableHeader><TableRow><TableHead>Cliente</TableHead><TableHead>Vencimento</TableHead><TableHead>Valor</TableHead><TableHead>Situação</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{rows.length ? rows.map(client => {const status=clientDisplayStatus(client);return <TableRow key={client.id}><TableCell data-label="Cliente"><strong>{client.name}</strong><small>{client.categoryName || 'Sem categoria'}</small></TableCell><TableCell data-label="Vencimento">{new Date(`${client.dueDate}T12:00:00`).toLocaleDateString('pt-BR')}</TableCell><TableCell data-label="Valor">{money(client.cycleAmount ?? client.amount)}</TableCell><TableCell data-label="Situação"><span className={`status status-${status.key}`}>{status.label}</span></TableCell><TableCell data-label="Ações"><div className="row-actions"><Button size="sm" variant="outline" onClick={() => onAssisted(client)}><MessageCircle />Abrir cobrança</Button>{connected && <Button size="sm" disabled={Boolean(busy)} onClick={() => void sendNow(client)}><Send />Enviar agora</Button>}</div></TableCell></TableRow>}) : <TableRow><TableCell colSpan={5} className="empty-cell">Nenhum cliente nesta fila.</TableCell></TableRow>}</TableBody></Table></Panel>;
-
-  return <>
-    <div className="page-heading"><div className="page-icon"><MessageCircle /></div><h1>Cobranças pelo WhatsApp</h1><p>Envio assistido ou automático para os clientes de {organizationName}</p></div>
-    <Tabs defaultValue="status"><TabsList className="wa-tabs"><TabsTrigger value="status">Status</TabsTrigger><TabsTrigger value="automation">Automação</TabsTrigger><TabsTrigger value="queue">Fila ({queue.length})</TabsTrigger><TabsTrigger value="sent">Histórico ({summary.logs.length})</TabsTrigger></TabsList>
-      <TabsContent value="status"><div className="whatsapp-status-grid"><Panel><div className="connection-card"><span className={`connection-dot ${connected ? 'connected' : ''}`} /><div><h2>{loading ? 'Verificando conexão...' : connected ? 'WhatsApp conectado' : connection ? 'Conexão pendente' : 'WhatsApp não configurado'}</h2><p>{connected ? `${connection?.displayPhone || connection?.verifiedName || 'Conexão verificada'} pronta para enviar.` : 'Configure a Meta Cloud API oficial ou mantenha a Evolution como contingência.'}</p></div></div>{connection && <div className="connection-details"><span>Provedor<strong>{connection.provider === 'evolution' ? 'Evolution API' : 'Meta Cloud API'}</strong></span><span>Conta<strong>{connection.instanceName || connection.verifiedName || '—'}</strong></span><span>Última verificação<strong>{connection.lastCheckedAt ? new Date(connection.lastCheckedAt).toLocaleString('pt-BR') : 'Ainda não verificada'}</strong></span></div>}<div className="quick-actions"><Button variant="outline" disabled={!connection || Boolean(busy)} onClick={() => void action('testConnection').then(() => onNotice('Conexão verificada com sucesso.')).catch(error => onNotice((error as Error).message))}><RefreshCw />Verificar conexão</Button>{connection?.provider === 'evolution' && <Button variant="outline" disabled={Boolean(busy)} onClick={() => void action('getQr').catch(error => onNotice((error as Error).message))}><QrCode />Gerar QR Code</Button>}</div>{qrCode && <div className="qr-card"><Image src={qrCode} width={164} height={164} unoptimized alt="QR Code para conectar o WhatsApp" /><div><strong>Escaneie no WhatsApp</strong><p>Acesse Dispositivos conectados e escolha Conectar dispositivo.</p></div></div>}</Panel>
-        <Panel><div className="card-title-row"><div><h2>Conectar Meta Cloud API</h2><p>Canal oficial, com validação do número e do modelo antes da troca.</p></div><ShieldCheck /></div>{isMaster ? <form key={`meta-${connection?.phoneNumberId || ''}-${connection?.businessAccountId || ''}`} className="stack-form" onSubmit={saveMetaConnection}><Field label="Phone Number ID"><Input name="phoneNumberId" inputMode="numeric" defaultValue={connection?.provider === 'meta' ? connection.phoneNumberId : ''} required /></Field><Field label="WhatsApp Business Account ID"><Input name="businessAccountId" inputMode="numeric" defaultValue={connection?.provider === 'meta' ? connection.businessAccountId : ''} required /></Field><Field label="Token de acesso permanente"><Input type="password" name="accessToken" required={connection?.provider !== 'meta' || !connection.hasSecret} placeholder={connection?.provider === 'meta' && connection.hasSecret ? 'Deixe em branco para manter o token atual' : 'Informe o token do usuário do sistema'} /></Field><Field label="Modelo aprovado"><Input name="templateName" defaultValue={connection?.provider === 'meta' ? connection.templateName : 'ar_gestor_cobranca_v1'} required /></Field><Field label="Idioma do modelo"><Input name="templateLanguage" defaultValue={connection?.provider === 'meta' ? connection.templateLanguage : 'pt_BR'} required /></Field><Button type="submit" disabled={Boolean(busy)}><Smartphone />Validar e conectar Meta</Button></form> : <p className="security-note"><ShieldCheck />Somente um usuário Master pode alterar a integração.</p>}<p className="security-note"><ShieldCheck />O token é criptografado. A conexão atual permanece intacta se a validação falhar.</p></Panel>
-        <Panel><div className="card-title-row"><div><h2>Evolution API (contingência)</h2><p>Mantenha esta opção até a Meta estar validada.</p></div><KeyRound /></div>{isMaster ? <form key={`${connection?.baseUrl || ''}-${connection?.instanceName || ''}`} className="stack-form" onSubmit={saveEvolutionConnection}><Field label="URL segura da Evolution"><Input type="url" name="baseUrl" placeholder="https://evolution.seudominio.com.br" defaultValue={connection?.provider === 'evolution' ? connection.baseUrl : ''} required /></Field><Field label="Nome da instância"><Input name="instanceName" defaultValue={connection?.provider === 'evolution' ? connection.instanceName : ''} required /></Field><Field label="Chave da API"><Input type="password" name="apiKey" placeholder={connection?.provider === 'evolution' && connection.hasSecret ? 'Deixe em branco para manter a chave atual' : 'Informe a chave da instância'} /></Field><Field label="Número conectado (opcional)"><Input name="displayPhone" defaultValue={connection?.provider === 'evolution' ? connection.displayPhone : ''} placeholder="55 21 99999-9999" /></Field><Button type="submit" disabled={Boolean(busy)}><Smartphone />Salvar integração</Button></form> : <p className="security-note"><ShieldCheck />Somente um usuário Master pode alterar a integração.</p>}<p className="provider-warning">A Evolution usa uma conexão não oficial. O serviço externo não será removido até a Meta estar validada.</p></Panel></div></TabsContent>
-      <TabsContent value="automation"><div className="automation-stack"><AutomationSettingsForm settings={settings} onSave={onSave} onNotice={onNotice} /><Panel><div className="card-title-row"><div><h3>Executar fora do horário</h3><p>Use apenas para validar uma configuração já conectada. O sistema mantém a proteção por janela.</p></div><Send /></div><Button disabled={!connected || settings.whatsappEnabled !== 'true' || Boolean(busy)} onClick={() => { if (window.confirm('Executar agora pode enviar cobranças reais aos clientes elegíveis. Deseja continuar?')) void action('runAutomationNow').then(result => onNotice(`Execução concluída: ${resultCount(result.sent)} enviada(s), ${resultCount(result.skipped)} ignorada(s), ${resultCount(result.failed)} falha(s).`)).catch(error => onNotice((error as Error).message)); }}><Send />Executar automação agora</Button></Panel></div></TabsContent>
-      <TabsContent value="queue"><div className="assisted-banner content-card"><CardContent><div className="ownership-card"><ShieldCheck /><div><h2>Fila com contingência assistida</h2><p>Se a integração estiver indisponível, “Abrir cobrança” continua montando o texto com vencimento, valor e PIX para você confirmar no WhatsApp.</p></div></div><div className="quick-actions"><Button variant="outline" onClick={onOpenMessages}>Editar mensagens</Button><Button variant="outline" onClick={onOpenPix}><WalletCards />Conferir PIX</Button></div></CardContent></div>{chargeTable(queue)}</TabsContent>
-      <TabsContent value="sent"><Panel><div className="card-title-row"><div><h2>Histórico de envios</h2><p>Registros da empresa, incluindo falhas e execuções agendadas.</p></div><History /></div><Table className="responsive-table"><TableHeader><TableRow><TableHead>Cliente</TableHead><TableHead>Destino</TableHead><TableHead>Tipo</TableHead><TableHead>Status</TableHead><TableHead>Data</TableHead><TableHead>Detalhe</TableHead></TableRow></TableHeader><TableBody>{summary.logs.length ? summary.logs.map(log => <TableRow key={log.id}><TableCell data-label="Cliente">{log.clientId ? clientNames.get(log.clientId) || 'Cliente removido' : 'Teste'}</TableCell><TableCell data-label="Destino">{maskedPhone(log.recipient)}</TableCell><TableCell data-label="Tipo">{log.kind === 'late' ? 'Vencido' : log.kind === 'renew' ? 'Renovação' : log.kind === 'test' ? 'Teste' : 'Vencimento'}</TableCell><TableCell data-label="Status"><span className={`delivery-status ${log.status}`}>{deliveryStatusLabel(log.status)}</span></TableCell><TableCell data-label="Data">{new Date(log.createdAt).toLocaleString('pt-BR')}</TableCell><TableCell data-label="Detalhe"><small title={log.error || log.messagePreview}>{log.error || log.messagePreview}</small></TableCell></TableRow>) : <TableRow><TableCell colSpan={6} className="empty-cell">Nenhuma mensagem automática foi registrada.</TableCell></TableRow>}</TableBody></Table></Panel></TabsContent>
-    </Tabs>
-  </>;
+  const matching = Boolean(client?.normalized && client.normalized === normalizeCollectionPhone(draftPhone));
+  return <details className="wa-client-collection" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>Autorização e histórico do WhatsApp</summary>
+    {feedback && <p role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>}
+    {client && <>
+      <p>{client.authorized ? 'Avisos autorizados em ' + formatted(client.consentAt)
+        : client.revokedAt ? 'Autorização revogada em ' + formatted(client.revokedAt) : 'Sem autorização para o número atual.'}</p>
+      {!matching && <p>Salve um WhatsApp válido no cadastro para ativar os avisos.</p>}
+      {!client.authorized && <>
+        <label><input type="checkbox" checked={authorized} disabled={busy || !matching} onChange={event => setAuthorized(event.currentTarget.checked)} /> O cliente autorizou avisos de cobrança e pagamento por WhatsApp.</label>
+        {authorized && <label className="field-label" htmlFor={evidenceId}><span>Como o cliente autorizou</span><Textarea id={evidenceId} maxLength={300} rows={2} value={evidence} onChange={event => setEvidence(event.currentTarget.value)} /></label>}
+      </>}
+      {(client.authorized || authorized) && <label><input type="checkbox" checked={automatic} disabled={busy || !matching} onChange={event => setAutomatic(event.currentTarget.checked)} /> Ativar cobranças automáticas</label>}
+      <div className="wa-collection-actions">
+        {client.authorized ? <>
+          <Button size="sm" type="button" variant="outline" disabled={busy || !matching || automatic === client.automatic} onClick={() => void perform('automatic')}>Salvar preferência</Button>
+          <Button size="sm" type="button" variant="outline" disabled={busy} onClick={() => void perform('revoke')}>Revogar autorização</Button>
+          <Button size="sm" type="button" disabled={busy || !matching} onClick={() => {
+            if (window.confirm('Enviar um lembrete de cobrança pela API oficial para este WhatsApp?')) void perform('sendReminder');
+          }}><Send aria-hidden="true" />Enviar lembrete</Button>
+        </> : <Button size="sm" type="button" disabled={busy || !matching || !authorized || evidence.trim().length < 4}
+          onClick={() => void perform('grant')}>Registrar autorização</Button>}
+        <Button size="sm" type="button" variant="ghost" disabled={busy} onClick={() => void load().catch(error => setFeedback({ text: error.message, error: true }))}>
+          <RefreshCw aria-hidden="true" />Atualizar histórico
+        </Button>
+      </div>
+      <h3>Mensagens deste cliente</h3>
+      {client.history.length || client.previous.length ? <ul className="wa-client-history">
+        {[...client.history, ...client.previous.map(row => ({ ...row, id: -row.id }))].map(row => <li key={row.id}>
+          <span>{labelForKind(row.kind)} · {formatted(row.updatedAt)}</span><DeliveryStatus state={row.state} />
+        </li>)}
+      </ul> : <p>Nenhuma mensagem registrada.</p>}
+      <HistoryPager page={historyPage} pages={client.historyPages} onPage={setHistoryPage} />
+      {!!client.consentHistory.length && <details><summary>Registros de autorização</summary><ul className="wa-client-history">
+        {client.consentHistory.map(row => <li key={row.id}><span>{row.action === 'granted' ? 'Concedida' : 'Revogada'} · {formatted(row.recordedAt)}</span><small>{row.evidence}</small></li>)}
+      </ul></details>}
+    </>}
+    {expanded && !client && !feedback && <output><Clock3 aria-hidden="true" />Consultando cadastro…</output>}
+  </details>;
 }

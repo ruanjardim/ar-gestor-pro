@@ -7,13 +7,13 @@ import {
 import type { SessionUser } from '@/lib/auth';
 import { isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { chargeAllowed, currentCoverage, cycleCharge, isSubscriptionCharge } from '@/lib/subscription-billing';
-import { cancelledChargeAction, loadOrganizationBilling } from '@/lib/subscription-service';
+import { cancelledChargeAction, loadClientBilling, loadOrganizationBilling } from '@/lib/subscription-service';
 import { type FinanceEntry, type FinanceSnapshot, type SubscriptionDue } from '@/lib/enterprise-finance';
 
 export type FinanceTx = Parameters<Parameters<Database['transaction']>[0]>[0];
 type FinanceReader = Database | FinanceTx;
 
-export async function loadFinanceLedger(organizationId: number, today: string, db: FinanceReader) {
+export async function loadFinanceLedger(organizationId: number, today: string, db: FinanceReader, clientId?: number) {
   const [rows, clientRows, receiptLinks] = await Promise.all([
     db.select({
       ...getTableColumns(financialTransactions),
@@ -23,21 +23,26 @@ export async function loadFinanceLedger(organizationId: number, today: string, d
       .leftJoin(clients, and(eq(financialTransactions.clientId, clients.id), eq(clients.organizationId, organizationId)))
       .leftJoin(users, and(eq(financialTransactions.createdBy, users.id), eq(users.organizationId, organizationId)))
       .leftJoin(financeEntryDetails, and(eq(financeEntryDetails.transactionId, financialTransactions.id), eq(financeEntryDetails.organizationId, organizationId)))
-      .where(eq(financialTransactions.organizationId, organizationId))
+      .where(and(eq(financialTransactions.organizationId, organizationId), clientId === undefined ? undefined : eq(financialTransactions.clientId, clientId)))
       .orderBy(desc(financialTransactions.transactionDate), desc(financialTransactions.id)),
     db.select({
       id: clients.id, name: clients.name, amount: clients.amount, dueDate: clients.dueDate,
       billingStatus: clients.billingStatus, billingEndsAt: clients.billingEndsAt, createdAt: clients.createdAt,
-    }).from(clients).where(eq(clients.organizationId, organizationId)).orderBy(asc(clients.name)),
+    }).from(clients).where(and(eq(clients.organizationId, organizationId), clientId === undefined ? undefined : eq(clients.id, clientId))).orderBy(asc(clients.name)),
     db.select({ id: subscriptionEvents.financialTransactionId, action: subscriptionEvents.action }).from(subscriptionEvents)
-      .where(and(eq(subscriptionEvents.organizationId, organizationId), isNotNull(subscriptionEvents.financialTransactionId))),
+      .where(and(eq(subscriptionEvents.organizationId, organizationId), isNotNull(subscriptionEvents.financialTransactionId),
+        clientId === undefined ? undefined : eq(subscriptionEvents.clientId, clientId))),
   ]);
 
   const links = new Set(receiptLinks.map(link => link.id));
   const cancelled = new Set(receiptLinks.filter(link => link.action === cancelledChargeAction).map(link => link.id));
   const oldestDate = [...rows.map(row => row.transactionDate), ...clientRows.map(row => row.dueDate)]
     .reduce((date, value) => isDateKey(value) && value < date ? value : date, today);
-  const billing = await loadOrganizationBilling(organizationId, oldestDate, db);
+  const billing = await (clientId === undefined ? loadOrganizationBilling(organizationId, oldestDate, db)
+    : loadClientBilling(db, organizationId, clientId, oldestDate).then(({ settings, periods }) => ({
+      settings: settings ? new Map([[clientId, settings]]) : new Map<number, NonNullable<typeof settings>>(),
+      periods: new Map([[clientId, periods]]),
+    })));
   const knownCharges = new Set(rows.filter(entry => entry.type === 'income' && entry.clientId !== null
     && entry.status === 'realized' && !cancelled.has(entry.id) && isSubscriptionCharge(entry))
     .map(entry => String(entry.clientId) + ':' + entry.transactionDate));
@@ -60,7 +65,7 @@ export async function loadFinanceLedger(organizationId: number, today: string, d
     return [{ id: 'client-' + client.id + '-' + client.dueDate, clientId: client.id, clientName: client.name,
       description: 'Assinatura de ' + client.name, dueDate: client.dueDate, amount }];
   });
-  return { entries, clientRows, subscriptionDues };
+  return { entries, clientRows, subscriptionDues, billing };
 }
 
 export async function financeSnapshot(user: SessionUser): Promise<FinanceSnapshot> {
