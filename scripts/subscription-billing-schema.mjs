@@ -1,6 +1,22 @@
 /** @typedef {Pick<import('mysql2/promise').Connection, 'query'>} Queryable */
 
 export const subscriptionMigrationName = '0009_flexible_subscription_billing';
+const correctionColumns = { charge_transaction_id: 'int', reverses_event_id: 'int' };
+const correctionIndexes = {
+  idx_subscription_event_charge: 'INDEX idx_subscription_event_charge (charge_transaction_id)',
+  idx_subscription_event_reversal: 'UNIQUE INDEX idx_subscription_event_reversal (reverses_event_id)',
+};
+
+async function correctionSchema(executor) {
+  const [columns] = await executor.query(
+    "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'subscription_events'",
+  );
+  const [indexes] = await executor.query("SHOW INDEX FROM subscription_events");
+  return {
+    columns: new Set(columns.map(row => row.COLUMN_NAME)),
+    indexes: new Set(indexes.map(row => row.Key_name)),
+  };
+}
 
 /** @param {Queryable} executor */
 export async function hasSubscriptionBillingSchema(executor) {
@@ -9,7 +25,10 @@ export async function hasSubscriptionBillingSchema(executor) {
     WHERE TABLE_SCHEMA = DATABASE()
       AND TABLE_NAME IN ('client_subscriptions', 'subscription_events', 'billing_notification_claims')
   `);
-  return Array.isArray(rows) && rows.length === 3;
+  if (!Array.isArray(rows) || rows.length !== 3) return false;
+  const { columns, indexes } = await correctionSchema(executor);
+  return Object.keys(correctionColumns).every(name => columns.has(name))
+    && Object.keys(correctionIndexes).every(name => indexes.has(name));
 }
 
 /** @param {Queryable} executor */
@@ -39,6 +58,8 @@ export async function applySubscriptionBillingSchema(executor) {
       ends_before varchar(10),
       coverage_kind varchar(24),
       financial_transaction_id int,
+      charge_transaction_id int,
+      reverses_event_id int,
       request_id varchar(36) NOT NULL,
       request_hash varchar(64) NOT NULL,
       before_state text NOT NULL,
@@ -46,6 +67,8 @@ export async function applySubscriptionBillingSchema(executor) {
       created_at varchar(35) NOT NULL,
       UNIQUE INDEX idx_subscription_event_request (organization_id, client_id, request_id),
       UNIQUE INDEX idx_subscription_event_receipt (financial_transaction_id),
+      UNIQUE INDEX idx_subscription_event_reversal (reverses_event_id),
+      INDEX idx_subscription_event_charge (charge_transaction_id),
       INDEX idx_subscription_events_period (organization_id, client_id, ends_before),
       CONSTRAINT subscription_event_actor_fk FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL,
       CONSTRAINT subscription_event_receipt_fk FOREIGN KEY (financial_transaction_id) REFERENCES financial_transactions(id)
@@ -63,4 +86,11 @@ export async function applySubscriptionBillingSchema(executor) {
       UNIQUE INDEX idx_billing_notification_once (organization_id, client_id, kind, due_date, send_date)
     )
   `);
+  const { columns, indexes } = await correctionSchema(executor);
+  for (const [name, definition] of Object.entries(correctionColumns)) {
+    if (!columns.has(name)) await executor.query('ALTER TABLE subscription_events ADD COLUMN ' + name + ' ' + definition);
+  }
+  for (const [name, definition] of Object.entries(correctionIndexes)) {
+    if (!indexes.has(name)) await executor.query('ALTER TABLE subscription_events ADD ' + definition);
+  }
 }

@@ -522,6 +522,8 @@ export const subscriptionEvents = mysqlTable('subscription_events', {
   endsBefore: varchar('ends_before', { length: 10 }),
   coverageKind: varchar('coverage_kind', { length: 24 }),
   financialTransactionId: int('financial_transaction_id').references(() => financialTransactions.id),
+  chargeTransactionId: int('charge_transaction_id'),
+  reversesEventId: int('reverses_event_id'),
   requestId: varchar('request_id', { length: 36 }).notNull(),
   requestHash: varchar('request_hash', { length: 64 }).notNull(),
   beforeState: text('before_state').notNull(),
@@ -530,6 +532,8 @@ export const subscriptionEvents = mysqlTable('subscription_events', {
 }, (table) => [
   uniqueIndex('idx_subscription_event_request').on(table.organizationId, table.clientId, table.requestId),
   uniqueIndex('idx_subscription_event_receipt').on(table.financialTransactionId),
+  uniqueIndex('idx_subscription_event_reversal').on(table.reversesEventId),
+  index('idx_subscription_event_charge').on(table.chargeTransactionId),
   index('idx_subscription_events_period').on(table.organizationId, table.clientId, table.endsBefore),
 ]);
 

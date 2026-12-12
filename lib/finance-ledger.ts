@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, isNotNull } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, isNotNull, ne } from 'drizzle-orm';
 import { getDb, type Database } from '@/db';
 import {
   auditLogs, clients, financeAccounts, financeClassifications, financeEntryDetails, financeOperations, financeReceipts,
@@ -7,14 +7,15 @@ import {
 import type { SessionUser } from '@/lib/auth';
 import { isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { chargeAllowed, currentCoverage, cycleCharge, isSubscriptionCharge } from '@/lib/subscription-billing';
-import { cancelledChargeAction, loadClientBilling, loadOrganizationBilling } from '@/lib/subscription-service';
+import { activeChargeCancellations, cancelledChargeAction } from '@/lib/subscription-events';
+import { loadClientBilling, loadOrganizationBilling } from '@/lib/subscription-service';
 import { type FinanceEntry, type FinanceSnapshot, type SubscriptionDue } from '@/lib/enterprise-finance';
 
 export type FinanceTx = Parameters<Parameters<Database['transaction']>[0]>[0];
 type FinanceReader = Database | FinanceTx;
 
 export async function loadFinanceLedger(organizationId: number, today: string, db: FinanceReader, clientId?: number) {
-  const [rows, clientRows, receiptLinks] = await Promise.all([
+  const [rows, clientRows, receiptLinks, cancellations] = await Promise.all([
     db.select({
       ...getTableColumns(financialTransactions),
       clientName: clients.name, createdByName: users.name,
@@ -29,13 +30,16 @@ export async function loadFinanceLedger(organizationId: number, today: string, d
       id: clients.id, name: clients.name, amount: clients.amount, dueDate: clients.dueDate,
       billingStatus: clients.billingStatus, billingEndsAt: clients.billingEndsAt, createdAt: clients.createdAt,
     }).from(clients).where(and(eq(clients.organizationId, organizationId), clientId === undefined ? undefined : eq(clients.id, clientId))).orderBy(asc(clients.name)),
-    db.select({ id: subscriptionEvents.financialTransactionId, action: subscriptionEvents.action }).from(subscriptionEvents)
+    db.select({ id: subscriptionEvents.financialTransactionId }).from(subscriptionEvents)
       .where(and(eq(subscriptionEvents.organizationId, organizationId), isNotNull(subscriptionEvents.financialTransactionId),
+        ne(subscriptionEvents.action, cancelledChargeAction),
         clientId === undefined ? undefined : eq(subscriptionEvents.clientId, clientId))),
+    activeChargeCancellations(db, organizationId, clientId),
   ]);
 
   const links = new Set(receiptLinks.map(link => link.id));
-  const cancelled = new Set(receiptLinks.filter(link => link.action === cancelledChargeAction).map(link => link.id));
+  const cancelled = new Set(cancellations.map(charge => charge.transactionId));
+  const reversed = new Set(rows.flatMap(row => row.details?.reversesId ? [row.details.reversesId] : []));
   const oldestDate = [...rows.map(row => row.transactionDate), ...clientRows.map(row => row.dueDate)]
     .reduce((date, value) => isDateKey(value) && value < date ? value : date, today);
   const billing = await (clientId === undefined ? loadOrganizationBilling(organizationId, oldestDate, db)
@@ -44,19 +48,19 @@ export async function loadFinanceLedger(organizationId: number, today: string, d
       periods: new Map([[clientId, periods]]),
     })));
   const knownCharges = new Set(rows.filter(entry => entry.type === 'income' && entry.clientId !== null
-    && entry.status === 'realized' && !cancelled.has(entry.id) && isSubscriptionCharge(entry))
+    && entry.status === 'realized' && !reversed.has(entry.id) && isSubscriptionCharge(entry))
     .map(entry => String(entry.clientId) + ':' + entry.transactionDate));
   const entries = rows.map(({ organizationId: _organizationId, createdBy: _createdBy, ...entry }): FinanceEntry => {
     const subscription = entry.type === 'income' && entry.clientId !== null && isSubscriptionCharge(entry);
     let covered = false;
     const status = cancelled.has(entry.id) ? 'cancelled' : entry.status;
-    if (subscription && entry.clientId && status !== 'cancelled') {
+    if (subscription && entry.clientId && status !== 'cancelled' && !reversed.has(entry.id)) {
       const key = String(entry.clientId) + ':' + entry.transactionDate;
       covered = status === 'planned' && (knownCharges.has(key)
         || currentCoverage(billing.periods.get(entry.clientId) ?? [], entry.transactionDate)?.kind === 'paid');
       if (!covered) knownCharges.add(key);
     }
-    return { ...entry, status, protected: links.has(entry.id) || subscription, covered };
+    return { ...entry, status, protected: cancelled.has(entry.id) || links.has(entry.id) || subscription, covered };
   });
   const subscriptionDues = clientRows.flatMap((client): SubscriptionDue[] => {
     const key = String(client.id) + ':' + client.dueDate;

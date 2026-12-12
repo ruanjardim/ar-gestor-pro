@@ -3,7 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { getDb } from '@/db';
 import {
   clients, deviceAppLicenses, financeAccounts, financeClassifications, financeEntryDetails, financeOperations, financeReceipts,
-  financialTransactions, organizations, subscriptionEvents,
+  financialTransactions, organizations,
 } from '@/db/schema';
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { isDateKey, saoPauloDateKey } from '@/lib/business-date';
@@ -15,6 +15,7 @@ import {
 } from '@/lib/enterprise-finance';
 import { loadFinanceLedger, type FinanceTx } from '@/lib/finance-ledger';
 import { isOperationalPayment, queueOperationalPayment } from '@/lib/operational-payment-outbox';
+import { subscriptionEntryLink } from '@/lib/subscription-events';
 
 type Form = Record<string, unknown>;
 type LedgerInput = Omit<typeof financialTransactions.$inferInsert, 'organizationId' | 'createdBy' | 'createdAt'>;
@@ -85,9 +86,7 @@ async function entry(ctx: Context, rawId: unknown) {
   if (!row) throw new FinanceError('Lançamento não encontrado.', 404);
   const [[details], [linked]] = await Promise.all([
     ctx.tx.select().from(financeEntryDetails).where(detailScope(org, id)).limit(1),
-    ctx.tx.select({ id: subscriptionEvents.id }).from(subscriptionEvents).where(and(
-      eq(subscriptionEvents.organizationId, org), eq(subscriptionEvents.financialTransactionId, id),
-    )).limit(1),
+    subscriptionEntryLink(ctx.tx, org, id),
   ]);
   const subscription = Boolean(linked || (row.clientId && isSubscriptionCharge(row)));
   return { row, details, subscription };
@@ -269,9 +268,9 @@ async function settleOrCancel(ctx: Context, body: Form, cancel: boolean) {
   });
 }
 
-async function reverse(ctx: Context, body: Form) {
+async function reverse(ctx: Context, body: Form, fromSubscription = false) {
   const { row, details, subscription } = await entry(ctx, body.id);
-  if (row.status !== 'realized' || subscription || details?.reversesId || row.source === financeSources.adjustment) {
+  if (row.status !== 'realized' || subscription !== fromSubscription || details?.reversesId || row.source === financeSources.adjustment) {
     throw new FinanceError('Este item tem um fluxo próprio ou já é um estorno.', 409);
   }
   const org = ctx.user.organizationId;
@@ -527,6 +526,16 @@ export async function saveFinanceOperation(tx: FinanceTx, user: SessionUser, bod
   await writeAudit(user, 'finance_' + action, 'finance_operation', created.id,
     [target ? '#' + target : '', detail, method ? paymentMethods[method] : ''].filter(Boolean).join(' · '), tx);
   return { operationId: created.id, replayed: false };
+}
+
+export async function reverseSubscriptionReceipt(tx: FinanceTx, user: SessionUser, id: number, reason: string, requestId: string) {
+  const body = { id, reason, requestId, action: 'reverse', origin: 'subscription' };
+  const { operationId } = await saveFinanceOperation(tx, user, body, ctx =>
+    reverse(ctx, { ...body, transactionDate: ctx.today }, true));
+  const [result] = await tx.select({ id: financeOperations.targetTransactionId }).from(financeOperations)
+    .where(and(eq(financeOperations.organizationId, user.organizationId), eq(financeOperations.id, operationId))).limit(1);
+  if (!result?.id) throw new FinanceError('O lançamento de estorno da assinatura não foi encontrado.', 409);
+  return result.id;
 }
 
 export async function runFinanceAction(user: SessionUser, body: Form) {

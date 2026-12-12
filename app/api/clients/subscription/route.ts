@@ -1,6 +1,9 @@
 import { authErrorResponse, ensureSameOrigin, requireUser } from '@/lib/auth';
+import { ensureOperationalNotificationSchema } from '@/db';
+import { FinanceError } from '@/lib/finance-actions';
 import { SubscriptionError } from '@/lib/subscription-planning';
 import { dispatchPaymentNotification } from '@/lib/operational-push-after';
+import { previewSubscriptionReversal, reverseSubscriptionPayment } from '@/lib/subscription-reversal';
 import {
   commitSubscription, previewSubscription, requireSubscriptionPermission, requireSubscriptionSchema,
   subscriptionDetails, subscriptionErrorResponse, validSubscriptionId,
@@ -40,11 +43,17 @@ export async function POST(request: Request) {
     const clientId = validSubscriptionId(values.clientId);
     if (values.stage !== 'preview' && values.stage !== 'commit') throw new SubscriptionError('Selecione a etapa da operação.');
     await requireSubscriptionSchema();
+    if (values.action === 'reverse') {
+      if (values.stage === 'preview') return json(await previewSubscriptionReversal(user, clientId));
+      if (!await ensureOperationalNotificationSchema()) throw new SubscriptionError('A correção está temporariamente indisponível. Tente novamente.', 503);
+      return json(await reverseSubscriptionPayment(user, clientId, values));
+    }
     if (values.stage === 'preview') return json(await previewSubscription(user, clientId, values));
     const result = await commitSubscription(user, clientId, values);
     dispatchPaymentNotification(user.organizationId);
     return json(result);
   } catch (error) {
+    if (error instanceof FinanceError) return json({ error: error.message }, error.status);
     const response = authErrorResponse(error) ?? subscriptionErrorResponse(error);
     if (response) return response;
     console.error('[subscriptions] Falha na transação.');

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import { ensureEnterpriseFinanceSchema, ensureFinancialPlanningSchema, ensureSubscriptionBillingSchema, getDb, withClientBillingLock, type Database } from '@/db';
-import { clients, financeEntryDetails, financialTransactions, subscriptionEvents } from '@/db/schema';
+import { clients, financeEntryDetails, financialTransactions } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireFinanceAccess, writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, addMonthsToDateKey, isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { currentCoverage, isSubscriptionCharge } from '@/lib/subscription-billing';
@@ -13,6 +13,7 @@ import { FinanceError, runFinanceAction } from '@/lib/finance-actions';
 import { loadFinanceLedger, type FinanceTx } from '@/lib/finance-ledger';
 import { dispatchPaymentNotification } from '@/lib/operational-push-after';
 import { isOperationalPayment, queueOperationalPayment } from '@/lib/operational-payment-outbox';
+import { subscriptionEntryLink } from '@/lib/subscription-events';
 
 export const dynamic = 'force-dynamic';
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -77,9 +78,7 @@ async function changeTransaction(user: SessionUser, id: number, action: (tx: Fin
     const [existing] = await tx.select().from(financialTransactions).where(scope).limit(1).for('update');
     if (!existing) throw new SubscriptionError('Lançamento não encontrado.', 404);
     if (existing.clientId !== reference.clientId) throw new SubscriptionError('O vínculo do lançamento mudou. Atualize o Financeiro.', 409);
-    const [link] = await tx.select({ id: subscriptionEvents.id }).from(subscriptionEvents).where(and(
-      eq(subscriptionEvents.organizationId, user.organizationId), eq(subscriptionEvents.financialTransactionId, id),
-    )).limit(1);
+    const [link] = await subscriptionEntryLink(tx, user.organizationId, id);
     const [details] = await tx.select({ id: financeEntryDetails.transactionId }).from(financeEntryDetails).where(and(
       eq(financeEntryDetails.organizationId, user.organizationId), eq(financeEntryDetails.transactionId, id),
     )).limit(1);

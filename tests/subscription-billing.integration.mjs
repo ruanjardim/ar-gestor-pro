@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createCipheriv, createHash, createHmac, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, readdir, rmdir, unlink } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -14,6 +15,7 @@ import { accountsBalances, preparedFinance } from '../lib/finance-analytics.ts';
 import { financialResult } from '../lib/enterprise-finance.ts';
 import { appRecovery, licenseEnd } from '../lib/app-license.ts';
 import { collectionLocalTime, collectionMoney } from '../lib/whatsapp-collection-rules.ts';
+import { serveBrowserOverHttps } from './fixtures/browser-https.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const mock = new URL('./fixtures/subscription-whatsapp.mjs', import.meta.url).href;
@@ -837,6 +839,99 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       assert.equal((await run()).status, 200);
       assert.equal(await statusFor(throttled, 'manual'), 'accepted');
       assert.equal((await read()).filter(item => item.payload.to.endsWith('0903')).length, 2);
+    });
+
+    await t.test('estorno de recebimento recompõe o débito, o vencimento, o bloqueio e o caixa', async () => {
+      const dueDate = addDaysToDateKey(today, -10);
+      const registered = await withOwner('/api/data', {
+        action: 'createClient', name: 'Cliente Teste de Estorno', amount: '30', dueDate, registration: { requestId: randomUUID() },
+      });
+      assert.equal(registered.status, 200, JSON.stringify(registered.body));
+      const clientId = registered.body.id;
+      assert.equal((await withOwner('/api/data', { action: 'setClientBlock', id: clientId, blockStatus: 'permanently_blocked' })).status, 200);
+      const [[{ created_at: blockedAuditAt }]] = await conn.execute(
+        "SELECT created_at FROM audit_logs WHERE organization_id=11 AND entity_type='client' AND entity_id=? AND action='set_client_block' ORDER BY id DESC LIMIT 1",
+        [String(clientId)],
+      );
+      const movedDate = addDaysToDateKey(dueDate, 1);
+      const [cancel, move] = await Promise.all([dueDate, movedDate].map(day => conn.execute(
+        "INSERT INTO financial_transactions (organization_id,client_id,created_by,type,category,description,amount,transaction_date,status,source,created_at) " +
+          "VALUES (11,?,11,'income','Mensalidade de cliente','Cobrança de validação',30,?,'planned','manual',?)",
+        [clientId, day, new Date().toISOString()],
+      )));
+      const financePath = '/api/finance?scope=year&period=' + today.slice(0, 4);
+      const balanceBefore = (await withOwner(financePath)).body.summary.currentBalance;
+      const renewal = { clientId, action: 'renew', expectedDueDate: dueDate };
+      const decisions = { [cancel[0].insertId]: 'cancel', [move[0].insertId]: 'move' };
+      const payment = await commit(renewal, { chargeDecisions: decisions });
+      assert.equal((await readClient(clientId)).kind, 'paid');
+      const [[saved]] = await conn.execute('SELECT before_state FROM subscription_events WHERE id=?', [payment.eventId]);
+      const legacy = JSON.parse(saved.before_state);
+      delete legacy.blockedAt;
+      await conn.execute('UPDATE subscription_events SET before_state=? WHERE id=?', [JSON.stringify(legacy), payment.eventId]);
+
+      const correction = { clientId, action: 'reverse' };
+      const plan = await preview(correction);
+      assert.equal(plan.restoredDueDate, dueDate);
+      assert.equal(plan.restoredStatus, 'Bloqueio definitivo');
+      assert.equal(plan.affectedCharges, 2);
+      const { AR_GESTOR_PUSH_BROWSER_MODULES: modules, AR_GESTOR_PUSH_CHROME: executablePath } = process.env;
+      if (modules && executablePath) {
+        const require = createRequire(import.meta.url);
+        const { chromium } = require(join(modules, 'playwright-core'));
+        const { proxy, origin: browserOrigin } = await serveBrowserOverHttps(origin);
+        let browser;
+        try {
+          browser = await chromium.launch({ executablePath, headless: true });
+          for (const [width, colorScheme] of [[1440, 'light'], [375, 'dark']]) {
+            const context = await browser.newContext({ viewport: { width, height: 845 }, colorScheme, ignoreHTTPSErrors: true });
+            try {
+              await context.addCookies([{ name: 'ar_session', value: owner.slice('ar_session='.length), url: browserOrigin, httpOnly: true, secure: true }]);
+              const page = await context.newPage();
+              await page.goto(browserOrigin + '/dashboard?cliente=' + clientId);
+              const management = page.getByRole('dialog', { name: 'Gerenciar assinatura' });
+              const previewResponse = page.waitForResponse(response => response.url().endsWith(route) && response.request().method() === 'POST');
+              await management.getByRole('button', { name: 'Corrigir pagamento' }).click();
+              const response = await previewResponse;
+              assert.equal(response.status(), 200, await response.text());
+              const dialog = page.getByRole('dialog', { name: 'Corrigir pagamento' });
+              await dialog.getByText('Bloqueio definitivo', { exact: true }).waitFor({ timeout: 4000 });
+              await dialog.getByLabel('Motivo do estorno').fill('Recebimento lançado por engano.');
+              assert.ok(await dialog.getByRole('button', { name: 'Confirmar estorno' }).isEnabled());
+              assert.ok(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+            } finally { await context.close(); }
+          }
+        } finally {
+          await browser?.close();
+          proxy.closeAllConnections();
+          await new Promise(resolve => proxy.close(resolve));
+        }
+      }
+
+      const body = confirmation(correction, plan, { eventId: plan.eventId, reason: 'Recebimento lançado por engano.' });
+      assert.equal((await request(route, { body, cookie: other })).status, 404);
+      assert.equal((await request(route, { body, cookie: member })).status, 403);
+      const repeated = await Promise.all([withOwner(route, body), withOwner(route, body)]);
+      assert.deepEqual(repeated.map(result => result.status), [200, 200], JSON.stringify(repeated));
+      assert.equal(repeated.filter(result => result.body.repeated === false).length, 1);
+
+      const restored = await readClient(clientId);
+      assert.equal(restored.dueDate, dueDate);
+      assert.equal(restored.blockStatus, 'permanently_blocked');
+      assert.equal(restored.blockedAt, blockedAuditAt);
+      assert.equal(restored.lastPayment, null);
+      assert.equal(restored.paidUntil, null);
+      assert.equal(restored.lastPaidAt, null);
+      assert.equal(restored.receipts.filter(row => row.status === 'reversed').length, 1);
+      assert.equal(restored.receipts.filter(row => row.status === 'reversal').length, 1);
+      assert.deepEqual(restored.receipts.filter(row => row.status === 'planned').map(row => row.transactionDate).sort(), [dueDate, movedDate]);
+      assert.ok(restored.events.some(row => row.action === 'reverse_payment' && row.reason === body.reason));
+      const financeAfter = (await withOwner(financePath)).body;
+      assert.equal(financeAfter.summary.currentBalance, balanceBefore);
+      assert.ok(financeAfter.accounts.receivable.some(row => row.clientId === clientId && row.dueDate === dueDate && row.overdue));
+      assert.equal((await withOwner(route, { ...body, requestId: randomUUID() })).status, 409);
+      await commit(renewal, { chargeDecisions: decisions });
+      assert.equal((await readClient(clientId)).receipts.find(row => row.id === cancel[0].insertId).status, 'cancelled');
     });
   } catch (error) {
     if (log) t.diagnostic(log);

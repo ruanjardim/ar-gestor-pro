@@ -1028,7 +1028,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       onOpenChange={setDuplicateReportOpen}
     />
     {subscription&&<SubscriptionDialog key={subscription.client.id} client={subscription.client} initialView={subscription.view}
-      onClose={()=>setSubscription(null)} onSaved={async()=>{await load();setFinanceRevision(value=>value+1);setNotice('Assinatura atualizada. Consulte o histórico para ver a operação.')}}/>}
+      onClose={()=>setSubscription(null)} onSaved={async message=>{await load();setFinanceRevision(value=>value+1);setNotice(message??'Assinatura atualizada. Consulte o histórico para ver a operação.')}}/>}
     <Dialog open={Boolean(billingClient)} onOpenChange={open=>{if(!open)setBillingClient(null)}}>
       <DialogContent className="relief-dialog">
         <DialogHeader><DialogTitle>Gerenciar isenção</DialogTitle><DialogDescription>{billingClient?.name}</DialogDescription></DialogHeader>

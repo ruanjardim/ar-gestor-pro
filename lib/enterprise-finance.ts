@@ -160,7 +160,9 @@ export function openTitles(
     dueDate: due.dueDate, cents: ledgerCents(due.amount), openCents: ledgerCents(due.amount),
     status: due.dueDate < today ? 'overdue' : 'pending', overdue: due.dueDate < today, subscription: true,
   }));
-  const receipts = entries.filter(entry => entry.type === 'income' && entry.status === 'realized' && entry.protected && entry.clientId)
+  const reversedReceipts = new Set(entries.flatMap(entry => entry.details?.reversesId ? [entry.details.reversesId] : []));
+  const receipts = entries.filter(entry => entry.type === 'income' && entry.status === 'realized' && entry.protected && entry.clientId
+    && !entry.details?.reversesId && !reversedReceipts.has(entry.id))
     .map((entry): FinanceTitle => ({
       id: String(entry.id), entry, clientId: entry.clientId, counterparty: entry.clientName, description: entry.description,
       dueDate: cashDate(entry), cents: ledgerCents(entry.amount), openCents: 0, status: 'settled',

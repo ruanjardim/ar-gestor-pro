@@ -1,5 +1,12 @@
 # Histórico de atualizações
 
+## [0.8.0] - 2026-12-12
+
+### Adicionado
+
+- Correção de recebimentos lançados por engano em Gerenciar assinatura, com prévia, motivo e confirmação.
+- O estorno corrige o caixa, reabre o débito e restaura o vencimento e a situação de acesso anteriores com registro no histórico.
+
 ## [0.7.1] - 2026-12-12
 
 ### Corrigido

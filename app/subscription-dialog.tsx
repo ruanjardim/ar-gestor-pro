@@ -13,11 +13,13 @@ import {
 } from '@/lib/subscription-billing';
 import type { BillingOperation } from '@/lib/subscription-planning';
 import type { BillingPreview, subscriptionDetails } from '@/lib/subscription-service';
+import type { SubscriptionReversalPreview } from '@/lib/subscription-reversal';
 
-export type SubscriptionView = 'overview' | 'history' | BillingOperation;
+export type SubscriptionView = 'overview' | 'history' | 'reverse' | BillingOperation;
 type Details = Awaited<ReturnType<typeof subscriptionDetails>>;
 type OperationFields = Record<string, FormDataEntryValue>;
 type Prepared = { preview: BillingPreview; fields: OperationFields; requestId: string };
+type PreparedReversal = { preview: SubscriptionReversalPreview; requestId: string };
 type ChargeDecisions = Record<string, string>;
 
 const endpoint = '/api/clients/subscription';
@@ -31,8 +33,11 @@ const eventLabels: Record<string, string> = {
   initial_payment: 'Primeiro recebimento',
   advance: 'Pagamento antecipado', cycle: 'Alteração de periodicidade', due: 'Alteração de vencimento',
   credit: 'Benefício concedido', renew: 'Recebimento e renovação', relief: 'Alteração de isenção', cancel_charge: 'Cobrança planejada cancelada',
+  reverse_payment: 'Pagamento estornado', restore_charge: 'Cobrança planejada reaberta', reverse_credit: 'Prorrogação estornada',
 };
-const receiptStatuses: Record<string, string> = { realized: 'Recebido', planned: 'Planejado', cancelled: 'Cancelado' };
+const receiptStatuses: Record<string, string> = {
+  realized: 'Recebido', planned: 'Planejado', cancelled: 'Cancelado', reversed: 'Estornado', reversal: 'Estorno',
+};
 const formatDate = (value: string | null | undefined) =>
   value ? value.slice(0, 10).split('-').reverse().join('/') : '—';
 const formatTimestamp = (value: string) => new Date(value).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
@@ -290,7 +295,8 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
     <section>
       <h3>Recebimentos e cobranças</h3>
       {details.receipts.length ? <ul className="subscription-history">{details.receipts.map(receipt => <li key={receipt.id}>
-        <strong>{receipt.description}</strong><span>{formatDate(receipt.settledDate ?? receipt.transactionDate)} · {currency.format(receipt.amount)} · {receiptStatuses[receipt.status] ?? receipt.status}</span>
+        <strong>{receipt.description}</strong>
+        <span>{formatDate(receipt.settledDate ?? receipt.transactionDate)} · {currency.format(receipt.status === 'reversal' ? -receipt.amount : receipt.amount)} · {receiptStatuses[receipt.status] ?? receipt.status}</span>
       </li>)}</ul> : <p>Nenhum lançamento vinculado a este cliente.</p>}
       {details.nextReceipt && <Button variant="outline" size="sm" disabled={busy} onClick={() => onMore('receipts')}>Mostrar mais lançamentos</Button>}
     </section>
@@ -302,7 +308,8 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
           method: keyof typeof paymentMethods; months: number; paidOn?: string; bookedOn?: string;
         } };
         return <li key={event.id}>
-          <strong>{event.coverageKind && event.coverageKind !== 'paid' ? creditLabels[event.coverageKind as CreditKind] : eventLabels[event.action]}</strong>
+          <strong>{event.coverageKind && event.coverageKind !== 'paid' ? creditLabels[event.coverageKind as CreditKind] : eventLabels[event.action]}
+            {event.reversalId && ' · Estornado'}</strong>
           <span>{formatTimestamp(event.createdAt)} · {event.actorName || 'Operador removido'}</span>
           {event.startsOn && event.endsBefore && <span>Cobertura de {formatDate(event.startsOn)} até {formatDate(addDaysToDateKey(event.endsBefore, -1))}</span>}
           {before.dueDate && after.dueDate && before.dueDate !== after.dueDate && <span>Vencimento de {formatDate(before.dueDate)} para {formatDate(after.dueDate)}</span>}
@@ -322,11 +329,12 @@ function History({ details, busy, onMore }: { details: Details; busy: boolean; o
 
 export default function SubscriptionDialog({ client, initialView, onClose, onSaved }: {
   client: { id: number; name: string }; initialView: SubscriptionView;
-  onClose: () => void; onSaved: () => Promise<void>;
+  onClose: () => void; onSaved: (message?: string) => Promise<void>;
 }) {
   const [view, setView] = useState(initialView);
   const [details, setDetails] = useState<Details | null>(null);
   const [prepared, setPrepared] = useState<Prepared | null>(null);
+  const [reversal, setReversal] = useState<PreparedReversal | null>(null);
   const [decisions, setDecisions] = useState<ChargeDecisions>({});
   const [receipt, setReceipt] = useState('');
   const [busy, setBusy] = useState(false);
@@ -341,9 +349,9 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
     return () => controller.abort();
   }, [load]);
 
-  const changeView = (value: SubscriptionView) => { setView(value); setPrepared(null); setError(''); };
+  const changeView = (value: SubscriptionView) => { setView(value); setPrepared(null); setReversal(null); setError(''); };
   const preview = async (fields: OperationFields) => {
-    if (!details || view === 'overview' || view === 'history') return;
+    if (!details || view === 'overview' || view === 'history' || view === 'reverse') return;
     setBusy(true);
     setError('');
     try {
@@ -380,6 +388,38 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
       setBusy(false);
     }
   };
+  const openReversal = async () => {
+    changeView('reverse');
+    setBusy(true);
+    try {
+      const preview = await post<SubscriptionReversalPreview>({ clientId: client.id, action: 'reverse', stage: 'preview' });
+      setReversal({ preview, requestId: crypto.randomUUID() });
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const confirmReversal = async (event: SyntheticEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!reversal || busy) return;
+    const reason = new FormData(event.currentTarget).get('reason');
+    setBusy(true);
+    setError('');
+    try {
+      await post({
+        clientId: client.id, action: 'reverse', stage: 'commit', reason,
+        eventId: reversal.preview.eventId, previewToken: reversal.preview.token, requestId: reversal.requestId,
+      });
+      changeView('overview');
+      await onSaved('Pagamento estornado. Vencimento e situação de acesso restaurados.');
+      setDetails(await load());
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   const more = async (section: 'events' | 'receipts') => {
     if (!details) return;
     setBusy(true);
@@ -394,10 +434,13 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
 
   const canConfirm = !!prepared && prepared.preview.pending.every(row => Boolean(decisions[row.id])) && Boolean(receipt)
     && (!prepared.preview.alreadyRecordedReceipts.length || prepared.preview.matchingReceipts.some(row => String(row.id) === receipt));
+  const hasPaymentToReview = details?.events.some(event => !event.reversalId && event.financialTransactionId
+    && (event.action === 'renew' || event.action === 'advance'));
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
     <DialogContent className="subscription-dialog">
       <DialogHeader>
-        <DialogTitle>{view === 'overview' ? 'Gerenciar assinatura' : view === 'history' ? 'Histórico financeiro e de acesso' : actions[view]}</DialogTitle>
+        <DialogTitle>{view === 'overview' ? 'Gerenciar assinatura' : view === 'history' ? 'Histórico financeiro e de acesso'
+          : view === 'reverse' ? 'Corrigir pagamento' : actions[view]}</DialogTitle>
         <DialogDescription>{client.name} · Assinatura #{client.id}</DialogDescription>
       </DialogHeader>
       {error && <p className="duplicate-form-error" role="alert">{error}</p>}
@@ -411,11 +454,25 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
           <Button variant="outline" onClick={() => changeView('cycle')} disabled={busy}>{actions.cycle}</Button>
           <Button variant="outline" onClick={() => changeView('due')} disabled={busy}>{actions.due}</Button>
           <Button variant="outline" onClick={() => changeView('credit')} disabled={busy}>{actions.credit}</Button>
+          {hasPaymentToReview && <Button variant="outline" onClick={() => void openReversal()} disabled={busy}>Corrigir pagamento</Button>}
           <Button variant="outline" onClick={() => changeView('history')} disabled={busy}>Consultar histórico financeiro</Button>
         </div>
       </>}
       {details && view === 'history' && <History details={details} busy={busy} onMore={section => void more(section)} />}
-      {details && view !== 'overview' && view !== 'history' && <>
+      {view === 'reverse' && (reversal ? <form className="stack-form" onSubmit={event => void confirmReversal(event)}>
+        <dl className="subscription-summary">
+          <div><dt>Recebimento a estornar</dt><dd>{currency.format(reversal.preview.amount)} · {formatDate(reversal.preview.paidOn)}</dd></div>
+          <div><dt>Vencimento a restaurar</dt><dd>{formatDate(reversal.preview.restoredDueDate)}</dd></div>
+          <div><dt>Situação após o estorno</dt><dd>{reversal.preview.restoredStatus}</dd></div>
+        </dl>
+        <p>O estorno corrige o caixa e desfaz a cobertura desse recebimento. A operação fica no histórico da assinatura.</p>
+        {reversal.preview.affectedCharges > 0 && <p>As cobranças alteradas por esse recebimento voltam às condições anteriores.</p>}
+        <Field label="Motivo do estorno"><Textarea name="reason" rows={3} maxLength={250} required /></Field>
+        <div className="subscription-actions">
+          <Button type="submit" variant="destructive" disabled={busy}>{busy ? 'Estornando…' : 'Confirmar estorno'}</Button>
+        </div>
+      </form> : busy && <output>Consultando o recebimento…</output>)}
+      {details && view !== 'overview' && view !== 'history' && view !== 'reverse' && <>
         <div hidden={Boolean(prepared)}><OperationForm key={view} action={view} details={details} busy={busy} onPreview={fields => void preview(fields)} /></div>
         {prepared && <Preview prepared={prepared} busy={busy} canConfirm={canConfirm} decisions={decisions} receipt={receipt}
           onDecision={(id, value) => setDecisions(previous => ({ ...previous, [id]: value }))}

@@ -272,6 +272,7 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
         const scope = and(eq(subscriptions.id, task.device.id), eq(subscriptions.endpointHash, task.device.endpointHash), isNull(subscriptions.revokedAt));
         const [valid] = await db.select({ id: subscriptions.id }).from(subscriptions)
           .innerJoin(users, and(eq(users.id, subscriptions.userId), eq(users.organizationId, subscriptions.organizationId), eq(users.status, 'active')))
+          .innerJoin(notifications, and(eq(notifications.id, task.event.id), gt(notifications.expiresAt, new Date().toISOString())))
           .where(scope).limit(1);
         if (!valid) return;
         let status: number;

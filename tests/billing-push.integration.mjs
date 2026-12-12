@@ -3,8 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createECDH, createHash, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile, readdir } from 'node:fs/promises';
-import { createServer, request as proxyRequest } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '../lib/business-date.ts';
 import { billingPendingPath } from '../lib/billing-alerts.ts';
+import { serveBrowserOverHttps } from './fixtures/browser-https.mjs';
 
 const dbUrl = process.env.AR_GESTOR_PUSH_TEST_DB_URL;
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -114,23 +114,6 @@ function subscription(name, apple = false) {
   const origin = apple ? 'https://web.push.apple.com' : 'https://fcm.googleapis.com/fcm/send';
   return { endpoint: `${origin}/ar-gestor-qa-${name}`,
     keys: { p256dh: key.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') } };
-}
-
-async function serveBrowserOverHttps(origin) {
-  const key = process.env.AR_GESTOR_PUSH_TLS_KEY;
-  const cert = process.env.AR_GESTOR_PUSH_TLS_CERT;
-  assert.ok(key && cert, 'Forneça chave e certificado descartáveis para os testes no Chrome.');
-  const proxy = createHttpsServer({ key: await readFile(key), cert: await readFile(cert) }, (request, response) => {
-    const target = new URL(origin);
-    const upstream = proxyRequest({ hostname: target.hostname, port: target.port, path: request.url,
-      method: request.method, headers: { ...request.headers, 'x-forwarded-host': request.headers.host, 'x-forwarded-proto': 'https' },
-    }, result => { response.writeHead(result.statusCode ?? 502, result.headers); result.pipe(response); });
-    upstream.on('error', () => response.destroy());
-    request.pipe(upstream);
-  });
-  proxy.listen(0, '127.0.0.1');
-  await once(proxy, 'listening');
-  return { proxy, origin: `https://127.0.0.1:${proxy.address().port}` };
 }
 
 async function verifyThemeContrast(page) {
