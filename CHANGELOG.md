@@ -1,5 +1,16 @@
 # Histórico de atualizações
 
+## [0.6.2] - 2026-12-12
+
+### Corrigido
+
+- O pedido de autorização Web Push começa no toque de ativação, com ação para recriar inscrições expiradas.
+- As notificações usam o formato declarativo nas versões compatíveis do iOS e mantêm a exibição pelo Service Worker nos demais navegadores.
+
+### Adicionado
+
+- Envio de teste para outro aparelho da mesma conta, inclusive para conferir a tela bloqueada.
+
 ## [0.6.1] - 2026-12-12
 
 ### Corrigido

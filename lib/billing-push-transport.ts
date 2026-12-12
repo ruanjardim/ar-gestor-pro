@@ -1,6 +1,8 @@
 import { createECDH, createHash, ECDH, hkdfSync, timingSafeEqual } from 'node:crypto';
 import webPush from 'web-push';
+import { notificationPath, parseNotificationPath } from './system-notifications.ts';
 
+const appOrigin = 'https://argestorpro.com.br';
 const publicPushHosts = new Set(['fcm.googleapis.com', 'updates.push.services.mozilla.com']);
 
 export type DeviceSubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
@@ -52,7 +54,7 @@ export function billingVapidDetails() {
     return null;
   }
   return {
-    subject: 'https://argestorpro.com.br',
+    subject: appOrigin,
     publicKey: key.getPublicKey().toString('base64url'),
     privateKey: seed.toString('base64url'),
   };
@@ -66,11 +68,36 @@ export function validBillingCronSecret(received: string | null) {
   return provided.length === configured.length && timingSafeEqual(provided, configured);
 }
 
-export function sendBillingPush(subscription: DeviceSubscription, payload: PushPayload, ttl = 600) {
+export function serializeBillingPush(payload: PushPayload) {
+  const destination = payload.href ? parseNotificationPath(payload.href) : null;
+  const href = destination ? notificationPath(destination) : '/dashboard';
+  const message = {
+    ...payload, href, body: '', web_push: 8030,
+    notification: {
+      title: payload.title, body: '', tag: payload.tag, lang: 'pt-BR', silent: false,
+      icon: new URL('/pwa/core-192.png?v=3', appOrigin).href,
+      navigate: new URL(href, appOrigin).href,
+    },
+  };
+  // The current worker and installed older workers both support the flat fields.
+  // The duplicated body must still fit within the Web Push payload limit.
+  let budget = Math.floor((3800 - Buffer.byteLength(JSON.stringify(message))) / 2);
+  let body = '';
+  for (const character of payload.body) {
+    budget -= Buffer.byteLength(JSON.stringify(character)) - 2;
+    if (budget < 0) break;
+    body += character;
+  }
+  message.body = body;
+  message.notification.body = body;
+  return JSON.stringify(message);
+}
+
+export function sendBillingPush(subscription: DeviceSubscription, payload: PushPayload, ttl = 600, urgency: 'normal' | 'high' = 'normal') {
   const vapidDetails = billingVapidDetails();
   if (!vapidDetails || !parseDeviceSubscription(subscription)) throw new Error('Web Push indisponível.');
-  return webPush.sendNotification(subscription, JSON.stringify(payload), {
-    vapidDetails, TTL: ttl, timeout: 6_000, topic: payload.tag,
+  return webPush.sendNotification(subscription, serializeBillingPush(payload), {
+    vapidDetails, TTL: ttl, timeout: 6_000, topic: payload.tag, urgency,
   });
 }
 

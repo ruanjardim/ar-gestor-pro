@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createECDH } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { billingAlertText, billingLocalTime, defaultBillingPreferences, isBillingTime, selectBillingAlerts, summarizeBillingAlerts } from '../lib/billing-alerts.ts';
-import { billingVapidDetails, parseDeviceSubscription, parsePushEndpoint, validBillingCronSecret } from '../lib/billing-push-transport.ts';
+import { billingVapidDetails, parseDeviceSubscription, parsePushEndpoint, serializeBillingPush, validBillingCronSecret } from '../lib/billing-push-transport.ts';
 import { chargeAllowed, cycleCharge, type BillingClientState, type Coverage } from '../lib/subscription-billing.ts';
 
 void test('alertas usam o horário civil de São Paulo e filtram tipos configurados', () => {
@@ -66,4 +68,48 @@ void test('a chave VAPID fica estável no servidor e o cron exige o segredo conf
   assert.equal(validBillingCronSecret(process.env.AUTOMATION_SECRET), true);
   process.env.CREDENTIALS_KEY = '';
   assert.equal(billingVapidDetails(), null);
+});
+
+void test('Web Push declarativo mantém conteúdo e destino compatíveis com workers anteriores', () => {
+  const alert = { title: 'Vencimento próximo', body: 'Licença vence amanhã. 📅', tag: 'billing-6001', href: '/dashboard?cliente=17' };
+  const message = JSON.parse(serializeBillingPush(alert));
+  assert.equal(message.web_push, 8030);
+  assert.equal(message.title, message.notification.title);
+  assert.equal(message.body, alert.body);
+  assert.equal(message.body, message.notification.body);
+  assert.equal(message.tag, message.notification.tag);
+  assert.equal(message.notification.silent, false);
+  assert.equal(message.notification.navigate, 'https://argestorpro.com.br/dashboard?cliente=17');
+  const oversized = serializeBillingPush({ ...alert, body: '\n📅"'.repeat(1000), href: 'https://example.test/' });
+  assert.ok(Buffer.byteLength(oversized) <= 3800);
+  const shortened = JSON.parse(oversized);
+  assert.equal(shortened.notification.navigate, 'https://argestorpro.com.br/dashboard');
+  assert.equal(shortened.notification.body, shortened.body);
+  assert.ok(shortened.body.length > 0);
+});
+
+void test('o worker exibe notificações legadas e usa uma mensagem visível se o conteúdo falhar', async () => {
+  type PushEvent = { data?: { json: () => unknown }; notification?: object; waitUntil: (work: Promise<unknown>) => void };
+  const handlers = new Map<string, (event: PushEvent) => void>();
+  const displayed: Array<{ title: string; options: NotificationOptions }> = [];
+  runInNewContext(readFileSync(new URL('../public/billing-push-worker.js', import.meta.url), 'utf8'), { self: {
+    addEventListener: (name: string, handler: (event: PushEvent) => void) => handlers.set(name, handler),
+    registration: { showNotification: (title: string, options: NotificationOptions) => {
+      displayed.push({ title, options });
+      return Promise.resolve();
+    } },
+  } });
+  const handler = handlers.get('push');
+  assert.ok(handler);
+  const pending: Promise<unknown>[] = [];
+  const waitUntil = (work: Promise<unknown>) => { pending.push(work); };
+  handler({ data: { json: () => ({ title: 'Pagamento', body: 'Pagamento registrado', tag: 'billing-6001', href: '/dashboard?cliente=17' }) }, waitUntil });
+  handler({ data: { json: () => { throw new SyntaxError(); } }, waitUntil });
+  handler({ notification: { title: 'Aviso declarativo' }, waitUntil });
+  await Promise.all(pending);
+  assert.equal(pending.length, 2);
+  assert.equal(displayed[0].title, 'Pagamento');
+  assert.equal(displayed[0].options.data.href, '/dashboard?cliente=17');
+  assert.equal(displayed[1].title, 'AR Gestor Pro');
+  assert.equal(displayed[1].options.data.href, '/dashboard');
 });

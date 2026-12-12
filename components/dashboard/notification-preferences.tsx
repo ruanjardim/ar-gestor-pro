@@ -8,6 +8,7 @@ import { requestNotification } from './notification-api';
 
 const settingsRoute = '/api/billing-notifications';
 const settingsView = settingsRoute + '?view=devices';
+const workerPath = '/billing-push-worker.js?v=2';
 type Device = { id: number; label: string; registeredAt: string | null; lastContactAt: string | null; lastPushStatus: number | null };
 type Diagnostics = { devices: Device[]; vapidPublicKey: string | null };
 type Permission = NotificationPermission | 'unsupported' | 'checking';
@@ -32,18 +33,23 @@ export function NotificationPreferences() {
   const [settings, setSettings] = useState<Diagnostics | null>(null);
   const [permission, setPermission] = useState<Permission>('checking');
   const [current, setCurrent] = useState<number | null>(null);
+  const [hasSubscription, setHasSubscription] = useState(false);
+  const [needsRenewal, setNeedsRenewal] = useState(false);
   const [iPhoneNeedsInstall, setIPhoneNeedsInstall] = useState(false);
   const [worker, setWorker] = useState('Verificando…');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean } | null>(null);
-  const registration = useRef<ServiceWorkerRegistration | null>(null);
+  const manager = useRef<PushManager | null>(null);
   const subscription = useRef<PushSubscription | null>(null);
+  const refreshSequence = useRef(0);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    const sequence = ++refreshSequence.current;
+    const stale = () => signal?.aborted || sequence !== refreshSequence.current;
     const support = deviceEnvironment();
     setIPhoneNeedsInstall(support.iOS && !support.installed);
     const config = await requestNotification<Diagnostics>(settingsView, { signal });
-    if (signal?.aborted) return;
+    if (stale()) return;
     setSettings(config);
     if (!support.supported) {
       setPermission('unsupported');
@@ -52,27 +58,33 @@ export function NotificationPreferences() {
     }
     setPermission(Notification.permission);
     let active = await navigator.serviceWorker.getRegistration('/');
-    if (!active?.active) {
+    if (!active?.active?.scriptURL.endsWith(workerPath)) {
       setWorker('Preparando…');
-      active = await navigator.serviceWorker.register('/billing-push-worker.js', { scope: '/', updateViaCache: 'none' });
+      active = await navigator.serviceWorker.register(workerPath, { scope: '/', updateViaCache: 'none' });
       if (!active.active) {
         const timeout = new Promise<never>((_, reject) => { window.setTimeout(() => reject(new Error('O Service Worker demorou a iniciar.')), 7000); });
         try { active = await Promise.race([navigator.serviceWorker.ready, timeout]); }
-        catch { if (!signal?.aborted) setWorker('Não iniciou'); return; }
+        catch { if (!stale()) setWorker('Não iniciou'); return; }
       }
-    } else {
-      void active.update().catch(() => undefined);
     }
-    if (signal?.aborted) return;
-    registration.current = active;
-    setWorker('Ativo');
-    const registered = await active.pushManager.getSubscription();
-    if (signal?.aborted) return;
-    subscription.current = registered;
-    const device = registered ? await requestNotification<{ id: number | null }>(settingsRoute, {
+    if (stale()) return;
+    const pushManager = (window as Window & { pushManager?: PushManager }).pushManager ?? active.pushManager;
+    const registered = await pushManager.getSubscription();
+    if (stale()) return;
+    const device = registered ? await requestNotification<{ id: number | null; needsRenewal?: boolean }>(settingsRoute, {
       signal, body: { action: 'device', endpoint: registered.endpoint },
     }) : null;
-    if (!signal?.aborted) setCurrent(device?.id ?? null);
+    if (stale()) return;
+    manager.current = pushManager;
+    setWorker('Ativo');
+    subscription.current = registered;
+    setHasSubscription(Boolean(registered));
+    const previousKey = registered?.options.applicationServerKey;
+    const currentKey = config.vapidPublicKey ? publicKeyBytes(config.vapidPublicKey) : null;
+    const keyChanged = previousKey && currentKey && (previousKey.byteLength !== currentKey.length
+      || new Uint8Array(previousKey).some((byte, index) => byte !== currentKey[index]));
+    setNeedsRenewal(Boolean(device?.needsRenewal || keyChanged));
+    setCurrent(device?.id ?? null);
   }, []);
 
   useEffect(() => {
@@ -94,36 +106,59 @@ export function NotificationPreferences() {
   }
 
   function enable() {
-    const active = registration.current;
+    const pushManager = manager.current;
     const vapid = settings?.vapidPublicKey;
-    if (!active || !vapid) return;
+    if (!pushManager || !vapid || needsRenewal) return;
     void perform(async () => {
-      const state = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
-      setPermission(state);
-      if (state !== 'granted') throw new Error('Autorize as notificações nas configurações deste dispositivo.');
-      const applicationServerKey = publicKeyBytes(vapid);
-      let existing = subscription.current;
-      const previousKey = existing?.options.applicationServerKey;
-      if (existing && (!current || !previousKey || new Uint8Array(previousKey).length !== applicationServerKey.length
-        || new Uint8Array(previousKey).some((value, index) => value !== applicationServerKey[index]))) {
-        await existing.unsubscribe();
-        await requestNotification(settingsRoute, { body: { action: 'unsubscribe', endpoint: existing.endpoint } });
-        existing = null;
+      // Safari exige iniciar a inscrição no toque que abre o pedido de permissão.
+      let enrolled: PushSubscription;
+      try {
+        enrolled = subscription.current ?? await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: publicKeyBytes(vapid) });
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'NotAllowedError') {
+          throw new Error('Autorize as notificações do AR Gestor Pro neste aparelho e tente novamente.');
+        }
+        throw error;
+      } finally {
+        setPermission(Notification.permission);
       }
-      const enrolled = existing ?? await active.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
-      await requestNotification(settingsRoute, { body: { action: 'subscribe', subscription: enrolled.toJSON() } });
-      await refresh();
+      subscription.current = enrolled;
+      setHasSubscription(true);
+      try {
+        await requestNotification(settingsRoute, { body: { action: 'subscribe', subscription: enrolled.toJSON() } });
+      } finally {
+        await refresh().catch(() => undefined);
+      }
       return 'Inscrição ativa neste aparelho. Envie um teste para conferir a chegada na central do dispositivo.';
     });
   }
 
-  function test() {
+  function recreate() {
     const device = subscription.current;
     if (!device) return;
     void perform(async () => {
-      await requestNotification(settingsRoute, { body: { action: 'test', endpoint: device.endpoint } });
-      await refresh();
-      return 'O serviço Web Push aceitou o teste. Confira se ele apareceu na central de notificações deste aparelho.';
+      await device.unsubscribe();
+      subscription.current = null;
+      setHasSubscription(false);
+      setNeedsRenewal(false);
+      setCurrent(null);
+      try {
+        await requestNotification(settingsRoute, { body: { action: 'unsubscribe', endpoint: device.endpoint } });
+      } finally {
+        await refresh().catch(() => undefined);
+      }
+      return 'Toque em Ativar neste aparelho para criar uma nova inscrição.';
+    });
+  }
+
+  function test(id: number) {
+    void perform(async () => {
+      try {
+        await requestNotification(settingsRoute, { body: { action: 'testDevice', id } });
+      } finally {
+        await refresh().catch(() => undefined);
+      }
+      return 'O serviço Web Push aceitou o teste. Confira a tela bloqueada ou a central de notificações do aparelho escolhido.';
     });
   }
 
@@ -147,14 +182,14 @@ export function NotificationPreferences() {
           <div><dt>Web Push</dt><dd>{settings ? settings.vapidPublicKey ? 'Servidor disponível' : 'Servidor indisponível' : 'Verificando…'}</dd></div>
           <div><dt>Service Worker</dt><dd>{worker}</dd></div>
           <div><dt>Permissão de notificações</dt><dd>{labels[permission]}</dd></div>
-          <div><dt>Inscrição</dt><dd>{current ? 'Ativa · dispositivo #' + current : 'Sem inscrição ativa'}</dd></div>
+          <div><dt>Inscrição</dt><dd>{needsRenewal ? 'Precisa ser recriada' : current ? 'Ativa · dispositivo #' + current : 'Sem inscrição ativa'}</dd></div>
         </dl>
         {iPhoneNeedsInstall && <p>No iPhone com iOS 16.4 ou posterior, adicione o site à Tela de Início e abra pelo ícone do AR Gestor Pro para ativar.</p>}
         {permission === 'denied' && <p>Autorize o AR Gestor Pro nas configurações de notificações do sistema ou nas permissões do site no navegador.</p>}
         <div className="notification-device-actions">
-          {!current && <Button size="sm" onClick={enable} disabled={busy || !canEnable}>Ativar neste aparelho</Button>}
-          {current && <Button size="sm" onClick={test} disabled={busy || permission !== 'granted'}>Enviar notificação de teste</Button>}
-          {current && <Button size="sm" variant="outline" disabled={busy || !canEnable} onClick={enable}>Atualizar inscrição</Button>}
+          {!current && !needsRenewal && <Button size="sm" onClick={enable} disabled={busy || !canEnable}>Ativar neste aparelho</Button>}
+          {current !== null && !needsRenewal && <Button size="sm" onClick={() => test(current)} disabled={busy || permission !== 'granted'}>Enviar notificação de teste</Button>}
+          {hasSubscription && <Button size="sm" variant="outline" disabled={busy} onClick={recreate}>Recriar inscrição</Button>}
           <Button size="sm" variant="outline" disabled={busy} onClick={() => void perform(async () => { await refresh(); return 'Diagnóstico atualizado.'; })}>
             Atualizar diagnóstico
           </Button>
@@ -163,11 +198,12 @@ export function NotificationPreferences() {
       <Card className="content-card notification-preference-card"><CardContent>
         <h2><Clock3 aria-hidden="true"/>Horário dos alertas</h2>
         <p>Lembretes diários às 08h00, horário de Brasília. Confirmações de pagamento são processadas após o registro.</p>
-        <p>No Android, confira também as notificações do aplicativo ou do navegador em Configurações. Sons e exibição na tela bloqueada seguem as regras do aparelho.</p>
+        <p>Para receber na tela bloqueada e com som, confira as permissões do AR Gestor Pro nas configurações de notificações do aparelho. No Android, a permissão pode aparecer com o nome do navegador.</p>
       </CardContent></Card>
     </div>
     <Card className="content-card notification-preference-card"><CardContent>
       <h2>Dispositivos registrados</h2>
+      {!!settings?.devices.length && <p>Para testar a tela bloqueada, envie o teste para o celular a partir de outro aparelho conectado à sua conta.</p>}
       {settings?.devices.length ? <ul className="notification-devices">
         {settings.devices.map(item => <li key={item.id}>
           <div>
@@ -176,7 +212,11 @@ export function NotificationPreferences() {
             <small>{item.lastContactAt ? 'Último envio aceito ' + date.format(new Date(item.lastContactAt)) : 'Sem envio aceito registrado'}
               {item.lastPushStatus !== null && (item.lastPushStatus < 200 || item.lastPushStatus >= 300) ? ' · Última tentativa com falha' : ''}</small>
           </div>
-          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => remove(item.id)}>Remover</Button>
+          <div className="notification-device-actions">
+            {item.id !== current && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => test(item.id)}
+              aria-label={`Enviar teste para ${item.label || 'dispositivo'} #${item.id}`}>Enviar teste</Button>}
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => remove(item.id)}>Remover</Button>
+          </div>
         </li>)}
       </ul> : <p>{settings ? 'Nenhum dispositivo registrado nesta conta.' : 'Consultando inscrições…'}</p>}
     </CardContent></Card>

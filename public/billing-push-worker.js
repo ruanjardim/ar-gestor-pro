@@ -15,28 +15,29 @@ self.addEventListener('pushsubscriptionchange', event => {
 });
 
 self.addEventListener('push', event => {
-  let payload;
+  // Quando o navegador já preparou a notificação declarativa, ele mesmo a exibe.
+  if (event.notification) return;
+  let payload = null;
   try {
     payload = event.data?.json();
-  } catch {
-    return;
-  }
-  if (!payload || typeof payload.title !== 'string' || typeof payload.body !== 'string' || typeof payload.tag !== 'string'
-    || !/^(?:billing-(?:\d+|push-test)|operational-\d+|test-[a-z0-9-]{1,26})$/.test(payload.tag)) return;
-  event.waitUntil(self.registration.showNotification(payload.title, {
-    body: payload.body,
+  } catch { /* Mesmo sem conteúdo legível, o push deve ser visível. */ }
+  const valid = typeof payload?.title === 'string' && payload.title.trim() && typeof payload.body === 'string'
+    && typeof payload.tag === 'string' && /^(?:billing-(?:\d+|push-test)|operational-\d+|test-[a-z0-9-]{1,26})$/.test(payload.tag);
+  event.waitUntil(self.registration.showNotification(valid ? payload.title : 'AR Gestor Pro', {
+    body: valid ? payload.body : 'Você recebeu uma atualização.',
     icon: '/pwa/core-192.png?v=3',
-    tag: payload.tag,
-    renotify: false,
-    data: { href: safeNotificationPath(payload.href) },
-    timestamp: Number.isFinite(payload.timestamp) ? payload.timestamp : Date.now(),
+    tag: valid ? payload.tag : 'ar-gestor-update',
+    lang: 'pt-BR',
+    silent: false,
+    data: { href: safeNotificationPath(valid ? payload.href : undefined) },
+    timestamp: valid && Number.isFinite(payload.timestamp) ? payload.timestamp : Date.now(),
     vibrate: [140, 80, 140],
   }));
 });
 
 function safeNotificationPath(value) {
-  return typeof value === 'string' && /^\/dashboard\?(?:cobrancas=pendentes|cliente=[1-9]\d{0,9}|financeiro=(?:payable|receivable|movements)(?:&lancamento=[1-9]\d{0,9})?)$/.test(value)
-    ? value : '/dashboard?cobrancas=pendentes';
+  return typeof value === 'string' && /^\/dashboard(?:\?(?:cobrancas=pendentes|cliente=[1-9]\d{0,9}|financeiro=(?:payable|receivable|movements)(?:&lancamento=[1-9]\d{0,9})?))?$/.test(value)
+    ? value : '/dashboard';
 }
 
 self.addEventListener('notificationclick', event => {
@@ -48,7 +49,7 @@ self.addEventListener('notificationclick', event => {
     if (existing) { await existing.focus(); return; }
     const app = windows.find(windowClient => windowClient.url.startsWith(self.location.origin + '/dashboard'));
     if (app) {
-      const navigated = await app.navigate(target);
+      const navigated = await app.navigate(target).catch(() => null);
       if (navigated) { await navigated.focus(); return; }
     }
     await self.clients.openWindow(target);

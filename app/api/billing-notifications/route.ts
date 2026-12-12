@@ -75,6 +75,11 @@ export async function POST(request: Request) {
         await revokeBillingDeviceById(user, id);
         return json({ ok: true });
       }
+      case 'testDevice': {
+        const id = body.id;
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || id > 2_147_483_647) return json({ error: 'Dispositivo inválido.' }, 400);
+        return json(await testBillingDevice(user, id));
+      }
       case 'unsubscribe':
       case 'device':
       case 'test': {

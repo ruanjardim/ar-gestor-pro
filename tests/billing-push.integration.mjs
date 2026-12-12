@@ -259,18 +259,22 @@ async function checkNotificationActions(page) {
   assert.ok(await panel.locator('.notification-row[data-unread="false"]').count() >= 6);
 }
 
-async function checkNotificationDevicePreferences(page) {
+async function checkNotificationDevicePreferences(page, browser) {
   // O navegador usa um dispositivo simulado. A API e o transporte de teste são os mesmos do restante da integração.
-  await page.evaluate(testDevice => {
+  await page.evaluate(({ testDevice, renewedDevice }) => {
     let permission = 'default';
     let current = null;
-    const registration = { active: {}, update: async () => undefined, pushManager: {
+    let enrollments = 0;
+    const registration = { active: { scriptURL: location.origin + '/billing-push-worker.js' }, pushManager: {
       getSubscription: async () => current,
       subscribe: async ({ applicationServerKey }) => {
+        if (navigator.userActivation && !navigator.userActivation.isActive) throw new Error('Inscreva diretamente no toque.');
+        permission = 'granted';
+        const device = enrollments++ === 0 ? testDevice : renewedDevice;
         current = {
-          endpoint: testDevice.endpoint,
+          endpoint: device.endpoint,
           options: { applicationServerKey },
-          toJSON: () => testDevice,
+          toJSON: () => device,
           unsubscribe: async () => { current = null; return true; },
         };
         return current;
@@ -278,22 +282,39 @@ async function checkNotificationDevicePreferences(page) {
     } };
     Object.defineProperty(window, 'Notification', { configurable: true, value: {
       get permission() { return permission; },
-      requestPermission: async () => { permission = 'granted'; return permission; },
+      requestPermission: async () => { throw new Error('O pedido de permissão deve ser iniciado pela inscrição.'); },
     } });
     Object.defineProperty(window, 'PushManager', { configurable: true, value: class {} });
+    Object.defineProperty(window, 'pushManager', { configurable: true, value: registration.pushManager });
+    Object.defineProperty(navigator, 'standalone', { configurable: true, value: true });
     Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: {
       getRegistration: async () => registration,
-      register: async () => registration,
+      register: async (path, options) => {
+        if (path !== '/billing-push-worker.js?v=2' || options.scope !== '/' || options.updateViaCache !== 'none') {
+          throw new Error('O worker vigente deve substituir o cache antigo no mesmo escopo.');
+        }
+        registration.active.scriptURL = new URL(path, location.origin).href;
+        return registration;
+      },
       ready: Promise.resolve(registration),
     } });
-  }, subscription('browser-preferences'));
-  await notificationPanel(page).getByRole('button', { name: 'Preferências de notificações' }).click();
+  }, { testDevice: subscription('preferences-' + browser), renewedDevice: subscription('renewed-' + browser) });
+  const panel = notificationPanel(page);
+  if (!await panel.isVisible()) await notificationBell(page).click();
+  await panel.getByRole('button', { name: 'Preferências de notificações' }).click();
   const preferences = page.locator('main');
   await preferences.getByText('Aguardando autorização', { exact: true }).waitFor();
   await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).click();
   await preferences.getByText(/Ativa · dispositivo/).waitFor();
+  const remote = preferences.getByRole('button', { name: /^Enviar teste para/ });
+  assert.ok(await remote.first().isEnabled());
   await preferences.getByRole('button', { name: 'Enviar notificação de teste' }).click();
   await preferences.getByText(/O serviço Web Push aceitou o teste/).waitFor();
+  await preferences.getByRole('button', { name: 'Recriar inscrição' }).click();
+  await preferences.getByText('Toque em Ativar neste aparelho para criar uma nova inscrição.', { exact: true }).waitFor();
+  await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).click();
+  await preferences.getByText(/Ativa · dispositivo/).waitFor();
+  await capturePage(page);
   await preferences.getByRole('listitem').filter({ hasText: '· Atual' }).getByRole('button', { name: 'Remover', exact: true }).click();
   await preferences.getByText('Inscrição removida.', { exact: true }).waitFor();
   await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).waitFor();
@@ -493,10 +514,11 @@ async function checkDashboard(apiOrigin, cookie, password) {
         await applePage.goto(origin + '/dashboard?financeiro=payable');
         await applePage.getByRole('heading', { name: 'Contas a pagar', exact: true }).waitFor();
         await checkDocumentReading(applePage, { images: false });
+        await checkNotificationDevicePreferences(applePage, 'webkit');
       } finally { await iphone.close(); }
     }
     await checkNotificationActions(page);
-    await checkNotificationDevicePreferences(page);
+    await checkNotificationDevicePreferences(page, 'chrome');
     return true;
   } finally {
     await context?.close();
@@ -520,7 +542,7 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     let size = 0;
     request.on('data', chunk => { size += chunk.length; });
     request.on('end', () => {
-      received.push({ path: request.url, size, vapid: request.headers.authorization?.startsWith('vapid '), topic: request.headers.topic ?? '' });
+      received.push({ path: request.url, size, vapid: request.headers.authorization?.startsWith('vapid '), topic: request.headers.topic ?? '', urgency: request.headers.urgency });
       response.writeHead(request.url.endsWith('-expired') ? 410 : 201).end();
     });
   });
@@ -638,7 +660,11 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     assert.equal((await action(owner, { action: 'preferences', preferences: { enabled: false } })).status, 409);
     assert.equal((await action(other, { action: 'subscribe', subscription: device })).status, 409);
     assert.equal((await action(other, { action: 'test', endpoint: device.endpoint })).status, 409);
-    assert.equal((await action(owner, { action: 'test', endpoint: device.endpoint })).body.accepted, true);
+    const activeDevice = await action(owner, { action: 'device', endpoint: device.endpoint });
+    assert.equal((await action(other, { action: 'testDevice', id: activeDevice.body.id })).status, 409);
+    assert.equal((await action(teammate, { action: 'testDevice', id: activeDevice.body.id })).status, 409);
+    assert.equal((await action(owner, { action: 'testDevice', id: activeDevice.body.id })).body.accepted, true);
+    assert.ok(received.some(push => push.path.endsWith('-active') && push.urgency === 'high'));
     assert.equal((await action(owner, { action: 'test', endpoint: device.endpoint })).status, 429);
 
     const runs = await Promise.all([1, 2].map(() => request(jobRoute, { body: {}, cron: true })));
@@ -658,7 +684,9 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
       assert.equal(topics.length, 5);
       assert.equal(new Set(topics).size, 5);
     }
-    assert.equal((await action(owner, { action: 'device', endpoint: expired.endpoint })).body.registered, false);
+    const stale = await action(owner, { action: 'device', endpoint: expired.endpoint });
+    assert.deepEqual(stale.body, { registered: false, id: null, needsRenewal: true });
+    assert.equal((await action(owner, { action: 'subscribe', subscription: expired })).status, 409);
     const diagnostics = await request(notificationRoute + '?view=devices', { cookie: owner });
     assert.equal(diagnostics.body.devices.length, 1);
     assert.ok(diagnostics.body.devices[0].lastContactAt);
