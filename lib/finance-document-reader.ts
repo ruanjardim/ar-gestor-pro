@@ -22,12 +22,12 @@ export async function fingerprintDocument(file: File) {
 }
 
 export async function openDocumentPdf(file: File, signal: AbortSignal) {
-  const pdfUrl = assets + 'pdf/pdf.min.mjs';
+  const pdfUrl = assets + 'pdf/pdf.module.js';
   const pdfjs = await import(/* webpackIgnore: true */ pdfUrl) as typeof import('pdfjs-dist');
   signal.throwIfAborted();
   const data = new Uint8Array(await file.arrayBuffer());
   signal.throwIfAborted();
-  pdfjs.GlobalWorkerOptions.workerSrc = assets + 'pdf/pdf.worker.min.mjs';
+  pdfjs.GlobalWorkerOptions.workerSrc = assets + 'pdf/pdf.worker.module.js';
   const task = pdfjs.getDocument({
     data,
     cMapUrl: assets + 'pdf/cmaps/', standardFontDataUrl: assets + 'pdf/standard_fonts/',

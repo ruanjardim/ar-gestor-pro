@@ -1,5 +1,11 @@
 # Histórico de atualizações
 
+## [0.6.1] - 2026-12-12
+
+### Corrigido
+
+- O leitor de PDF e seu worker usam arquivos JavaScript com o tipo de conteúdo aceito pelos navegadores na Hostinger.
+
 ## [0.6.0] - 2026-12-12
 
 ### Adicionado

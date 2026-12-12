@@ -11,7 +11,8 @@ const assets = [
     const name = 'tesseract-core-' + core + '.' + ext;
     return ['tesseract.js-core/' + name, 'ocr/' + name];
   })),
-  ...['pdf.min.mjs', 'pdf.worker.min.mjs'].map(name => ['pdfjs-dist/legacy/build/' + name, 'pdf/' + name]),
+  ['pdfjs-dist/legacy/build/pdf.min.mjs', 'pdf/pdf.module.js'],
+  ['pdfjs-dist/legacy/build/pdf.worker.min.mjs', 'pdf/pdf.worker.module.js'],
   ...['cmaps', 'standard_fonts', 'iccs', 'wasm', 'LICENSE'].map(name => ['pdfjs-dist/' + name, 'pdf/' + name]),
   ['tesseract.js/LICENSE.md', 'ocr/LICENSE-tesseract.md'],
   ['tesseract.js-core/LICENSE', 'ocr/LICENSE-core'],
