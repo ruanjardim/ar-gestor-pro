@@ -1,18 +1,21 @@
 'use client';
 
-import { Bell, CalendarClock, CheckCheck, ChevronLeft, ChevronRight, KeyRound, MoreHorizontal, Settings, X } from 'lucide-react';
+import { ArrowDownCircle, ArrowUpCircle, Bell, CalendarClock, ChartColumn, CheckCheck, ChevronLeft, ChevronRight, CircleCheck, KeyRound, MoreHorizontal, Settings, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/components/ui/popover';
 import { saoPauloTimeZone } from '@/lib/business-date';
-import type { NotificationDestination, NotificationFeed, SystemNotification } from '@/lib/system-notifications';
+import { notificationFilters, type NotificationDestination, type NotificationFeed, type NotificationFilter, type SystemNotification } from '@/lib/system-notifications';
 import { requestNotification } from './notification-api';
 
 const route = '/api/notifications';
 const localDateTime = new Intl.DateTimeFormat('pt-BR', {
   dateStyle: 'short', timeStyle: 'short', timeZone: saoPauloTimeZone,
 });
-const icons: Record<SystemNotification['kind'], typeof CalendarClock> = { billing: CalendarClock, license: KeyRound };
+const icons: Record<SystemNotification['kind'], typeof CalendarClock> = {
+  billing: CalendarClock, license: KeyRound, receivable: ArrowDownCircle, payable: ArrowUpCircle,
+  payment: CircleCheck, summary: ChartColumn,
+};
 
 export function NotificationCenter({ onNavigate, onOpenPreferences }: {
   onNavigate: (destination: NotificationDestination) => void;
@@ -20,7 +23,7 @@ export function NotificationCenter({ onNavigate, onOpenPreferences }: {
 }) {
   const [open, setOpen] = useState(false);
   const [showOptions, setShowOptions] = useState(false);
-  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [filter, setFilterValue] = useState<NotificationFilter>('all');
   const [page, setPage] = useState(1);
   const [unread, setUnread] = useState<number | null>(null);
   const [feed, setFeed] = useState<NotificationFeed | null>(null);
@@ -33,13 +36,13 @@ export function NotificationCenter({ onNavigate, onOpenPreferences }: {
 
   useEffect(() => {
     let controller: AbortController | undefined;
-    const view = open ? (unreadOnly ? 'unread' : 'all') : 'count';
+    const view = open ? filter : 'count';
     const refresh = () => {
       if (document.visibilityState !== 'visible') return;
       controller?.abort();
       controller = new AbortController();
       const { signal } = controller;
-      void requestNotification<NotificationFeed>(`${route}?view=${view}&page=${page}`, { signal }).then(data => {
+      void requestNotification<NotificationFeed>(`${route}?v=2&view=${view}&page=${page}`, { signal }).then(data => {
         if (signal.aborted) return;
         setUnread(data.unread);
         if (open) {
@@ -61,7 +64,7 @@ export function NotificationCenter({ onNavigate, onOpenPreferences }: {
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener('focus', refresh);
     };
-  }, [open, unreadOnly, page, revision]);
+  }, [open, filter, page, revision]);
 
   const mark = async (key?: string) => {
     if (busy) return;
@@ -83,10 +86,10 @@ export function NotificationCenter({ onNavigate, onOpenPreferences }: {
     }
   };
 
-  const setFilter = (next: boolean) => {
-    if (next === unreadOnly) return;
+  const setFilter = (next: NotificationFilter) => {
+    if (next === filter) return;
     setFeed(null);
-    setUnreadOnly(next);
+    setFilterValue(next);
     setPage(1);
     list.current?.scrollTo({ top: 0 });
   };
@@ -96,7 +99,7 @@ export function NotificationCenter({ onNavigate, onOpenPreferences }: {
   return <Popover open={open} onOpenChange={next => {
     if (next) {
       setShowOptions(false);
-      setUnreadOnly(false);
+      setFilterValue('all');
       setFeed(null);
       setLoadError('');
       setPage(1);
@@ -122,11 +125,9 @@ export function NotificationCenter({ onNavigate, onOpenPreferences }: {
         </div>
       </header>
       <div className="notification-toolbar" id={optionsId} hidden={!showOptions}>
-        <fieldset className="notification-filters">
-          <legend className="sr-only">Filtrar notificações</legend>
-          <Button variant={!unreadOnly ? 'secondary' : 'ghost'} size="sm" aria-pressed={!unreadOnly} onClick={() => setFilter(false)}>Todas</Button>
-          <Button variant={unreadOnly ? 'secondary' : 'ghost'} size="sm" aria-pressed={unreadOnly} onClick={() => setFilter(true)}>Não lidas</Button>
-        </fieldset>
+        <select className="notification-filters" aria-label="Filtrar notificações" value={filter} onChange={event => setFilter(event.target.value as NotificationFilter)}>
+          {Object.entries(notificationFilters).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+        </select>
         <Button className="notification-read-all" variant="ghost" size="sm" disabled={busy || !unread} onClick={() => void mark()}>
           <CheckCheck aria-hidden="true" /> Marcar todas como lidas
         </Button>
@@ -138,8 +139,8 @@ export function NotificationCenter({ onNavigate, onOpenPreferences }: {
       <div className="notification-list-area" ref={list} aria-busy={!feed && !loadError}>
         {!feed ? !loadError && <output className="notification-empty">Carregando notificações…</output>
           : !feed.items.length ? <div className="notification-empty">
-            {unreadOnly ? <CheckCheck aria-hidden="true" /> : <Bell aria-hidden="true" />}
-            <strong>{unreadOnly ? 'Nenhuma notificação não lida' : 'Nenhuma notificação por enquanto'}</strong>
+            {filter === 'unread' ? <CheckCheck aria-hidden="true" /> : <Bell aria-hidden="true" />}
+            <strong>{filter === 'unread' ? 'Nenhuma notificação não lida' : 'Nenhuma notificação nesta visualização'}</strong>
           </div>
           : <ul className="notification-list">
             {feed.items.map(item => {

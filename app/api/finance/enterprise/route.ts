@@ -5,6 +5,7 @@ import { authErrorResponse, ensureSameOrigin, requireFinanceAccess } from '@/lib
 import { FinanceError, runFinanceAction } from '@/lib/finance-actions';
 import { financeSnapshot } from '@/lib/finance-ledger';
 import { readCurrentAppLicenses } from '@/lib/app-license-service';
+import { dispatchPaymentNotification } from '@/lib/operational-push-after';
 
 export const dynamic = 'force-dynamic';
 const privateHeaders = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
@@ -70,6 +71,8 @@ export async function POST(request: Request) {
     if (raw.length > maxBody) return json({ error: 'Arquivo acima do limite permitido.' }, 413);
     const body = JSON.parse(raw) as Record<string, unknown> | null;
     if (!body || Array.isArray(body) || typeof body !== 'object') return json({ error: 'Dados inválidos.' }, 400);
-    return json(await runFinanceAction(user, body));
+    const result = await runFinanceAction(user, body);
+    if (!result.replayed && (body.action === 'postMovement' || body.action === 'settle')) dispatchPaymentNotification(user.organizationId);
+    return json(result);
   } catch (error) { return failure(error); }
 }

@@ -5,6 +5,7 @@ import { clients, clientSubscriptions, financialTransactions, subscriptionEvents
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, dateKeyDifference, isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { appLicenseLedgerSources } from '@/lib/enterprise-finance';
+import { queueOperationalPayment } from '@/lib/operational-payment-outbox';
 import {
   coverageBoundaries, coverageSummary, currentCoverage, cycleCharge, isSubscriptionCharge, legacySubscription,
   type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
@@ -222,6 +223,7 @@ async function insertSubscriptionReceipt(db: BillingWriter, user: SessionUser, c
     amount, transactionDate: paidOn, settledDate: paidOn, status: 'realized',
     source: initialReceipt ? 'client_initial_payment' : advance ? 'subscription_advance' : 'client_payment', createdAt: now,
   }).$returningId();
+  await queueOperationalPayment(db, user.organizationId, entry.id, now);
   return entry.id;
 }
 

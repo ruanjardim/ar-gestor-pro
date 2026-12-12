@@ -1,7 +1,6 @@
-import { ensureBillingPushSchema } from '@/db';
+import { ensureOperationalNotificationSchema } from '@/db';
 import { authErrorResponse, ensureSameOrigin, requireUser } from '@/lib/auth';
-import { billingAlertTypes, isBillingTime, type BillingPreferences } from '@/lib/billing-alerts';
-import { BillingPushError, billingDeviceRegistered, getBillingInbox, getBillingNotificationSettings, markBillingRead, registerBillingDevice, revokeBillingDevice, saveBillingPreferences, testBillingDevice } from '@/lib/billing-push';
+import { BillingPushError, billingDeviceDiagnostics, billingDeviceRegistered, describeBillingDevice, getBillingInbox, getBillingNotificationSettings, markBillingRead, registerBillingDevice, renewBillingDevice, revokeBillingDevice, revokeBillingDeviceById, testBillingDevice } from '@/lib/billing-push';
 import { parseDeviceSubscription, parsePushEndpoint } from '@/lib/billing-push-transport';
 import { readAppLicenseAlerts } from '@/lib/app-license-service';
 
@@ -15,14 +14,16 @@ function failure(error: unknown) {
 }
 
 async function ready() {
-  if (!await ensureBillingPushSchema()) throw new BillingPushError('A central de notificações está indisponível.', 503);
+  if (!await ensureOperationalNotificationSchema()) throw new BillingPushError('A central de notificações está indisponível.', 503);
 }
 
 export async function GET(request: Request) {
   try {
     const user = await requireUser(request);
     await ready();
-    if (new URL(request.url).searchParams.get('view') === 'preferences') {
+    const view = new URL(request.url).searchParams.get('view');
+    if (view === 'devices') return json(await billingDeviceDiagnostics(user));
+    if (view === 'preferences') {
       return json(await getBillingNotificationSettings(user));
     }
     const [inbox, appLicenses] = await Promise.all([
@@ -38,22 +39,14 @@ export async function POST(request: Request) {
   try {
     ensureSameOrigin(request);
     const user = await requireUser(request);
+    if (Number(request.headers.get('content-length')) > 16_384) return json({ error: 'Solicitação de notificação muito grande.' }, 413);
     const body: Record<string, unknown> | null = await request.json().catch(() => null);
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'Solicitação inválida.' }, 400);
     await ready();
 
     switch (body.action) {
-      case 'preferences': {
-        const input = body.preferences as Record<string, unknown> | undefined;
-        if (!input || !isBillingTime(input.sendAt) || typeof input.enabled !== 'boolean'
-          || billingAlertTypes.some(type => typeof input[type.key] !== 'boolean')
-          || !billingAlertTypes.some(type => input[type.key] === true)) {
-          return json({ error: 'Informe um horário válido e selecione pelo menos um tipo de alerta.' }, 400);
-        }
-        const preferences = { sendAt: input.sendAt, enabled: input.enabled, late: input.late, today: input.today, tomorrow: input.tomorrow } as BillingPreferences;
-        await saveBillingPreferences(user, preferences);
-        return json({ preferences });
-      }
+      case 'preferences':
+        return json({ error: 'Os alertas operacionais usam o horário global de Brasília.' }, 409);
       case 'read': {
         const id = body.id;
         if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) return json({ error: 'Notificação inválida.' }, 400);
@@ -66,7 +59,20 @@ export async function POST(request: Request) {
       case 'subscribe': {
         const subscription = parseDeviceSubscription(body.subscription);
         if (!subscription) return json({ error: 'Inscrição de notificação inválida ou incompatível.' }, 400);
-        await registerBillingDevice(user, subscription);
+        await registerBillingDevice(user, subscription, describeBillingDevice(request.headers.get('user-agent') ?? ''));
+        return json({ ok: true });
+      }
+      case 'renew': {
+        const previous = parsePushEndpoint(body.previousEndpoint);
+        const subscription = parseDeviceSubscription(body.subscription);
+        if (!previous || !subscription) return json({ error: 'Inscrição de notificação inválida ou incompatível.' }, 400);
+        await renewBillingDevice(user, previous, subscription);
+        return json({ ok: true });
+      }
+      case 'removeDevice': {
+        const id = body.id;
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || id > 2_147_483_647) return json({ error: 'Dispositivo inválido.' }, 400);
+        await revokeBillingDeviceById(user, id);
         return json({ ok: true });
       }
       case 'unsubscribe':
@@ -74,8 +80,8 @@ export async function POST(request: Request) {
       case 'test': {
         const endpoint = parsePushEndpoint(body.endpoint);
         if (!endpoint) return json({ error: 'Dispositivo inválido.' }, 400);
-        if (body.action === 'device') return json({ registered: await billingDeviceRegistered(user, endpoint) });
-        if (body.action === 'test') await testBillingDevice(user, endpoint);
+        if (body.action === 'device') return json(await billingDeviceRegistered(user, endpoint));
+        if (body.action === 'test') return json(await testBillingDevice(user, endpoint));
         else await revokeBillingDevice(user, endpoint);
         return json({ ok: true });
       }

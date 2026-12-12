@@ -1,11 +1,11 @@
-import { ensureAppLicenseSchema, ensureBillingPushSchema, ensureClientDevicesSchema, ensureClientPhonesSchema, ensureCustomerDuplicateSchema, ensureEnterpriseFinanceSchema, ensureFinancialPlanningSchema, ensureNotificationReadSchema, ensureSubscriptionBillingSchema } from '@/db';
+import { ensureAppLicenseSchema, ensureBillingPushSchema, ensureClientDevicesSchema, ensureClientPhonesSchema, ensureCustomerDuplicateSchema, ensureEnterpriseFinanceSchema, ensureFinanceDocumentSchema, ensureFinancialPlanningSchema, ensureNotificationReadSchema, ensureOperationalNotificationSchema, ensureSubscriptionBillingSchema } from '@/db';
 import { billingVapidDetails } from '@/lib/billing-push-transport';
 import { release } from '@/lib/release';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  const [clientDevicesReady, clientPhonesReady, financialPlanningReady, customerDuplicatesReady, subscriptionsReady, pushTablesReady, enterpriseFinanceReady, appLicensesReady, notificationReadsReady] = await Promise.all([
+  const [clientDevicesReady, clientPhonesReady, financialPlanningReady, customerDuplicatesReady, subscriptionsReady, pushTablesReady, enterpriseFinanceReady, appLicensesReady, notificationReadsReady, financeDocumentsReady, operationalReady] = await Promise.all([
     ensureClientDevicesSchema(),
     ensureClientPhonesSchema(),
     ensureFinancialPlanningSchema(),
@@ -15,8 +15,10 @@ export async function GET() {
     ensureEnterpriseFinanceSchema(),
     ensureAppLicenseSchema(),
     ensureNotificationReadSchema(),
+    ensureFinanceDocumentSchema(),
+    ensureOperationalNotificationSchema(),
   ]);
-  const ready = clientDevicesReady && clientPhonesReady && financialPlanningReady && customerDuplicatesReady && subscriptionsReady && enterpriseFinanceReady && appLicensesReady && notificationReadsReady;
+  const ready = clientDevicesReady && clientPhonesReady && financialPlanningReady && customerDuplicatesReady && subscriptionsReady && enterpriseFinanceReady && appLicensesReady && notificationReadsReady && financeDocumentsReady && operationalReady;
   return Response.json({
     status: ready ? 'ok' : 'degraded',
     release: 'flexible-subscription-billing',
@@ -30,6 +32,8 @@ export async function GET() {
       enterpriseFinance: enterpriseFinanceReady,
       appLicenses: appLicensesReady,
       notificationReads: notificationReadsReady,
+      financeDocuments: financeDocumentsReady,
+      operationalNotifications: operationalReady,
       customerDuplicates: customerDuplicatesReady,
       subscriptions: subscriptionsReady,
       billingPush: pushTablesReady && Boolean(billingVapidDetails() && process.env.AUTOMATION_SECRET),

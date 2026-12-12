@@ -1,10 +1,10 @@
-import { createECDH, createHash, hkdfSync, timingSafeEqual } from 'node:crypto';
+import { createECDH, createHash, ECDH, hkdfSync, timingSafeEqual } from 'node:crypto';
 import webPush from 'web-push';
 
 const publicPushHosts = new Set(['fcm.googleapis.com', 'updates.push.services.mozilla.com']);
 
 export type DeviceSubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
-type PushPayload = { title: string; body: string; tag: string };
+type PushPayload = { title: string; body: string; tag: string; href?: string; timestamp?: number };
 
 export function parsePushEndpoint(input: unknown) {
   if (typeof input !== 'string' || !input.length || input.length > 4096) return null;
@@ -35,6 +35,7 @@ export function parseDeviceSubscription(input: unknown): DeviceSubscription | nu
   const p256dh = decodeKey(data.keys?.p256dh, 65);
   const auth = decodeKey(data.keys?.auth, 16);
   if (!endpoint || !p256dh || p256dh[0] !== 4 || !auth) return null;
+  try { ECDH.convertKey(p256dh, 'prime256v1'); } catch { return null; }
   return { endpoint, keys: { p256dh: p256dh.toString('base64url'), auth: auth.toString('base64url') } };
 }
 

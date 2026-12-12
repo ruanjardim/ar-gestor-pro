@@ -1,6 +1,7 @@
 'use client';
 
 import { type SyntheticEvent, useId, useRef, useState } from 'react';
+import { Camera } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -12,6 +13,7 @@ import {
 import { paymentMethods } from '@/lib/subscription-billing';
 import { appInvestmentCategory } from '@/lib/app-license';
 import { centsMoney, dateLabel, FinanceField } from './finance-ui';
+import type { FinanceScanSeed } from './finance-document-dialog';
 
 type EditorMode<Mode extends string, Fields = object> = { [Key in Mode]: { mode: Key } & Fields }[Mode];
 export type FinanceEditor =
@@ -165,8 +167,9 @@ async function readReceipt(file: File) {
   });
 }
 
-export function FinanceDialog({ model, data, onClose, onSaved }: {
-  model: FinanceEditor; data: FinanceSnapshot; onClose: () => void; onSaved: () => void;
+export function FinanceDialog({ model, data, open = true, onClose, onSaved, onScan }: {
+  model: FinanceEditor; data: FinanceSnapshot; open?: boolean; onClose: () => void; onSaved: () => void;
+  onScan?: (value: FinanceScanSeed) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -177,6 +180,31 @@ export function FinanceDialog({ model, data, onClose, onSaved }: {
   const undo = mode === 'reconcile' && Boolean(model.entry.details?.reconciledOn);
   const header = mode === 'classification' ? classificationHeaders[model.kind] : undo ? 'Reabrir conciliação' : editorNames[mode];
   const date = item ? cashDate(item) : data.today;
+  const canScan = onScan && (mode === 'schedule' || mode === 'postMovement' || mode === 'settle' || mode === 'attach');
+
+  function scan(form: HTMLFormElement | null) {
+    if (!form || !onScan || !canScan) return;
+    const values = new FormData(form);
+    const read = (name: string) => {
+      const value = values.get(name);
+      return typeof value === 'string' ? value : '';
+    };
+    const value = read('type');
+    const direction = value === 'income' || value === 'expense' || value === 'investment' || value === 'cost' ? value : undefined;
+    const authoredDate = (name: string) => read(name) !== data.today ? read(name) : '';
+    onScan({
+      mode: mode === 'attach' ? 'link' : mode, targetId: item?.id,
+      fields: {
+        direction, description: read('description'), total: read('amount'), issueDate: authoredDate('issueDate'),
+        dueDate: mode === 'schedule' ? authoredDate('transactionDate') : '',
+        movementDate: mode === 'postMovement' || mode === 'settle' ? authoredDate('transactionDate') : '',
+      },
+      options: {
+        category: read('category'), categoryId: read('categoryId'), costCenterId: read('costCenterId'), supplierId: read('supplierId'),
+        clientId: read('clientId'), accountId: read('accountId'), competenceDate: authoredDate('competenceDate'),
+      },
+    });
+  }
 
   const save = async (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -215,10 +243,13 @@ export function FinanceDialog({ model, data, onClose, onSaved }: {
     }
   };
 
-  return <Dialog open onOpenChange={open => { if (!open && !pending.current) onClose(); }}>
+  return <Dialog open={open} onOpenChange={shown => { if (!shown && !pending.current) onClose(); }}>
     <DialogContent className="app-dialog enterprise-finance-dialog">
       <DialogHeader><DialogTitle>{header}</DialogTitle><DialogDescription>{item?.description ?? data.organizationName}</DialogDescription></DialogHeader>
       <form onSubmit={save}>
+        {canScan && <div className="enterprise-finance-actions">
+          <Button variant="outline" type="button" disabled={busy} onClick={event => scan(event.currentTarget.form)}><Camera/>Digitalizar documento</Button>
+        </div>}
         <fieldset className="enterprise-finance-form" disabled={busy}>
           {(mode === 'schedule' || mode === 'postMovement' || mode === 'revise' || mode === 'reclassify') && <RecordFields data={data} model={model}/>}
           {mode === 'settle' && <SettlementFields title={model.title} data={data}/>}

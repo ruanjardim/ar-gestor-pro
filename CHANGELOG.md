@@ -1,5 +1,19 @@
 # Histórico de atualizações
 
+## [0.6.0] - 2026-12-12
+
+### Adicionado
+
+- Digitalização no Financeiro com reconhecimento de imagens e PDFs no aparelho, importação de XML de NF-e e conferência antes de confirmar.
+- Associação de comprovantes privados a lançamentos, com verificação de duplicidade, substituição e histórico de auditoria.
+- Avisos individuais de contas a pagar, contas a receber, licenças e pagamentos confirmados, com entrega Web Push aos aparelhos autorizados.
+- Diagnóstico de inscrições e envio de teste pelo serviço Web Push.
+
+### Alterado
+
+- O resumo financeiro diário complementa os avisos individuais. A central oferece filtros visuais e mantém a leitura por usuário.
+- Atualizadas dependências do framework e das ferramentas de interface com correções de segurança.
+
 ## [0.5.0] - 2026-12-10
 
 ### Alterado

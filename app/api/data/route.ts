@@ -21,6 +21,8 @@ import { parseClientDevices, type ParsedClientDevice } from '@/lib/client-device
 import { parseAppLicenseDraft, type AppLicense } from '@/lib/app-license';
 import { applyAppLicense, ensureAppLicenseBilling, readCurrentAppLicenses } from '@/lib/app-license-service';
 import { FinanceError, lockFinanceOrganization } from '@/lib/finance-actions';
+import { dispatchPaymentNotification } from '@/lib/operational-push-after';
+import { queueOperationalPayment } from '@/lib/operational-payment-outbox';
 import type { FinanceTx } from '@/lib/finance-ledger';
 import { parseClientPhones } from '@/lib/client-phone';
 import { isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBlockStatus } from '@/lib/client-status';
@@ -395,12 +397,13 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
       await recordClientRegistration(tx, user, { id: savedId, name }, initialBilling, registrationRequest, createdAt);
     } else if (createInitialPayment) {
       const transactionDate = today;
-      await tx.insert(financialTransactions).values({
+      const [payment] = await tx.insert(financialTransactions).values({
         organizationId, clientId: savedId, createdBy: user.id,
         type: 'income', category: 'Mensalidade de cliente', description: `Primeira mensalidade de ${name}`,
         amount, transactionDate, status: 'realized', settledDate: transactionDate,
         source: 'client_initial_payment', createdAt,
-      });
+      }).$returningId();
+      await queueOperationalPayment(tx, organizationId, payment.id, createdAt);
     }
 
     if (detection.requiresResolution) {
@@ -425,7 +428,9 @@ async function legacyRenewal(user: SessionUser, body: Record<string, unknown>) {
   if (preview.pending.length) {
     throw new SubscriptionError('Há cobranças planejadas para revisar. Use Receber e renovar na assinatura.', 409);
   }
-  return json(await commitSubscription(user, clientId, { ...values, previewToken: preview.token, requestId: randomUUID() }));
+  const result = await commitSubscription(user, clientId, { ...values, previewToken: preview.token, requestId: randomUUID() });
+  dispatchPaymentNotification(user.organizationId);
+  return json(result);
 }
 
 export async function POST(request: Request) {
@@ -437,7 +442,9 @@ export async function POST(request: Request) {
     const action = textValue(body.action);
 
     if (action === 'createClient' || action === 'updateClient') {
-      return await saveClient(user, body, action === 'updateClient');
+      const response = await saveClient(user, body, action === 'updateClient');
+      if (response.ok) dispatchPaymentNotification(user.organizationId);
+      return response;
     } else if (action === 'deleteClient') {
       const id = validSubscriptionId(body.id);
       await withClientBillingLock(user.organizationId, id, locked => locked.transaction(async tx => {

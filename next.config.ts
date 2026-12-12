@@ -18,7 +18,10 @@ const nextConfig: NextConfig = {
     '/api/automation/billing-push': ['./scripts/run-billing-push.mjs'],
   },
   async headers() {
-    return [{ source: '/(.*)', headers: securityHeaders }];
+    return [
+      { source: '/(.*)', headers: securityHeaders },
+      { source: '/document-tools/v1/:asset*', headers: [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }] },
+    ];
   },
 };
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { type SyntheticEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type SyntheticEvent, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
   AlarmClock, ArrowLeft, BarChart3, Bell, Building2, CalendarDays, ChevronDown, ChevronRight,
@@ -43,7 +43,8 @@ import { emptyClientPhone, type ClientPhoneInput } from '@/lib/client-phone';
 import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
 import { formatBrazilianPhone } from '@/lib/phone';
 import { dashboardBuckets, dashboardFilterLabels, type DashboardFilter } from '@/lib/dashboard-metrics';
-import { billingAlertText, billingAlertType, billingPendingPath, summarizeBillingAlerts } from '@/lib/billing-alerts';
+import { billingAlertText, billingAlertType, summarizeBillingAlerts } from '@/lib/billing-alerts';
+import { parseNotificationPath, type NotificationDestination } from '@/lib/system-notifications';
 import { financeSections, type FinanceAccount, type FinanceSection } from '@/lib/enterprise-finance';
 import type {
   CustomerDuplicateDetection,
@@ -231,10 +232,14 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const router = useRouter();
   const registeringClient = usePathname() === clientRegistrationPath;
   const registrationRequestId = useRef('');
-  const fromBillingAlert = typeof window !== 'undefined' && window.location.pathname + window.location.search === billingPendingPath;
-  const [view,setView]=useState<View>(fromBillingAlert ? 'due' : 'dashboard');
+  const financeAllowed=currentUser.platformAdmin||currentUser.financeAccess;
+  const [initialDestination] = useState(() => typeof window === 'undefined' ? null : parseNotificationPath(window.location.pathname + window.location.search));
+  const fromBillingAlert = initialDestination?.page === 'pending-billing';
+  const openedFinance = initialDestination?.page === 'finance' && financeAllowed ? initialDestination : null;
+  const [view,setView]=useState<View>(fromBillingAlert ? 'due' : openedFinance ? 'finance' : initialDestination?.page === 'client' ? 'clients' : 'dashboard');
   const [showNotificationPreferences,setShowNotificationPreferences]=useState(false);
-  const [financeSection,setFinanceSection]=useState<FinanceSection>('overview');
+  const [financeSection,setFinanceSection]=useState<FinanceSection>(openedFinance?.section ?? 'overview');
+  const [financeTarget,setFinanceTarget]=useState<number | null>(openedFinance?.transactionId ?? null);
   const [financeMenuOpen,setFinanceMenuOpen]=useState<boolean|null>(null);
   const [financeRevision,setFinanceRevision]=useState(0);
   const [pendingOnly,setPendingOnly]=useState(fromBillingAlert);
@@ -315,6 +320,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     if (next === 'clients') setClientFilter('all');
     if (next === 'due') setPendingOnly(false);
     if (next === 'profile') setShowNotificationPreferences(false);
+    setFinanceTarget(null);
     setView(next);
     return true;
   };
@@ -328,6 +334,23 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     router.push(clientRegistrationPath);
   };
   const openEditClient=(client:Client)=>{const devices=clientDisplayDevices(client);resetDuplicateState();setEditingClient(client);setClientName(client.name);setClientWhatsapp(client.whatsapp||'');setClientPhones(client.phones?.length?client.phones.map(({label,phone})=>({label,phone})):[{label:'Principal',phone:client.phone}]);setClientDevices(devices.length?devices.map(item=>({...item})):[emptyClientDevice()]);setCustomerOpen(true)};
+  function openNotificationClient(clientId: number, clientRows: Client[]) {
+    const client = clientRows.find(item => item.id === clientId);
+    if (!client) { setNotice('O cadastro vinculado a esta notificação está indisponível.'); return; }
+    if (currentUser.role === 'master' || financeAllowed) setSubscription({ client, view: 'overview' });
+    else openEditClient(client);
+  }
+  const showInitialDestination = useEffectEvent((destination: NotificationDestination) => {
+    if (destination.page === 'client') openNotificationClient(destination.clientId, data.clients);
+    if (destination.page === 'finance' && !financeAllowed) setNotice('Seu perfil não tem acesso ao lançamento financeiro vinculado.');
+  });
+  const followedInitialLink = useRef(false);
+  useEffect(() => {
+    if (initialDestination && !dataLoading && !followedInitialLink.current) {
+      followedInitialLink.current = true;
+      showInitialDestination(initialDestination);
+    }
+  }, [initialDestination, dataLoading]);
   const openBillingRelief=(client:Client)=>{
     const active=isBillingReliefActive(client);
     setBillingReliefMode(active&&client.billingStatus==='exempt'&&!client.billingEndsAt?'exempt_indefinite':'exempt_until');
@@ -760,8 +783,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     ['Relatório Financeiro','Análise financeira completa',['Receitas e inadimplência','Projeções de recebimento','Gráficos financeiros']],
   ];
   const reports=<><Heading icon={FileText} title="Relatórios PDF" subtitle="Gere relatórios da sua base privada"/><div className="summary-strip"><span><strong>{data.clients.length}</strong>Total de Clientes</span><span><strong>{counts.late.length}</strong>Clientes Vencidos</span><span><strong>{money(total)}</strong>Valor Total</span><span><strong>{new Date().toLocaleDateString('pt-BR',{month:'long',year:'numeric'})}</strong>Mês Atual</span></div><div className="three-grid">{reportCards.map(([title,sub,items])=><Panel key={title as string}><div className="panel-icon"><FileText/></div><h3>{title as string}</h3><p>{sub as string}</p><ul>{(items as string[]).map(i=><li key={i}>✓ {i}</li>)}</ul><Button onClick={()=>window.print()}><FileText/>Gerar PDF</Button></Panel>)}</div></>;
-  const financeAllowed=currentUser.platformAdmin||currentUser.financeAccess;
   const financialWorkspace=(section:FinanceSection|'bi')=>financeAllowed?<FinancePanel section={section} revision={financeRevision}
+    notificationTarget={view === 'finance' ? financeTarget : null} onDismissNotification={() => setFinanceTarget(null)}
     onNotice={message=>{setNotice(message);void load();}} onSubscription={clientId=>{
       const client=data.clients.find(item=>item.id===clientId);
       if(client)setSubscription({client,view:'overview'});
@@ -896,11 +919,17 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
                 if (selectView('due')) setPendingOnly(true);
                 return;
               }
+              if (destination.page === 'finance') {
+                if (!financeAllowed) { setNotice('Seu perfil não tem acesso ao lançamento financeiro vinculado.'); return; }
+                if (selectView('finance')) {
+                  setFinanceSection(destination.section);
+                  setFinanceTarget(destination.transactionId ?? null);
+                }
+                return;
+              }
               if (!selectView('clients')) return;
               const available = dataLoading ? await load() : data;
-              const client = available?.clients.find(item => item.id === destination.clientId);
-              if (client) openEditClient(client);
-              else setNotice('O cadastro vinculado a esta notificação está indisponível.');
+              openNotificationClient(destination.clientId, available?.clients ?? []);
             }}/>
             <ThemeToggle/>
             <Button variant="outline" size="lg" aria-label="Sair" onClick={onLogout}><LogOut aria-hidden="true"/><span className="logout-text">Sair</span></Button>

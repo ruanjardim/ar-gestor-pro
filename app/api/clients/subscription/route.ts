@@ -1,5 +1,6 @@
 import { authErrorResponse, ensureSameOrigin, requireUser } from '@/lib/auth';
 import { SubscriptionError } from '@/lib/subscription-planning';
+import { dispatchPaymentNotification } from '@/lib/operational-push-after';
 import {
   commitSubscription, previewSubscription, requireSubscriptionPermission, requireSubscriptionSchema,
   subscriptionDetails, subscriptionErrorResponse, validSubscriptionId,
@@ -39,9 +40,10 @@ export async function POST(request: Request) {
     const clientId = validSubscriptionId(values.clientId);
     if (values.stage !== 'preview' && values.stage !== 'commit') throw new SubscriptionError('Selecione a etapa da operação.');
     await requireSubscriptionSchema();
-    return json(values.stage === 'preview'
-      ? await previewSubscription(user, clientId, values)
-      : await commitSubscription(user, clientId, values));
+    if (values.stage === 'preview') return json(await previewSubscription(user, clientId, values));
+    const result = await commitSubscription(user, clientId, values);
+    dispatchPaymentNotification(user.organizationId);
+    return json(result);
   } catch (error) {
     const response = authErrorResponse(error) ?? subscriptionErrorResponse(error);
     if (response) return response;

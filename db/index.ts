@@ -9,6 +9,8 @@ import { applyBillingPushSchema, hasBillingPushSchema } from '../scripts/billing
 import { applyEnterpriseFinanceSchema, hasEnterpriseFinanceSchema } from '../scripts/enterprise-finance-schema.mjs';
 import { applyAppLicenseSchema, hasAppLicenseSchema } from '../scripts/app-license-schema.mjs';
 import { applyNotificationReadSchema, hasNotificationReadSchema } from '../scripts/notification-read-schema.mjs';
+import { applyFinanceDocumentSchema, hasFinanceDocumentSchema } from '../scripts/finance-document-schema.mjs';
+import { applyOperationalNotificationSchema, hasOperationalNotificationSchema } from '../scripts/operational-notification-schema.mjs';
 import * as schema from './schema';
 
 export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
@@ -27,6 +29,8 @@ const globalDatabase = globalThis as unknown as {
   arGestorEnterpriseFinanceSchema?: Promise<boolean>;
   arGestorAppLicenseSchema?: Promise<boolean>;
   arGestorNotificationReadSchema?: Promise<boolean>;
+  arGestorFinanceDocumentSchema?: Promise<boolean>;
+  arGestorOperationalNotificationSchema?: Promise<boolean>;
 };
 
 const clientDevicesSchemaSql = `
@@ -375,6 +379,50 @@ export function ensureNotificationReadSchema() {
     return ready;
   });
   return globalDatabase.arGestorNotificationReadSchema;
+}
+
+export function ensureFinanceDocumentSchema() {
+  globalDatabase.arGestorFinanceDocumentSchema ??= (async () => {
+    if (!await ensureEnterpriseFinanceSchema()) return false;
+    const pool = getPool();
+    if (await hasFinanceDocumentSchema(pool)) return true;
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 5) AS acquired', [schemaMigrationsLock]);
+      if (Number(rows[0]?.acquired) !== 1) return false;
+      await applyFinanceDocumentSchema(connection);
+      return true;
+    } finally { connection.destroy(); }
+  })().catch(() => {
+    console.error('[database] Não foi possível preparar os comprovantes digitalizados.');
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorFinanceDocumentSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorFinanceDocumentSchema;
+}
+
+export function ensureOperationalNotificationSchema() {
+  globalDatabase.arGestorOperationalNotificationSchema ??= (async () => {
+    if (!await ensureBillingPushSchema()) return false;
+    const pool = getPool();
+    if (await hasOperationalNotificationSchema(pool)) return true;
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 5) AS acquired', [schemaMigrationsLock]);
+      if (Number(rows[0]?.acquired) !== 1) return false;
+      await applyOperationalNotificationSchema(connection);
+      return true;
+    } finally { connection.destroy(); }
+  })().catch(() => {
+    console.error('[database] Não foi possível preparar a fila das notificações operacionais.');
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorOperationalNotificationSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorOperationalNotificationSchema;
 }
 
 export class ClientBillingLockTimeoutError extends Error {

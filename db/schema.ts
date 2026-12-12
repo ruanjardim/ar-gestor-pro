@@ -46,6 +46,10 @@ export const billingPushSubscriptions = mysqlTable('billing_push_subscriptions',
   authSecret: varchar('auth_secret', { length: 32 }).notNull(),
   revokedAt: varchar('revoked_at', { length: 35 }),
   lastTestAt: varchar('last_test_at', { length: 35 }),
+  registeredAt: varchar('registered_at', { length: 35 }),
+  lastContactAt: varchar('last_contact_at', { length: 35 }),
+  deviceLabel: varchar('device_label', { length: 80 }).notNull().default(''),
+  lastPushStatus: int('last_push_status'),
 }, (table) => [
   uniqueIndex('idx_billing_push_endpoint').on(table.endpointHash),
   index('idx_billing_push_sub_owner').on(table.organizationId, table.userId, table.revokedAt),
@@ -86,6 +90,42 @@ export const notificationReads = mysqlTable('notification_reads', {
   notificationKey: varchar('notification_key', { length: 100 }).notNull(),
   readAt: varchar('read_at', { length: 35 }).notNull(),
 }, (table) => [primaryKey({ columns: [table.organizationId, table.userId, table.notificationKey] })]);
+
+export const operationalNotifications = mysqlTable('operational_notifications', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  eventKey: varchar('event_key', { length: 100 }).notNull(),
+  kind: varchar('kind', { length: 16 }).notNull(),
+  tone: varchar('tone', { length: 16 }).notNull(),
+  license: boolean('is_license').notNull().default(false),
+  title: varchar('title', { length: 191 }).notNull(),
+  description: text('description').notNull(),
+  destination: varchar('destination', { length: 191 }).notNull(),
+  createdAt: varchar('created_at', { length: 35 }).notNull(),
+  expiresAt: varchar('expires_at', { length: 35 }),
+}, (table) => [
+  uniqueIndex('idx_operational_event').on(table.organizationId, table.eventKey),
+  index('idx_operational_feed').on(table.organizationId, table.createdAt, table.id),
+  index('idx_operational_expiry').on(table.expiresAt),
+]);
+
+export const operationalPushDeliveries = mysqlTable('operational_push_deliveries', {
+  id: int('id').autoincrement().primaryKey(),
+  notificationId: int('notification_id').notNull(),
+  subscriptionId: int('subscription_id').notNull(),
+  state: varchar('state', { length: 16 }).notNull().default('pending'),
+  attempts: int('attempts').notNull().default(0),
+  nextAttemptAt: varchar('next_attempt_at', { length: 35 }).notNull(),
+}, (table) => [
+  uniqueIndex('idx_operational_delivery').on(table.notificationId, table.subscriptionId),
+  index('idx_operational_push_queue').on(table.state, table.nextAttemptAt, table.id),
+]);
+
+export const operationalPaymentOutbox = mysqlTable('operational_payment_outbox', {
+  transactionId: int('transaction_id').primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  queuedAt: varchar('queued_at', { length: 35 }).notNull(),
+}, (table) => [index('idx_operational_payment_org').on(table.organizationId, table.queuedAt)]);
 
 export const categories = mysqlTable('categories', {
   id: int('id').autoincrement().primaryKey(),
@@ -364,7 +404,28 @@ export const financeReceipts = mysqlTable('finance_receipts', {
   mime: varchar('mime', { length: 64 }).notNull(),
   sha256: varchar('sha256', { length: 64 }).notNull(),
   bytes: receiptBytes('bytes').notNull(),
-}, (table) => [uniqueIndex('idx_finance_receipt_hash').on(table.organizationId, table.transactionId, table.sha256)]);
+}, (table) => [
+  uniqueIndex('idx_finance_receipt_hash').on(table.organizationId, table.transactionId, table.sha256),
+  index('idx_finance_receipt_org_sha').on(table.organizationId, table.sha256),
+]);
+
+export const financeDocumentDetails = mysqlTable('finance_document_details', {
+  receiptId: int('receipt_id').primaryKey().references(() => financeReceipts.id, { onDelete: 'cascade' }),
+  organizationId: int('organization_id').notNull(),
+  taxId: varchar('tax_id', { length: 14 }).notNull(),
+  documentNumber: varchar('document_number', { length: 40 }).notNull(),
+  accessKey: varchar('access_key', { length: 44 }).notNull(),
+  pixId: varchar('pix_id', { length: 64 }).notNull(),
+  reviewedFields: text('reviewed_fields').notNull(),
+  addedBy: int('added_by').references(() => users.id, { onDelete: 'set null' }),
+  addedAt: varchar('added_at', { length: 35 }).notNull(),
+  updatedBy: int('updated_by').references(() => users.id, { onDelete: 'set null' }),
+  updatedAt: varchar('updated_at', { length: 35 }).notNull(),
+}, (table) => [
+  index('idx_finance_document_access').on(table.organizationId, table.accessKey),
+  index('idx_finance_document_pix').on(table.organizationId, table.pixId),
+  index('idx_finance_document_number').on(table.organizationId, table.documentNumber),
+]);
 
 export const clientSubscriptions = mysqlTable('client_subscriptions', {
   clientId: int('client_id').primaryKey().references(() => clients.id, { onDelete: 'cascade' }),

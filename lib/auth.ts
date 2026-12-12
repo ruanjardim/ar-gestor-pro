@@ -172,7 +172,7 @@ export async function writeAudit(
   });
 }
 
-export function ensureSameOrigin(request: Request) {
+export function ensureSameOrigin(request: Request, format: 'application/json' | 'multipart/form-data' = 'application/json') {
   const origin = request.headers.get('origin');
   if (origin) {
     const originUrl = new URL(origin);
@@ -190,8 +190,9 @@ export function ensureSameOrigin(request: Request) {
       throw new AuthError(403, 'Origem da requisição inválida.');
     }
   }
-  if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json')) {
-    throw new AuthError(415, 'Envie os dados no formato JSON.');
+  const mediaType = (request.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
+  if (mediaType !== format) {
+    throw new AuthError(415, format === 'application/json' ? 'Envie os dados no formato JSON.' : 'Envie o comprovante pelo formulário.');
   }
 }
 

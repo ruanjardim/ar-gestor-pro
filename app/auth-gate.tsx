@@ -2,7 +2,7 @@
 
 import { type ReactNode, type SyntheticEvent, useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { billingPendingPath } from '@/lib/billing-alerts';
+import { notificationPath, parseNotificationPath } from '@/lib/system-notifications';
 import Link from 'next/link';
 import {
   Check,
@@ -21,9 +21,14 @@ import GestorApp, { clientRegistrationPath, type CurrentUser } from './gestor-ap
 
 type AuthMode = 'login' | 'app';
 
+function safeAppPath(path: string | null) {
+  if (path === clientRegistrationPath) return path;
+  const target = path ? parseNotificationPath(path) : null;
+  return target ? notificationPath(target) : null;
+}
+
 function pathAfterLogin() {
-  const next = new URLSearchParams(window.location.search).get('next');
-  return next === clientRegistrationPath || next === billingPendingPath ? next : '/dashboard';
+  return safeAppPath(new URLSearchParams(window.location.search).get('next')) ?? '/dashboard';
 }
 
 export default function AuthGate({ mode, children }: { mode: AuthMode; children?: ReactNode }) {
@@ -44,8 +49,7 @@ export default function AuthGate({ mode, children }: { mode: AuthMode; children?
         if (mode === 'login' && authenticatedUser) router.replace(pathAfterLogin());
         if (mode === 'app' && !authenticatedUser) {
           const requestedPath = window.location.pathname + window.location.search;
-          const next = window.location.pathname === clientRegistrationPath ? clientRegistrationPath
-            : requestedPath === billingPendingPath ? billingPendingPath : null;
+          const next = window.location.pathname === clientRegistrationPath ? clientRegistrationPath : safeAppPath(requestedPath);
           router.replace(next ? `/login?next=${encodeURIComponent(next)}` : '/login');
         }
       })

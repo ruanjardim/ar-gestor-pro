@@ -1,13 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeftRight, ChevronRight, Download, Landmark, Plus, RefreshCw } from 'lucide-react';
+import dynamic from 'next/dynamic';
+import { ArrowLeftRight, Camera, ChevronRight, Download, Landmark, Plus, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { OperationalTable, compareTableText } from '@/components/operational-table';
 import { AccountOptions, FinanceDialog, type FinanceEditor } from '@/components/finance/finance-dialog';
+import type { FinanceScanSeed } from '@/components/finance/finance-document-dialog';
 import { BusinessIntelligence, FinanceChart, FinanceComparisonChart } from '@/components/finance/finance-charts';
 import { AppLicenseRecovery } from '@/components/finance/app-license-recovery';
 import {
@@ -29,6 +31,8 @@ import type { FinanceScope } from '@/lib/finance-comparison';
 type Section = FinanceSection | 'bi';
 type Detail = { entry: FinanceEntry; title?: FinanceTitle };
 type ModelProps = { data: FinanceSnapshot; model: PreparedFinance; accounts: FinanceAccount[] };
+const FinanceDocumentDialog = dynamic(() => import('@/components/finance/finance-document-dialog'), { ssr: false });
+const FinanceReceiptDialog = dynamic(() => import('@/components/finance/finance-receipt-dialog'), { ssr: false });
 const sectionHeading = (section: Section) => section === 'bi' ? 'Inteligência de Negócios' : financeSections[section];
 const initialPeriod = (scope: FinanceScope, today: string) => scope === 'day' ? today : today.slice(0, scope === 'month' ? 7 : 4);
 const actionLabels: Record<string, string> = {
@@ -37,11 +41,15 @@ const actionLabels: Record<string, string> = {
   reconcile: 'Conciliação', attach: 'Comprovante anexado', reclassify: 'Reclassificação',
   adjustBalance: 'Ajuste de saldo', account: 'Cadastro de conta',
   appLicense: 'Cobrança de aplicativo', linkAppExpense: 'Vínculo com a operação de aplicativos',
+  document_schedule: 'Conta agendada por digitalização', document_postMovement: 'Movimentação registrada por digitalização',
+  document_settle: 'Baixa com comprovante digitalizado', document_link: 'Documento digitalizado vinculado',
+  document_replace: 'Arquivo do comprovante substituído', document_delete: 'Arquivo do comprovante excluído',
 };
 
-function LedgerDetail({ data, model, detail, onClose, edit, onOpen }: {
+function LedgerDetail({ data, model, detail, onClose, edit, onOpen, onScan, onReceipt }: {
   data: FinanceSnapshot; model: PreparedFinance; detail: Detail;
-  onClose: () => void; edit: (value: FinanceEditor) => void; onOpen: (entry: FinanceEntry) => void;
+  onClose: () => void; edit?: (value: FinanceEditor) => void; onOpen: (entry: FinanceEntry) => void;
+  onScan?: (value: FinanceScanSeed) => void; onReceipt?: (id: number) => void;
 }) {
   const { entry, title } = detail;
   const related = data.entries.filter(item => item.details?.obligationId === entry.id || item.details?.reversesId === entry.id);
@@ -77,7 +85,7 @@ function LedgerDetail({ data, model, detail, onClose, edit, onOpen }: {
       {title && <TitleStatus row={title}/>}
       {reversed && !title && <p className="finance-muted">Movimentação estornada. Veja o lançamento de estorno no histórico.</p>}
       <dl className="finance-detail-grid">{attributes.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-      <div className="enterprise-finance-actions">
+      {edit && <div className="enterprise-finance-actions">
         {title && title.openCents > 0 && !entry.protected && <>
           <Button onClick={() => edit({ mode: 'settle', title })}>Registrar baixa</Button>
           {title.openCents === title.cents && <>
@@ -92,11 +100,13 @@ function LedgerDetail({ data, model, detail, onClose, edit, onOpen }: {
         {isFinancialType(entry.type) && entry.source !== financeSources.adjustment && !entry.details?.obligationId && !entry.details?.reversesId
           && <Button variant="outline" onClick={() => edit({ mode: 'reclassify', entry })}>Editar classificação</Button>}
         <Button variant="outline" onClick={() => edit({ mode: 'attach', entry })}>Anexar comprovante</Button>
-      </div>
+        {onScan && <Button variant="outline" onClick={() => onScan({ mode: 'link', targetId: entry.id })}><Camera/>Digitalizar documento</Button>}
+      </div>}
       <section>
         <h3>Comprovantes</h3>
         {files.length ? <ul className="finance-history">{files.map(file => <li key={file.id}>
-          <a href={'/api/finance/enterprise?receipt=' + file.id}>{file.name}</a>
+          {onReceipt ? <Button variant="ghost" className="finance-receipt-link" onClick={() => onReceipt(file.id)}>{file.name}</Button>
+            : <a href={'/api/finance/enterprise?receipt=' + file.id}>{file.name}</a>}
         </li>)}</ul> : <p className="finance-muted">Nenhum comprovante anexado.</p>}
       </section>
       <section>
@@ -348,8 +358,9 @@ function Reports({ data, model, accounts, bounds, isDre }: ModelProps & { bounds
   </>;
 }
 
-export default function FinancePanel({ section, revision, onNotice, onSubscription }: {
+export default function FinancePanel({ section, revision, onNotice, onSubscription, notificationTarget, onDismissNotification }: {
   section: Section; revision: number; onNotice: (message: string) => void; onSubscription: (clientId: number) => void;
+  notificationTarget?: number | null; onDismissNotification?: () => void;
 }) {
   const [data, setData] = useState<FinanceSnapshot | null>(null);
   const [error, setError] = useState('');
@@ -358,6 +369,9 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
   const [period, setPeriod] = useState(() => initialPeriod('month', saoPauloDateKey()));
   const [detail, setDetail] = useState<Detail | null>(null);
   const [editor, setEditor] = useState<FinanceEditor | null>(null);
+  const [scan, setScan] = useState<FinanceScanSeed | null>(null);
+  const [scanInspect, setScanInspect] = useState<Detail | null>(null);
+  const [receipt, setReceipt] = useState<number | null>(null);
   const currentLoad = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     currentLoad.current?.abort();
@@ -382,7 +396,7 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
   const today = data?.today ?? saoPauloDateKey();
   const bounds = financePeriod(scope, period, today);
   const accounts = [generalAccount, ...(data?.accounts ?? [])];
-  const edit = (value: FinanceEditor) => { setDetail(null); setEditor(value); };
+  const edit = (value: FinanceEditor) => { setDetail(null); onDismissNotification?.(); setEditor(value); };
   const openTitle = (title: FinanceTitle) => {
     if (title.subscription && title.clientId) onSubscription(title.clientId);
     else if (title.entry) setDetail({ entry: title.entry, title });
@@ -391,6 +405,9 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
   const catalog = section === 'suppliers' || section === 'categories' || section === 'centers' ? catalogKinds[section] : null;
   const hasPeriod = ['overview', 'movements', 'cash', 'reconciliation', 'dre', 'reports'].includes(section);
   const shared = data && model ? { data, model, accounts } : null;
+  const linked = notificationTarget ? data?.entries.find(item => item.id === notificationTarget) : undefined;
+  const activeDetail = detail ?? (linked ? { entry: linked, title: model?.titles.find(item => item.entry?.id === linked.id && !item.receipt) } : null);
+  const closeDetail = () => { setDetail(null); onDismissNotification?.(); };
   return <div className="enterprise-finance">
     <header className="enterprise-finance-heading">
       <div><h1>{sectionHeading(section)}</h1>{data && <p>{data.organizationName}</p>}</div>
@@ -401,6 +418,10 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
           {(section === 'receivable' || section === 'payable') && <Button onClick={() => edit({ mode: 'schedule', type: section === 'payable' ? 'expense' : 'income' })}>
             <Plus/>{section === 'payable' ? 'Nova obrigação' : 'Novo recebível'}
           </Button>}
+          {['overview', 'movements', 'payable', 'receivable'].includes(section) && <Button variant="outline" onClick={() =>
+            setScan(section === 'payable' || section === 'receivable' ? {
+              mode: 'schedule', fields: { direction: section === 'payable' ? 'expense' : 'income' },
+            } : {})}><Camera/>Digitalizar documento</Button>}
           {section === 'accounts' && <>
             {data.accounts.length > 0 && <Button variant="outline" onClick={() => edit({ mode: 'transfer' })}><ArrowLeftRight/>Transferir</Button>}
             <Button onClick={() => edit({ mode: 'account' })}><Landmark/>Nova conta</Button>
@@ -411,6 +432,7 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
       </div>
     </header>
     {error && <p className="finance-error" role="alert">{error}</p>}
+    {notificationTarget && !linked && data && !loading && <output className="finance-muted">O lançamento vinculado a esta notificação está indisponível.</output>}
     {loading && !shared && <output>Carregando dados financeiros…</output>}
     {shared && hasPeriod && <div className="enterprise-finance-filters">
       <FinanceField label="Agrupar período por"><select value={scope} onChange={event => {
@@ -435,8 +457,23 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
       {catalog && <Catalog key={catalog} {...shared} kind={catalog} edit={edit}/>}
       {(section === 'dre' || section === 'reports') && <Reports key={section} {...shared} bounds={bounds} isDre={section === 'dre'}/>}
       {section === 'bi' && <BusinessIntelligence data={shared.data} model={shared.model}/>}
-      {detail && <LedgerDetail {...shared} detail={detail} edit={edit} onClose={() => setDetail(null)} onOpen={entry => setDetail({ entry })}/>}
-      {editor && <FinanceDialog model={editor} data={shared.data} onClose={() => setEditor(null)} onSaved={() => {
+      {activeDetail && !scan && !receipt && <LedgerDetail {...shared} detail={activeDetail} edit={edit} onScan={setScan}
+        onClose={closeDetail} onOpen={entry => setDetail({ entry })} onReceipt={setReceipt}/>}
+      {scanInspect && <LedgerDetail {...shared} detail={scanInspect} onClose={() => setScanInspect(null)} onOpen={entry => setScanInspect({ entry })}/>}
+      {receipt && !scan && <FinanceReceiptDialog id={receipt} onClose={() => setReceipt(null)}
+        onReplace={file => setScan({ mode: 'link', targetId: file.transactionId, replace: file })}
+        onDeleted={() => { setReceipt(null); onNotice('Comprovante excluído.'); void load(); }}/>}
+      {scan && <FinanceDocumentDialog seed={scan} data={shared.data} titles={shared.model.titles} open={!scanInspect} onClose={() => setScan(null)} onInspect={id => {
+        const entry = shared.data.entries.find(item => item.id === id);
+        if (entry) setScanInspect({ entry, title: shared.model.titles.find(item => item.entry?.id === id) });
+      }} onSaved={() => {
+        setScan(null);
+        setEditor(null);
+        if (scan.mode !== 'link') setDetail(null);
+        onNotice(scan.replace ? 'Comprovante atualizado.' : 'Documento registrado no Financeiro.');
+        void load();
+      }}/>}
+      {editor && <FinanceDialog model={editor} data={shared.data} open={!scan} onScan={setScan} onClose={() => setEditor(null)} onSaved={() => {
         setEditor(null);
         onNotice('Operação financeira registrada.');
         void load();

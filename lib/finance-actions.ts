@@ -14,6 +14,7 @@ import {
   maxReceiptBytes, readCents, type FinanceDetail,
 } from '@/lib/enterprise-finance';
 import { loadFinanceLedger, type FinanceTx } from '@/lib/finance-ledger';
+import { isOperationalPayment, queueOperationalPayment } from '@/lib/operational-payment-outbox';
 
 type Form = Record<string, unknown>;
 type LedgerInput = Omit<typeof financialTransactions.$inferInsert, 'organizationId' | 'createdBy' | 'createdAt'>;
@@ -100,6 +101,7 @@ async function append(ctx: Context, values: LedgerInput, details: Partial<Financ
   await ctx.tx.insert(financeEntryDetails).values({
     ...details, transactionId: created.id, organizationId, operationId: ctx.operationId,
   });
+  if (isOperationalPayment(values)) await queueOperationalPayment(ctx.tx, organizationId, created.id, ctx.at);
   return created.id;
 }
 
@@ -144,7 +146,7 @@ function verifyAllocation(history: Allocation[], allocation: Allocation, titleCe
   }
 }
 
-async function record(ctx: Context, body: Form, action: string, appLicense = false) {
+async function record(ctx: Context, body: Form, action: string, appLicense = false, trackTarget = appLicense) {
   const type = str(body.type);
   const planned = action !== 'postMovement';
   if (!isFinancialType(type) || (planned && !['income', 'expense', 'cost', 'investment'].includes(type))) {
@@ -201,7 +203,25 @@ async function record(ctx: Context, body: Form, action: string, appLicense = fal
       source: appLicense ? financeSources.appLicense : planned ? financeSources.obligation : financeSources.movement,
     }, { ...fields, accountId, issueDate: item.issueDate, competenceDate: item.competenceDate });
   }
-  return appLicense ? titleId : null;
+  return trackTarget ? titleId : null;
+}
+
+export async function applyDocumentLedgerAction(ctx: Context, body: Form, mode: string) {
+  switch (mode) {
+    case 'schedule':
+    case 'postMovement':
+      return (await record(ctx, body, mode, false, true))!;
+    case 'settle':
+      return (await settleOrCancel(ctx, body, false))!;
+    case 'link':
+      return (await entry(ctx, body.id)).row.id;
+    default:
+      throw new FinanceError('Selecione como usar o comprovante.');
+  }
+}
+
+export function createDocumentSupplier(ctx: Context, name: string, taxId: string) {
+  return manageClassification(ctx, { kind: 'supplier', name, reference: taxId });
 }
 
 async function settleOrCancel(ctx: Context, body: Form, cancel: boolean) {

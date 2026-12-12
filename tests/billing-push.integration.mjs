@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { createECDH, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
+import { createECDH, createHash, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile, readdir } from 'node:fs/promises';
 import { createServer, request as proxyRequest } from 'node:http';
@@ -20,6 +20,93 @@ const fixture = new URL('./fixtures/billing-web-push.mjs', import.meta.url);
 const notificationRoute = '/api/billing-notifications';
 const systemNotificationRoute = '/api/notifications';
 const jobRoute = '/api/automation/billing-push';
+const documentRoute = '/api/finance/documents';
+const documentKey = '35261212345678000190550010000000421000000001';
+const invoiceXml = Buffer.from('<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe Id="NFe' + documentKey + '">' +
+  '<ide><nNF>42</nNF><mod>55</mod><natOp>Materiais QA</natOp><dEmi>2026-12-10</dEmi></ide>' +
+  '<emit><CNPJ>12345678000190</CNPJ><xNome>Loja QA</xNome></emit><total><ICMSTot><vNF>130.00</vNF></ICMSTot></total></infNFe></NFe>');
+
+function samplePdf(lines, jpeg) {
+  const stream = jpeg ? 'q 400 0 0 270 18 90 cm /Im0 Do Q'
+    : 'BT /F1 16 Tf 30 600 Td 26 TL ' + lines.map(line => '(' + line + ') Tj T*').join(' ') + ' ET';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 480 660] /Contents 4 0 R /Resources ' +
+      (jpeg ? '<< /XObject << /Im0 5 0 R >> >> >>' : '<< /Font << /F1 5 0 R >> >> >>'),
+    '<< /Length ' + stream.length + ' >>\nstream\n' + stream + '\nendstream',
+    jpeg ? Buffer.concat([Buffer.from('<< /Type /XObject /Subtype /Image /Width 1000 /Height 675 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' +
+      jpeg.length + ' >>\nstream\n'), jpeg, Buffer.from('\nendstream')]) : '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  const chunks = [Buffer.from('%PDF-1.7\n')];
+  const offsets = [0];
+  let length = chunks[0].length;
+  for (const [position, object] of objects.entries()) {
+    offsets.push(length);
+    const chunk = Buffer.concat([Buffer.from((position + 1) + ' 0 obj\n'), Buffer.from(object), Buffer.from('\nendobj\n')]);
+    chunks.push(chunk);
+    length += chunk.length;
+  }
+  chunks.push(Buffer.from('xref\n0 6\n0000000000 65535 f \n' + offsets.slice(1).map(offset => String(offset).padStart(10, '0') + ' 00000 n \n').join('') +
+    'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + length + '\n%%EOF\n'));
+  return Buffer.concat(chunks);
+}
+
+async function checkDocumentReading(page, { images = true } = {}) {
+  await page.getByRole('button', { name: 'Digitalizar documento', exact: true }).click();
+  const scan = page.getByRole('dialog', { name: 'Digitalizar documento', exact: true });
+  await scan.getByRole('button', { name: 'Tirar foto', exact: true }).waitFor();
+  assert.equal(await scan.locator('input[capture]').getAttribute('capture'), 'environment');
+  const pdf = samplePdf(['NOTA FISCAL DE TESTE', 'Fornecedor: Loja QA', 'Valor total: R$ 130,00', 'Vencimento: 25/12/2026', 'Emissao: 10/12/2026']);
+  const upload = async (name, mimeType, buffer) => {
+    await scan.locator('input[type=file]').first().setInputFiles({ name, mimeType, buffer });
+    await scan.getByText(name, { exact: true }).waitFor();
+    await scan.getByLabel('Valor total (R$)', { exact: true }).waitFor({ timeout: 55_000 });
+  };
+  await upload('nota.pdf', 'application/pdf', pdf);
+  assert.equal(await scan.getByLabel('Valor total (R$)', { exact: true }).inputValue(), '130,00', await scan.innerText());
+  assert.equal(await scan.getByLabel('Vencimento', { exact: true }).inputValue(), '2026-12-25');
+  await upload('nota.xml', 'application/xml', invoiceXml);
+  assert.equal(await scan.getByLabel('Chave de acesso da nota fiscal', { exact: true }).inputValue(), documentKey);
+  assert.equal(await scan.getByLabel('Fornecedor ou beneficiário', { exact: true }).inputValue(), 'Loja QA');
+  if (images) {
+    const jpeg = Buffer.from(await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1000;
+      canvas.height = 675;
+      const g = canvas.getContext('2d');
+      g.fillStyle = 'white'; g.fillRect(0, 0, 1000, 675);
+      g.fillStyle = '#202020'; g.font = '44px Arial';
+      ['COMPROVANTE PIX', 'Beneficiário: Loja QA', 'Valor: R$ 97,50', 'Data da transação: 10/12/2026', 'Descrição: Teste de OCR']
+        .forEach((line, index) => g.fillText(line, 50, 80 + index * 85));
+      return canvas.toDataURL('image/jpeg', .95).split(',')[1];
+    }), 'base64');
+    await upload('pix.jpg', 'image/jpeg', jpeg);
+    assert.equal(await scan.getByLabel('Valor total (R$)', { exact: true }).inputValue(), '97,50', await scan.innerText());
+    assert.equal(await scan.getByLabel('Tipo de documento', { exact: true }).inputValue(), 'pix');
+    await upload('digitalizado.pdf', 'application/pdf', samplePdf([], jpeg));
+    assert.equal(await scan.getByLabel('Valor total (R$)', { exact: true }).inputValue(), '97,50', await scan.innerText());
+    await upload('sem-leitura.png', 'image/png', Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=', 'base64'));
+    assert.equal(await scan.getByLabel('Valor total (R$)', { exact: true }).inputValue(), '');
+  }
+  assert.ok(await scan.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+  await capturePage(page);
+  if (images) {
+    await upload('nota-anexo.pdf', 'application/pdf', pdf);
+    await scan.getByLabel('Como usar este documento').selectOption('link');
+    const options = scan.getByLabel('Lançamento de destino');
+    const title = await options.getByRole('option', { name: /Imposto QA/ }).getAttribute('value');
+    await options.selectOption(title);
+    const [saved] = await Promise.all([
+      page.waitForResponse(value => new URL(value.url()).pathname === documentRoute && value.request().method() === 'PUT'),
+      scan.getByRole('button', { name: 'Confirmar vínculo', exact: true }).click(),
+    ]);
+    assert.equal(saved.status(), 200, await saved.text());
+  } else {
+    await scan.getByRole('button', { name: 'Cancelar', exact: true }).click();
+  }
+  await scan.waitFor({ state: 'hidden' });
+}
 
 function subscription(name) {
   const key = createECDH('prime256v1');
@@ -90,7 +177,7 @@ async function checkNotificationLayout(page, engine, widths) {
     if (theme === 'dark') await page.getByRole('button', { name: 'Ativar tema escuro' }).click();
     await bell.click();
     await panel.waitFor({ timeout: 10_000 });
-    const billingEntry = panel.locator('.notification-entry').filter({ hasText: '1 cliente vencido' });
+    const billingEntry = panel.locator('.notification-entry').filter({ hasText: pendingClientName }).first();
     try { await billingEntry.waitFor({ timeout: 10_000 }); }
     catch (error) {
       await capturePage(page, `central-${engine}-diagnostico.png`);
@@ -98,7 +185,7 @@ async function checkNotificationLayout(page, engine, widths) {
     }
     assert.equal(await panel.getByText('Receber alertas diários', { exact: true }).count(), 0);
     assert.ok(await panel.getByRole('button', { name: 'Marcar todas como lidas' }).isHidden());
-    assert.equal(await panel.getByRole('listitem').count(), 3);
+    assert.ok(await panel.getByRole('listitem').count() >= 6);
     for (const width of widths) {
       await page.setViewportSize({ width, height });
       // A posição do Popover é recalculada ao atualizar o viewport emulado.
@@ -129,61 +216,47 @@ async function checkNotificationLayout(page, engine, widths) {
   await panel.waitFor({ state: 'hidden' });
   const preferences = page.locator('main');
   await preferences.getByRole('heading', { name: 'Notificações', exact: true }).waitFor();
-  await preferences.getByLabel('Horário de recebimento').waitFor();
-  assert.ok(await preferences.getByLabel('Receber alertas diários').isChecked());
-  assert.ok(await preferences.getByText('Fuso horário', { exact: true }).isVisible());
-  assert.ok(await preferences.getByText('(America/Sao_Paulo)', { exact: true }).isVisible());
-  assert.ok(await preferences.getByRole('heading', { name: 'Notificações neste aparelho' }).isVisible());
+  await preferences.getByText('Service Worker', { exact: true }).waitFor();
+  assert.ok(await preferences.getByRole('heading', { name: 'Este aparelho' }).isVisible());
+  assert.ok(await preferences.getByText(/08h00, horário de Brasília/).isVisible());
+  assert.equal(await preferences.getByLabel('Receber alertas diários').count(), 0);
   if (!desktop) await page.setViewportSize({ width: 320, height: 844 });
-  await capturePage(page, `preferencias-notificacoes-${engine}.png`);
-  if (desktop) {
-    assert.equal(await preferences.getByLabel('Horário de recebimento').inputValue(), '00:00');
-    await preferences.getByLabel('Horário de recebimento').fill('09:45');
-    await preferences.getByRole('button', { name: 'Salvar preferências' }).click();
-    await preferences.getByText('Preferências de notificação salvas.', { exact: true }).waitFor();
-  }
+  await capturePage(page, 'preferencias-notificacoes-' + engine + '.png');
   await page.getByRole('navigation', { name: 'Caminho da página' }).getByRole('button', { name: 'Perfil', exact: true }).click();
   await preferences.getByRole('heading', { name: 'Preferências', exact: true }).waitFor();
   await preferences.getByRole('button', { name: 'Notificações', exact: true }).click();
-  assert.equal(await preferences.getByLabel('Horário de recebimento').inputValue(), '09:45');
+  await preferences.getByText('Dispositivos registrados', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Ativar tema claro' }).click();
 }
 
 async function checkNotificationActions(page) {
   const bell = notificationBell(page);
   const panel = notificationPanel(page);
-  await bell.getByText('3', { exact: true }).waitFor();
   await bell.click();
-  const license = panel.getByRole('listitem').filter({ hasText: 'App QA 1' });
-  await license.getByRole('button', { name: /^Marcar como lida/ }).click();
-  await panel.locator('.notification-row[data-unread="false"]').filter({ hasText: 'App QA 1' }).waitFor();
-  await bell.getByText('2', { exact: true }).waitFor();
+  const account = panel.getByRole('listitem').filter({ hasText: 'Imposto QA' });
+  await account.getByRole('button', { name: /^Marcar como lida/ }).click();
+  await panel.locator('.notification-row[data-unread="false"]').filter({ hasText: 'Imposto QA' }).waitFor();
   await panel.getByRole('button', { name: 'Opções de notificações' }).click();
-  await panel.getByRole('button', { name: 'Não lidas', exact: true }).click();
-  await license.waitFor({ state: 'hidden' });
-  assert.equal(await panel.locator('.notification-row[data-unread="false"]').count(), 0);
-  await panel.getByRole('button', { name: 'Todas', exact: true }).click();
-  await license.getByRole('button', { name: /Licença de aplicativo a vencer/ }).click();
-  const client = page.getByRole('dialog', { name: 'Editar Cliente' });
-  assert.equal(await client.getByLabel('Nome completo').inputValue(), pendingClientName);
-  await client.getByRole('button', { name: 'Close', exact: true }).click();
-  await client.waitFor({ state: 'hidden' });
+  const filter = panel.getByLabel('Filtrar notificações');
+  await filter.selectOption('unread');
+  await account.waitFor({ state: 'hidden' });
+  await filter.selectOption('payable');
+  await account.locator('.notification-entry').click();
+  const record = page.getByRole('dialog', { name: 'Imposto QA', exact: true });
+  await record.waitFor();
+  await record.getByRole('button', { name: 'Close', exact: true }).click();
+  await record.waitFor({ state: 'hidden' });
 
   await bell.click();
-  await panel.locator('.notification-entry').filter({ hasText: '1 cliente vencido' }).click();
-  await page.getByRole('heading', { name: 'Cobranças pendentes' }).waitFor();
-  await panel.waitFor({ state: 'hidden' });
-  await bell.getByText('1', { exact: true }).waitFor();
-  await bell.click();
   await panel.getByRole('button', { name: 'Opções de notificações' }).click();
-  await panel.getByRole('button', { name: 'Não lidas', exact: true }).click();
+  await panel.getByLabel('Filtrar notificações').selectOption('unread');
   await panel.getByRole('button', { name: 'Marcar todas como lidas' }).click();
   await panel.getByText('Nenhuma notificação não lida', { exact: true }).waitFor();
   assert.equal(await bell.locator('span').count(), 0);
   await page.reload();
   await bell.click();
   await panel.getByRole('listitem').first().waitFor();
-  assert.equal(await panel.locator('.notification-row[data-unread="false"]').count(), 3);
+  assert.ok(await panel.locator('.notification-row[data-unread="false"]').count() >= 6);
 }
 
 async function checkNotificationDevicePreferences(page) {
@@ -191,7 +264,7 @@ async function checkNotificationDevicePreferences(page) {
   await page.evaluate(testDevice => {
     let permission = 'default';
     let current = null;
-    const registration = { pushManager: {
+    const registration = { active: {}, update: async () => undefined, pushManager: {
       getSubscription: async () => current,
       subscribe: async ({ applicationServerKey }) => {
         current = {
@@ -216,15 +289,14 @@ async function checkNotificationDevicePreferences(page) {
   }, subscription('browser-preferences'));
   await notificationPanel(page).getByRole('button', { name: 'Preferências de notificações' }).click();
   const preferences = page.locator('main');
-  await preferences.getByText('Permissão ainda não concedida', { exact: true }).waitFor();
+  await preferences.getByText('Aguardando autorização', { exact: true }).waitFor();
   await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).click();
-  await preferences.getByText('Permissão concedida · Inscrição ativa', { exact: true }).waitFor();
-  await preferences.getByRole('button', { name: 'Testar notificação' }).click();
-  await preferences.getByText('O teste foi encaminhado ao dispositivo.', { exact: true }).waitFor();
-  await preferences.getByRole('button', { name: 'Remover deste aparelho' }).click();
-  await preferences.getByText('Inscrição removida deste aparelho.', { exact: true }).waitFor();
+  await preferences.getByText(/Ativa · dispositivo/).waitFor();
+  await preferences.getByRole('button', { name: 'Enviar notificação de teste' }).click();
+  await preferences.getByText(/O serviço Web Push aceitou o teste/).waitFor();
+  await preferences.getByRole('listitem').filter({ hasText: '· Atual' }).getByRole('button', { name: 'Remover', exact: true }).click();
+  await preferences.getByText('Inscrição removida.', { exact: true }).waitFor();
   await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).waitFor();
-  assert.equal(await preferences.getByLabel('Horário de recebimento').inputValue(), '09:45');
 }
 
 async function checkPendingWhatsApp(page) {
@@ -301,6 +373,7 @@ async function checkEnterpriseDesktop(chromium, executablePath, origin, password
     await page.getByRole('button', { name: 'Financeiro', exact: true }).click();
     await page.getByRole('heading', { name: 'Movimentação realizada por período' }).waitFor();
     await page.getByRole('heading', { name: 'Aplicativos e licenças', exact: true }).waitFor();
+    await checkDocumentReading(page);
     await page.getByText(/Aumento.*25%/).waitFor();
     await capturePage(page, 'financeiro-light.png');
     await page.getByRole('button', { name: /Saldo disponível/ }).press('Enter');
@@ -359,6 +432,7 @@ async function checkEnterpriseDesktop(chromium, executablePath, origin, password
     await page.getByRole('button', { name: 'Financeiro', exact: true }).click();
     await page.getByRole('heading', { name: 'Movimentação realizada por período' }).waitFor();
     await capturePage(page, 'financeiro-mobile.png');
+    await checkDocumentReading(page, { images: false });
     await page.getByRole('button', { name: 'Abrir navegação' }).click();
     if ((await financeMenu.getAttribute('aria-expanded')) !== 'true') await financeMenu.click();
     await page.getByRole('button', { name: 'Contas a pagar', exact: true }).click();
@@ -383,7 +457,7 @@ async function checkDashboard(apiOrigin, cookie, password) {
   const executablePath = process.env.AR_GESTOR_PUSH_CHROME;
   if (!modules || !executablePath) return;
   const require = createRequire(import.meta.url);
-  const { chromium, webkit, devices } = require(join(modules, 'playwright'));
+  const { chromium, webkit, devices } = require(join(modules, 'playwright-core'));
   const { proxy, origin } = await serveBrowserOverHttps(apiOrigin);
   const session = { name: 'ar_session', value: cookie.slice('ar_session='.length), url: origin, httpOnly: true, secure: true };
   let context;
@@ -416,6 +490,9 @@ async function checkDashboard(apiOrigin, cookie, password) {
         applePage.setDefaultTimeout(12_000);
         await applePage.goto(origin + '/dashboard');
         await checkNotificationLayout(applePage, 'webkit', [320, 375, 390, 430]);
+        await applePage.goto(origin + '/dashboard?financeiro=payable');
+        await applePage.getByRole('heading', { name: 'Contas a pagar', exact: true }).waitFor();
+        await checkDocumentReading(applePage, { images: false });
       } finally { await iphone.close(); }
     }
     await checkNotificationActions(page);
@@ -443,7 +520,7 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     let size = 0;
     request.on('data', chunk => { size += chunk.length; });
     request.on('end', () => {
-      received.push({ path: request.url, size, vapid: request.headers.authorization?.startsWith('vapid ') });
+      received.push({ path: request.url, size, vapid: request.headers.authorization?.startsWith('vapid '), topic: request.headers.topic ?? '' });
       response.writeHead(request.url.endsWith('-expired') ? 410 : 201).end();
     });
   });
@@ -478,11 +555,12 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
         if (statement.trim()) await conn.query(statement);
       }
     }
+    const today = saoPauloDateKey();
     const env = { ...process.env, DATABASE_URL: url.href, CREDENTIALS_KEY: randomBytes(32).toString('hex'), WEB_PUSH_VAPID_PRIVATE_KEY: '',
-      AUTOMATION_SECRET: secret, AR_GESTOR_PUSH_CAPTURE_PORT: String(mockPush.address().port), NEXT_TELEMETRY_DISABLED: '1' };
+      AUTOMATION_SECRET: secret, AR_GESTOR_PUSH_CAPTURE_PORT: String(mockPush.address().port), NEXT_TELEMETRY_DISABLED: '1',
+      AR_GESTOR_PUSH_QA_TIME: today + 'T09:00:00-03:00' };
     const migrate = spawnSync(process.execPath, ['scripts/run-migrations.mjs'], { cwd: repo, env, encoding: 'utf8', windowsHide: true });
     assert.equal(migrate.status, 0, migrate.stderr);
-    const today = saoPauloDateKey();
     const stamp = new Date().toISOString();
     const password = randomBytes(20).toString('hex');
     const salt = randomBytes(16);
@@ -494,7 +572,7 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     }
     await conn.execute("INSERT INTO users (id,organization_id,name,email,password_hash,role,created_at) VALUES (14,11,'QA 14','push-14@example.test',?,'member',?)",
       [hash, stamp]);
-    await conn.execute('UPDATE users SET finance_access=1 WHERE id=11');
+    await conn.execute('UPDATE users SET finance_access=1 WHERE id IN (11,12)');
     for (const [date, amount] of [[today, 125], [addMonthsToDateKey(today, -1, 1), 100]]) {
       await conn.execute(
         "INSERT INTO financial_transactions (organization_id,created_by,type,category,description,amount,transaction_date,status,created_at) VALUES (11,11,'income','QA','Receita de teste',?,?,'realized',?)",
@@ -513,6 +591,17 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
         SELECT organization_id,client_id,id,app,?,?,? FROM client_devices WHERE client_id=101 AND sort_order=?`,
       [addMonthsToDateKey(today, -12), addDaysToDateKey(today, offset), new Date(Date.now() - 2 * 86_400_000).toISOString(), order]);
     }
+    const [licenseTitle] = await conn.execute(
+      "INSERT INTO financial_transactions (organization_id,client_id,created_by,type,category,description,amount,transaction_date,status,source,created_at) " +
+      "VALUES (11,101,11,'income','Receita de Aplicativos e Licenças','Licença QA',50,?,'planned','finance_app_license',?)",
+      [addDaysToDateKey(today, 3), stamp],
+    );
+    await conn.execute("UPDATE device_app_licenses SET title_id=? WHERE organization_id=11 AND app='App QA 1'", [licenseTitle.insertId]);
+    await conn.execute(
+      "INSERT INTO financial_transactions (organization_id,created_by,type,category,description,amount,transaction_date,status,source,created_at) " +
+      "VALUES (11,11,'expense','Impostos','Imposto QA',75.50,?,'planned','finance_obligation',?)",
+      [addDaysToDateKey(today, 5), stamp],
+    );
     await conn.execute(`INSERT INTO subscription_events
       (organization_id,client_id,action,reason,starts_on,ends_before,coverage_kind,request_id,request_hash,before_state,after_state,created_at)
       VALUES (11,104,'advance','Cobertura de teste',?,?,'paid',?,'qa','{}','{}',?)`,
@@ -541,81 +630,82 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     assert.equal((await read()).status, 401);
     assert.equal((await request(systemNotificationRoute)).status, 401);
     assert.equal((await request(jobRoute, { body: {} })).status, 401);
-    assert.deepEqual((await read(owner)).body.preferences, { enabled: false, sendAt: '08:00', late: true, today: true, tomorrow: true });
     const device = subscription('active');
     const expired = subscription('expired');
-    assert.equal((await action(owner, { action: 'subscribe', subscription: device })).status, 200);
-    assert.equal((await action(owner, { action: 'subscribe', subscription: expired })).status, 200);
-    assert.equal((await action(empty, { action: 'subscribe', subscription: subscription('without-bills') })).status, 200);
-    assert.equal((await action(empty, { action: 'preferences', preferences: { enabled: true, sendAt: '00:00', late: true, today: true, tomorrow: true } })).status, 200);
+    for (const [cookie, endpoint] of [[owner, device], [owner, expired], [teammate, subscription('member')], [empty, subscription('without-bills')]]) {
+      assert.equal((await action(cookie, { action: 'subscribe', subscription: endpoint })).status, 200);
+    }
+    assert.equal((await action(owner, { action: 'preferences', preferences: { enabled: false } })).status, 409);
     assert.equal((await action(other, { action: 'subscribe', subscription: device })).status, 409);
     assert.equal((await action(other, { action: 'test', endpoint: device.endpoint })).status, 409);
-    assert.equal((await action(owner, { action: 'test', endpoint: device.endpoint })).status, 200);
+    assert.equal((await action(owner, { action: 'test', endpoint: device.endpoint })).body.accepted, true);
     assert.equal((await action(owner, { action: 'test', endpoint: device.endpoint })).status, 429);
-    const save = await action(owner, { action: 'preferences', preferences: { enabled: true, sendAt: '00:00', late: true, today: true, tomorrow: true } });
-    assert.equal(save.status, 200);
+
     const runs = await Promise.all([1, 2].map(() => request(jobRoute, { body: {}, cron: true })));
     assert.ok(runs.every(result => result.status === 200), JSON.stringify(runs.map(result => result.body)) + logs);
-    assert.equal(runs.reduce((sum, run) => sum + (run.body.created ?? 0), 0), 1);
-    assert.equal(runs.reduce((sum, run) => sum + (run.body.sent ?? 0), 0), 1);
-    assert.equal((await request(jobRoute, { body: {}, cron: true })).body.created, 0);
-    assert.equal(received.length, 3);
-    assert.ok(received.every(push => push.vapid && push.size > 15));
-    assert.equal((await action(owner, { action: 'device', endpoint: expired.endpoint })).body.registered, false);
-
-    const inbox = (await read(owner)).body;
-    assert.equal(inbox.unread, 1);
-    assert.equal(inbox.notifications.length, 1);
-    const [notification] = inbox.notifications;
-    assert.deepEqual([notification.late, notification.today, notification.tomorrow, notification.overdueCents], [1, 1, 1, 4990]);
-    assert.equal(JSON.stringify(notification).includes('Cliente QA'), false);
-    assert.equal(JSON.stringify(notification).includes(pendingClientName), false);
-    assert.equal((await read(other)).body.unread, 0);
-    assert.equal((await read(empty)).body.notifications.length, 0);
-    const feed = (await request(systemNotificationRoute, { cookie: owner })).body;
-    assert.equal(feed.unread, 3);
-    assert.deepEqual(feed.items.map(item => item.kind), ['billing', 'license', 'license']);
-    assert.deepEqual(feed.items.map(item => item.createdAt), feed.items.map(item => item.createdAt).sort().reverse());
-    const settings = (await request(notificationRoute + '?view=preferences', { cookie: owner })).body;
-    assert.deepEqual(settings.preferences, inbox.preferences);
-    assert.equal(Object.hasOwn(settings, 'notifications'), false);
-    const licenseKey = feed.items.find(item => item.kind === 'license').key;
-    const markLicense = { action: 'read', key: licenseKey };
-    const [isolated, sharedCompany] = await Promise.all([
-      request(systemNotificationRoute, { cookie: other }), request(systemNotificationRoute, { cookie: teammate }),
-    ]);
-    assert.equal(isolated.body.items.length, 0);
-    assert.equal(sharedCompany.body.unread, 2);
-    assert.equal((await request(systemNotificationRoute, { cookie: other, body: markLicense })).status, 200);
-    assert.equal((await request(systemNotificationRoute, { cookie: teammate, body: markLicense })).status, 200);
-    const [receipt] = await conn.query('SELECT organization_id, user_id FROM notification_reads WHERE notification_key=?', [licenseKey]);
-    assert.deepEqual(receipt.map(row => [row.organization_id, row.user_id]), [[11, 14]]);
-    assert.equal((await request(systemNotificationRoute + '?view=unread', { cookie: teammate })).body.unread, 1);
-    assert.equal((await request(systemNotificationRoute + '?view=count', { cookie: owner })).body.unread, 3);
-    await action(other, { action: 'read', id: notification.id });
-    assert.equal((await read(owner)).body.unread, 1);
-    if (await checkDashboard(origin, owner, password)) {
-      assert.equal((await request(systemNotificationRoute + '?view=count', { cookie: owner })).body.unread, 0);
+    assert.equal(runs.reduce((sum, run) => sum + (run.body.created ?? 0), 0), 9, JSON.stringify(runs.map(run => run.body)) + logs);
+    assert.equal(runs.reduce((sum, run) => sum + (run.body.accepted ?? 0), 0), 10);
+    let afterJob;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      afterJob = await request(jobRoute, { body: {}, cron: true });
+      if (afterJob.body.skipped !== 'running') break;
+      await delay(100);
     }
+    assert.equal(afterJob.body.created, 0, JSON.stringify(afterJob.body));
+    assert.ok(received.every(push => push.vapid && push.size > 15));
+    for (const deviceName of ['active', 'member']) {
+      const topics = received.filter(push => push.path.endsWith('-' + deviceName) && push.topic.startsWith('billing-6')).map(push => push.topic);
+      assert.equal(topics.length, 5);
+      assert.equal(new Set(topics).size, 5);
+    }
+    assert.equal((await action(owner, { action: 'device', endpoint: expired.endpoint })).body.registered, false);
+    const diagnostics = await request(notificationRoute + '?view=devices', { cookie: owner });
+    assert.equal(diagnostics.body.devices.length, 1);
+    assert.ok(diagnostics.body.devices[0].lastContactAt);
+    assert.doesNotMatch(JSON.stringify(diagnostics.body.devices), /endpoint|authSecret/);
+
+    const readFeed = (cookie, query = '') => request(systemNotificationRoute + '?v=2' + (query ? '&' + query.slice(1) : ''), { cookie });
+    const [feed, isolated, sharedCompany] = await Promise.all([readFeed(owner), readFeed(other), readFeed(teammate)]);
+    assert.equal(feed.body.unread, 6);
+    assert.equal(isolated.body.unread, 2);
+    assert.equal(sharedCompany.body.unread, 6);
+    assert.equal(feed.body.items.filter(item => item.kind === 'summary').length, 1);
+    assert.ok(feed.body.items.some(item => item.title === 'Conta a pagar · Vence em 5 dias' && item.description.includes('Imposto QA')));
+    assert.ok(feed.body.items.some(item => item.description.includes(pendingClientName)));
+    assert.doesNotMatch(JSON.stringify(feed.body), /Cliente QA 104|App QA 2|AA:00:00/);
+    const licenses = await readFeed(owner, '?view=license');
+    assert.equal(licenses.body.items.length, 1);
+    assert.match(licenses.body.items[0].description, /App QA 1/);
+    const mark = { action: 'read', key: licenses.body.items[0].key };
+    assert.equal((await request(systemNotificationRoute, { cookie: other, body: mark })).status, 200);
+    assert.equal((await request(systemNotificationRoute, { cookie: teammate, body: mark })).status, 200);
+    const [receipt] = await conn.query('SELECT organization_id, user_id FROM notification_reads WHERE notification_key=?', [mark.key]);
+    assert.deepEqual(receipt.map(row => [row.organization_id, row.user_id]), [[11, 14]]);
+    assert.equal((await readFeed(teammate, '?view=count')).body.unread, 5);
+    assert.equal((await readFeed(owner, '?view=count')).body.unread, 6);
+    const browserChecked = await checkDashboard(origin, owner, password);
+    if (browserChecked) {
+      assert.equal((await readFeed(owner, '?view=count')).body.unread, 0);
+      const confirmation = (await readFeed(teammate, '?view=payment')).body.items;
+      assert.equal(confirmation.length, 1);
+      assert.match(confirmation[0].description, /Saldo em aberto R\$\s*60,01/);
+    }
+    const browserPayments = browserChecked ? 1 : 0;
+
     const readByTeammate = new Date().toISOString();
     for (let days = 1; days <= 26; days++) {
       const billingDay = addDaysToDateKey(today, -days);
-      await conn.execute(`INSERT INTO billing_push_notifications
-        (organization_id,user_id,billing_day,late,due_today,due_tomorrow,overdue_cents,created_at,read_at)
-        VALUES (11,14,?,0,1,0,0,?,?)`, [billingDay, billingDay + 'T12:00:00.000Z', days === 26 ? null : readByTeammate]);
+      await conn.execute('INSERT INTO billing_push_notifications ' +
+        '(organization_id,user_id,billing_day,late,due_today,due_tomorrow,overdue_cents,created_at,read_at) ' +
+        'VALUES (11,14,?,0,1,0,0,?,?)', [billingDay, billingDay + 'T12:00:00.000Z', days === 26 ? null : readByTeammate]);
     }
-    const older = (await request(systemNotificationRoute + '?page=2', { cookie: teammate })).body;
-    assert.equal(older.page, 2);
-    assert.equal(older.pages, 2);
-    assert.equal(older.items.length, 3);
-    const unreadOnly = (await request(systemNotificationRoute + '?view=unread', { cookie: teammate })).body;
-    assert.equal(unreadOnly.unread, 2);
-    assert.equal(unreadOnly.items.length, 2);
+    const older = (await readFeed(teammate, '?page=2')).body;
+    assert.deepEqual([older.page, older.pages, older.items.length], [2, 2, 7 + browserPayments]);
+    const unreadOnly = (await readFeed(teammate, '?view=unread')).body;
+    assert.deepEqual([unreadOnly.unread, unreadOnly.items.length], [6 + browserPayments, 6 + browserPayments]);
     assert.ok(unreadOnly.items.some(item => item.createdAt.startsWith(addDaysToDateKey(today, -26))));
     assert.equal((await request(systemNotificationRoute, { cookie: teammate, body: { action: 'readAll' } })).status, 200);
-    assert.equal((await request(systemNotificationRoute + '?view=unread', { cookie: teammate })).body.unread, 0);
-    await action(owner, { action: 'readAll' });
-    assert.equal((await read(owner)).body.unread, 0);
+    assert.equal((await readFeed(teammate, '?view=unread')).body.unread, 0);
 
     const prepared = await request('/api/whatsapp?action=prepareClient&clientId=101', { cookie: owner });
     assert.equal(prepared.status, 200);
@@ -630,6 +720,91 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     assert.deepEqual(history.map(row => row.status), ['manual_confirmed']);
     assert.equal((await action(owner, { action: 'unsubscribe', endpoint: device.endpoint })).status, 200);
     assert.equal((await action(owner, { action: 'device', endpoint: device.endpoint })).body.registered, false);
+
+    const snapshot = async () => (await request('/api/finance/enterprise', { cookie: owner })).body;
+    const scan = (changes, bytes = invoiceXml, name = 'nota.xml', cookie = owner) => {
+      const form = new FormData();
+      const base = {
+        mode: 'schedule', category: 'Material QA', requestId: randomUUID(), confirmed: true,
+        fields: { kind: 'invoice', direction: 'expense', party: 'Loja QA', taxId: '12345678000190', accessKey: documentKey,
+          number: '42', total: '130,00', issueDate: today, dueDate: addDaysToDateKey(today, 10), description: 'Documento QA' },
+      };
+      const { fields, ...options } = changes;
+      form.set('review', JSON.stringify({
+        ...base, ...options, fields: { ...base.fields, ...fields }, sha256: createHash('sha256').update(bytes).digest('hex'),
+      }));
+      form.set('document', new Blob([bytes]), name);
+      const upload = new Request(origin + documentRoute, { method: 'PUT', headers: { cookie }, body: form, signal: signal() });
+      assert.match(upload.headers.get('content-type') ?? '', /^multipart\/form-data;/);
+      return fetch(upload);
+    };
+    const unconfirmed = await scan({ confirmed: false });
+    assert.equal(unconfirmed.status, 400, await unconfirmed.text());
+    assert.equal((await scan({ mode: 'postMovement', cashConfirmed: false })).status, 400);
+    assert.equal((await scan({}, Buffer.from('not a PDF'), 'nota.pdf')).status, 400);
+    assert.equal((await scan({}, invoiceXml, 'nota.xml', teammate)).status, 403);
+    const review = { requestId: randomUUID(), createSupplier: true };
+    const concurrent = { ...review, requestId: randomUUID() };
+    const paired = await Promise.all([scan(review), scan(concurrent)]);
+    assert.deepEqual(paired.map(result => result.status).sort((a, b) => a - b), [200, 409], logs);
+    assert.equal((await (await scan(paired[0].ok ? review : concurrent)).json()).replayed, true);
+    let finance = await snapshot();
+    const [planned] = finance.entries.filter(row => row.description === 'Documento QA');
+    assert.equal(finance.entries.filter(row => row.description === 'Documento QA').length, 1);
+    const attachment = finance.receipts.find(file => file.transactionId === planned.id);
+    const metadata = await request(documentRoute + '?receipt=' + attachment.id, { cookie: owner });
+    assert.equal(metadata.body.fields.taxId, '12345678000190');
+    assert.ok(metadata.body.addedAt);
+    const inspection = await request(documentRoute, { cookie: owner, body: {
+      fields: metadata.body.fields, sha256: createHash('sha256').update(invoiceXml).digest('hex'),
+    } });
+    assert.equal(inspection.status, 200);
+    assert.equal(inspection.body.matches[0].id, planned.id);
+    assert.equal(inspection.body.matches[0].exactFile, true);
+    assert.equal(inspection.body.suggestions.supplierId, planned.details.supplierId);
+    const linked = await scan({ mode: 'link', targetId: planned.id });
+    assert.equal(linked.status, 200, await linked.text());
+    assert.equal((await snapshot()).receipts.filter(row => row.transactionId === planned.id).length, 1);
+    assert.equal((await request(documentRoute + '?receipt=' + attachment.id, { cookie: other })).status, 404);
+    const original = await fetch(origin + '/api/finance/enterprise?receipt=' + attachment.id, { headers: { cookie: owner } });
+    assert.match(original.headers.get('content-disposition'), /^attachment/);
+    assert.deepEqual(Buffer.from(await original.arrayBuffer()), invoiceXml);
+
+    const pdf = samplePdf(['COMPROVANTE PIX', 'Valor: R$ 80,00', 'Beneficiario: Loja QA']);
+    const partiallyPaid = await scan({ mode: 'settle', targetId: planned.id, cashConfirmed: true,
+      fields: { kind: 'pix', accessKey: '', number: '', total: '80,00', movementDate: today, method: 'PIX' },
+    }, pdf, 'pagamento.pdf');
+    assert.equal(partiallyPaid.status, 200, await partiallyPaid.text());
+    finance = await snapshot();
+    const payment = finance.entries.find(row => row.details?.obligationId === planned.id);
+    assert.equal(payment.amount, 80);
+    assert.equal(payment.details.principalCents, 8000);
+    const proof = finance.receipts.find(file => file.transactionId === payment.id);
+    const receiptPdf = samplePdf(['COMPROVANTE DE RECEBIMENTO QA', 'Valor: R$ 22,00']);
+    const receivedPayment = await scan({ mode: 'postMovement', cashConfirmed: true, category: 'Serviço QA',
+      fields: { direction: 'income', kind: 'receipt', accessKey: '', number: '', total: '22,00', movementDate: today, description: 'Recebimento digitalizado QA' },
+    }, receiptPdf, 'recebimento.pdf');
+    assert.equal(receivedPayment.status, 200, await receivedPayment.text());
+    const replaced = await scan({ mode: 'link', targetId: payment.id, receiptId: proof.id,
+      fields: { kind: 'pix', accessKey: '', number: '', total: '80,00', movementDate: today },
+    }, samplePdf(['COMPROVANTE SUBSTITUTO', 'Valor: R$ 80,00']), 'substituto.pdf');
+    assert.equal(replaced.status, 200, await replaced.text());
+    const deleteProof = cookie => fetch(origin + documentRoute + '?receipt=' + proof.id, {
+      method: 'DELETE', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ confirmed: true, reason: 'Comprovante descartável da validação', requestId: randomUUID() }),
+    });
+    assert.equal((await deleteProof(teammate)).status, 403);
+    assert.equal((await deleteProof(owner)).status, 200);
+    finance = await snapshot();
+    assert.ok(finance.entries.some(row => row.id === payment.id && row.amount === 80));
+    assert.ok(finance.history.some(row => row.target === payment.id && row.action === 'document_delete'));
+    assert.ok(finance.entries.some(row => row.description === 'Recebimento digitalizado QA' && row.amount === 22));
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const assertions = (await readFeed(teammate, '?view=payment')).body.items;
+      if (assertions.some(item => item.description.includes('22,00'))) break;
+      if (attempt === 11) assert.fail('Não houve confirmação automática do recebimento.');
+      await delay(350);
+    }
   } finally {
     if (app?.exitCode === null) { app.kill(); await once(app, 'exit').catch(() => undefined); }
     mockPush.closeAllConnections();

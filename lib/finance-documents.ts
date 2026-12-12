@@ -1,0 +1,301 @@
+import { and, desc, eq, gte, inArray, lte, or } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/mysql-core';
+import { getDb, type Database } from '@/db';
+import { clients, financeClassifications, financeDocumentDetails, financeEntryDetails, financeReceipts, financialTransactions, users } from '@/db/schema';
+import type { SessionUser } from '@/lib/auth';
+import { applyDocumentLedgerAction, createDocumentSupplier, FinanceError, lockFinanceOrganization, saveFinanceOperation } from '@/lib/finance-actions';
+import { documentKinds, documentModes, documentTaxId, emptyDocumentFields, validDocumentDate,
+  type DocumentFields, type DocumentInspection, type DocumentMatch, type DocumentMode, type StoredFinanceDocument } from '@/lib/finance-document-fields';
+import type { DocumentUpload } from '@/lib/finance-document-file';
+import type { FinanceTx } from '@/lib/finance-ledger';
+import { ledgerCents, maxFinanceCents, readCents } from '@/lib/enterprise-finance';
+import { paymentMethods } from '@/lib/subscription-billing';
+
+type Body = Record<string, unknown>;
+type FinanceReader = Database | FinanceTx;
+const ledger = financialTransactions;
+const receipts = financeReceipts;
+const details = financeDocumentDetails;
+const documentTypes = ['income', 'expense', 'cost', 'investment'];
+const text = (value: unknown, limit: number) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
+export const mayDeleteFinanceDocument = (user: SessionUser) => user.role === 'master' || user.platformAdmin;
+
+export function documentId(value: unknown, optional = false) {
+  if (optional && (value === '' || value === null || value === undefined)) return null;
+  const id = Number(value);
+  if (!['number', 'string'].includes(typeof value) || (typeof value === 'string' && !/^\d+$/.test(value))
+    || !Number.isSafeInteger(id) || id < 1 || id > 2_147_483_647) throw new FinanceError('Identificador inválido.');
+  return id;
+}
+
+const fieldsLimits: Record<keyof DocumentFields, number> = {
+  kind: 16, direction: 12, party: 150, taxId: 22, issueDate: 10, movementDate: 10, dueDate: 10,
+  total: 24, discount: 24, interest: 24, penalty: 24, description: 240, number: 40, accessKey: 60, method: 45, pixId: 64,
+};
+
+function readFields(value: unknown, final = false): DocumentFields {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new FinanceError('Revise os dados do documento.');
+  const input = value as Body;
+  const fields = { ...emptyDocumentFields };
+  for (const key of Object.keys(fields) as (keyof DocumentFields)[]) {
+    const raw = input[key];
+    if (final && typeof raw === 'string' && raw.trim().length > fieldsLimits[key]) throw new FinanceError('Reduza o tamanho dos dados do documento.');
+    Object.assign(fields, { [key]: text(raw, fieldsLimits[key]) });
+  }
+  const kind = Object.hasOwn(documentKinds, fields.kind) ? fields.kind : '';
+  const direction = documentTypes.includes(fields.direction) ? fields.direction : '';
+  const taxId = documentTaxId(fields.taxId);
+  const key = fields.accessKey.replace(/\s/g, '');
+  if (final) {
+    if (fields.taxId && !taxId) throw new FinanceError('Confira o CPF ou CNPJ do documento.');
+    if (fields.accessKey && !/^\d{44}$/.test(key)) throw new FinanceError('A chave da nota fiscal deve ter 44 dígitos.');
+    if (fields.pixId && !/^[A-Za-z0-9-]{1,64}$/.test(fields.pixId)) throw new FinanceError('Confira o identificador da transação PIX.');
+    if ([fields.issueDate, fields.movementDate, fields.dueDate].some(date => date && !validDocumentDate(date))) throw new FinanceError('Confira as datas do documento.');
+    if ([fields.total, fields.discount, fields.interest, fields.penalty].some(amount => amount && readCents(amount) === null)) {
+      throw new FinanceError('Informe valores em reais com até duas casas decimais.');
+    }
+  }
+  return { ...fields, kind, direction, taxId, accessKey: /^\d{44}$/.test(key) ? key : '', pixId: fields.pixId.toUpperCase() };
+}
+
+function normalizeName(value: string) {
+  return value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function historicalChoice(values: (number | null)[]) {
+  const counts = new Map<number, number>();
+  for (const id of values) if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+  const ordered = [...counts].sort((a, b) => b[1] - a[1]);
+  return ordered[0] && ordered[0][1] !== ordered[1]?.[1] ? ordered[0][0] : null;
+}
+
+async function documentSuppliers(db: FinanceReader, organizationId: number, fields: DocumentFields) {
+  if (!fields.taxId && !fields.party) return [];
+  const suppliers = await db.select({ id: financeClassifications.id, name: financeClassifications.name, reference: financeClassifications.reference })
+    .from(financeClassifications).where(and(eq(financeClassifications.organizationId, organizationId), eq(financeClassifications.kind, 'supplier')));
+  const matchingTax = fields.taxId ? suppliers.filter(row => documentTaxId(row.reference) === fields.taxId) : [];
+  return matchingTax.length ? matchingTax : suppliers.filter(row => (
+    Boolean(fields.party) && normalizeName(row.name) === normalizeName(fields.party)
+    && (!fields.taxId || !documentTaxId(row.reference))
+  ));
+}
+
+const matchColumns = { id: ledger.id, description: ledger.description, amount: ledger.amount, date: ledger.transactionDate, status: ledger.status };
+async function findMatches(db: FinanceReader, organizationId: number, fields: DocumentFields, sha256: string, replacedId: number | null): Promise<DocumentMatch[]> {
+  const number = fields.number.toUpperCase();
+  const documentClauses = [
+    fields.accessKey ? eq(details.accessKey, fields.accessKey) : undefined,
+    fields.pixId ? eq(details.pixId, fields.pixId) : undefined,
+    number ? eq(details.documentNumber, number) : undefined,
+  ];
+  const amount = readCents(fields.total);
+  const dates = [...new Set([fields.movementDate, fields.dueDate, fields.issueDate].filter(validDocumentDate))];
+  const [exact, similar, amountDates] = await Promise.all([
+    db.select({ ...matchColumns, receiptId: receipts.id }).from(receipts)
+      .innerJoin(ledger, and(eq(ledger.id, receipts.transactionId), eq(ledger.organizationId, organizationId)))
+      .where(and(eq(receipts.organizationId, organizationId), eq(receipts.sha256, sha256)))
+      .orderBy(desc(ledger.id)).limit(25),
+    documentClauses.some(Boolean) ? db.select({
+      ...matchColumns, receiptId: receipts.id, key: details.accessKey, pix: details.pixId,
+      tax: details.taxId, fields: details.reviewedFields, number: details.documentNumber,
+    }).from(details)
+      .innerJoin(receipts, and(eq(receipts.id, details.receiptId), eq(receipts.organizationId, organizationId)))
+      .innerJoin(ledger, and(eq(ledger.id, receipts.transactionId), eq(ledger.organizationId, organizationId)))
+      .where(and(eq(details.organizationId, organizationId), or(...documentClauses)))
+      .orderBy(desc(ledger.id)).limit(80) : [],
+    amount && dates.length ? db.select({
+      ...matchColumns, supplier: financeClassifications.name, supplierTax: financeClassifications.reference, customer: clients.name,
+    }).from(ledger).leftJoin(financeEntryDetails, and(eq(financeEntryDetails.transactionId, ledger.id), eq(financeEntryDetails.organizationId, organizationId)))
+      .leftJoin(financeClassifications, and(eq(financeClassifications.id, financeEntryDetails.supplierId), eq(financeClassifications.organizationId, organizationId)))
+      .leftJoin(clients, and(eq(clients.id, ledger.clientId), eq(clients.organizationId, organizationId)))
+      .where(and(eq(ledger.organizationId, organizationId), gte(ledger.amount, (amount - 0.5) / 100), lte(ledger.amount, (amount + 0.5) / 100),
+        or(inArray(ledger.transactionDate, dates), inArray(ledger.settledDate, dates), inArray(financeEntryDetails.issueDate, dates)),
+        fields.direction ? eq(ledger.type, fields.direction) : inArray(ledger.type, documentTypes)))
+      .orderBy(desc(ledger.id)).limit(25) : [],
+  ]);
+  const matches = new Map<number, DocumentMatch>();
+  const add = (row: Omit<DocumentMatch, 'reason' | 'exactFile'>, reason: string, exactFile = false) => {
+    if (!matches.has(row.id)) {
+      const { id, description, date, amount, status } = row;
+      matches.set(id, { id, description, date, amount, status, reason, exactFile });
+    }
+  };
+  for (const row of exact) if (row.receiptId !== replacedId) add(row, 'Arquivo idêntico', true);
+  for (const row of similar) {
+    if (row.receiptId === replacedId) continue;
+    if (fields.accessKey && row.key === fields.accessKey) add(row, 'Mesma chave de nota fiscal');
+    else if (fields.pixId && row.pix === fields.pixId) add(row, 'Mesmo identificador PIX');
+    else if (number && row.number === number) {
+      const ref = JSON.parse(row.fields) as DocumentFields;
+      if ((fields.taxId && row.tax === fields.taxId) || (fields.party && normalizeName(ref.party) === normalizeName(fields.party))) add(row, 'Mesmo número e fornecedor ou beneficiário');
+      else if (dates.includes(row.date) && amount === ledgerCents(row.amount)) add(row, 'Mesmo número, valor e data');
+    }
+  }
+  for (const row of amountDates) {
+    if (row.status === 'cancelled') continue;
+    const name = normalizeName(fields.party);
+    const identityMatches = fields.taxId && documentTaxId(row.supplierTax ?? '') === fields.taxId
+      || name && [row.supplier, row.customer].some(value => normalizeName(value ?? '') === name);
+    add(row, identityMatches ? 'Mesmo valor, data e fornecedor ou cliente' : 'Mesmo valor e data');
+  }
+  return [...matches.values()].slice(0, 15);
+}
+
+export async function inspectFinanceDocument(user: SessionUser, body: Body): Promise<DocumentInspection> {
+  const fields = readFields(body.fields);
+  const sha256 = text(body.sha256, 65);
+  if (!/^[a-f0-9]{64}$/.test(sha256)) throw new FinanceError('Identificação do arquivo inválida.');
+  const organizationId = user.organizationId;
+  const db = getDb();
+  const [matches, suppliers] = await Promise.all([
+    findMatches(db, organizationId, fields, sha256, documentId(body.receiptId, true)),
+    documentSuppliers(db, organizationId, fields),
+  ]);
+  const supplierId = suppliers.length === 1 ? suppliers[0].id : null;
+  const history = supplierId && fields.direction && fields.direction !== 'income'
+    ? await db.select({
+      categoryId: financeEntryDetails.categoryId, costCenterId: financeEntryDetails.costCenterId, accountId: financeEntryDetails.accountId,
+    }).from(financeEntryDetails).innerJoin(ledger, and(eq(ledger.id, financeEntryDetails.transactionId), eq(ledger.organizationId, organizationId)))
+      .where(and(eq(financeEntryDetails.organizationId, organizationId), eq(financeEntryDetails.supplierId, supplierId),
+        eq(ledger.type, fields.direction), eq(ledger.status, 'realized')))
+      .orderBy(desc(ledger.transactionDate), desc(ledger.id)).limit(40) : [];
+  return {
+    matches,
+    suggestions: {
+      supplierId,
+      categoryId: historicalChoice(history.map(row => row.categoryId)),
+      costCenterId: historicalChoice(history.map(row => row.costCenterId)),
+      accountId: historicalChoice(history.map(row => row.accountId)),
+    },
+  };
+}
+
+export class FinanceDocumentDuplicate extends FinanceError {
+  constructor(public matches: DocumentMatch[]) {
+    super('Há lançamentos semelhantes. Confira os registros antes de confirmar a operação.', 409);
+  }
+}
+
+function attachmentScope(org: number, receiptId: number) {
+  return and(eq(receipts.organizationId, org), eq(receipts.id, receiptId));
+}
+
+export async function readStoredFinanceDocument(user: SessionUser, id: number): Promise<StoredFinanceDocument> {
+  const author = alias(users, 'document_author');
+  const editor = alias(users, 'document_editor');
+  const org = user.organizationId;
+  const [row] = await getDb().select({
+    id: receipts.id, transactionId: receipts.transactionId, name: receipts.name, mime: receipts.mime, raw: details.reviewedFields,
+    addedAt: details.addedAt, addedBy: author.name, updatedAt: details.updatedAt, updatedBy: editor.name,
+  }).from(receipts).leftJoin(details, and(eq(details.receiptId, receipts.id), eq(details.organizationId, org)))
+    .leftJoin(author, and(eq(author.id, details.addedBy), eq(author.organizationId, org)))
+    .leftJoin(editor, and(eq(editor.id, details.updatedBy), eq(editor.organizationId, org)))
+    .where(attachmentScope(org, id)).limit(1);
+  if (!row) throw new FinanceError('Comprovante não encontrado.', 404);
+  const { raw, ...rest } = row;
+  return { ...rest, fields: raw ? readFields(JSON.parse(raw)) : null, canDelete: mayDeleteFinanceDocument(user) };
+}
+
+export async function storeFinanceDocument(user: SessionUser, body: Body, upload: DocumentUpload) {
+  if (body.confirmed !== true) throw new FinanceError('Confirme a inclusão do comprovante e a operação escolhida.');
+  if (body.sha256 !== upload.sha256) throw new FinanceError('O arquivo mudou desde a conferência. Digitalize novamente.');
+  const fields = readFields(body.fields, true);
+  const org = user.organizationId;
+  const mode = text(body.mode, 20) as DocumentMode;
+  const replacedId = documentId(body.receiptId, true);
+  const targetId = documentId(body.targetId, true);
+  if (!Object.hasOwn(documentModes, mode) || (replacedId && mode !== 'link')) throw new FinanceError('Selecione como usar o comprovante.');
+  if ((mode === 'settle' || mode === 'link') && !targetId) throw new FinanceError('Selecione o lançamento.');
+  if ((mode === 'schedule' || mode === 'postMovement') && targetId) throw new FinanceError('Uma nova movimentação não pode ter um lançamento de destino.');
+  if ((mode === 'postMovement' || mode === 'settle') && body.cashConfirmed !== true) {
+    throw new FinanceError('Confirme que o pagamento ou recebimento já ocorreu.');
+  }
+  const confirmedDuplicates = Array.isArray(body.confirmedDuplicates) && body.confirmedDuplicates.length <= 15
+    ? body.confirmedDuplicates.map(value => documentId(value)!).sort((a, b) => a - b) : [];
+  const reason = text(body.duplicateReason, 220);
+  const options = {
+    categoryId: documentId(body.categoryId, true), supplierId: documentId(body.supplierId, true),
+    costCenterId: documentId(body.costCenterId, true), accountId: documentId(body.accountId, true),
+    clientId: documentId(body.clientId, true), category: text(body.category, 100), competenceDate: text(body.competenceDate, 10),
+  };
+  const action = replacedId ? 'document_replace' : 'document_' + mode;
+  return getDb().transaction(async tx => {
+    await lockFinanceOrganization(tx, org);
+    return saveFinanceOperation(tx, user, {
+      action, requestId: body.requestId, targetId, replacedId, ...options, fields, confirmedDuplicates,
+      reason, createSupplier: body.createSupplier === true, name: upload.name, sha256: upload.sha256,
+    }, async ctx => {
+      const [prior] = replacedId ? await tx.select({ id: receipts.id, transactionId: receipts.transactionId, sha256: receipts.sha256 }).from(receipts)
+        .where(attachmentScope(org, replacedId)).limit(1) : [];
+      if (replacedId && (!prior || prior.transactionId !== targetId)) throw new FinanceError('Comprovante não encontrado.', 404);
+      const matches = await findMatches(tx, org, fields, upload.sha256, replacedId);
+      const conflicts = matches.filter(match => match.id !== targetId
+        || (mode === 'settle' && !['Mesmo valor e data', 'Mesmo valor, data e fornecedor ou cliente'].includes(match.reason)));
+      if (conflicts.length && (!reason || conflicts.some(match => !confirmedDuplicates.includes(match.id)))) {
+        throw new FinanceDocumentDuplicate(matches);
+      }
+      const create = mode === 'schedule' || mode === 'postMovement';
+      let supplierId = options.supplierId;
+      if (create && fields.direction !== 'income' && body.createSupplier === true && !supplierId) {
+        if (!fields.party || fields.party.length > 100 || !fields.taxId) {
+          throw new FinanceError('Informe o CPF ou CNPJ e um nome de até 100 caracteres para cadastrar o fornecedor.');
+        }
+        const existing = await documentSuppliers(tx, org, fields);
+        if (existing.length > 1) throw new FinanceError('Há mais de um fornecedor compatível. Selecione o cadastro correto.', 409);
+        supplierId = existing[0]?.id ?? await createDocumentSupplier(ctx, fields.party, fields.taxId);
+      }
+      const net = readCents(fields.total) ?? 0;
+      const principal = net - (readCents(fields.interest) ?? 0) - (readCents(fields.penalty) ?? 0) + (readCents(fields.discount) ?? 0);
+      if (mode === 'settle' && (net <= 0 || principal <= 0 || principal > maxFinanceCents)) {
+        throw new FinanceError('Confira o valor líquido e os ajustes da baixa.');
+      }
+      const transactionId = await applyDocumentLedgerAction(ctx, {
+        ...options, id: targetId, supplierId, type: fields.direction, description: fields.description,
+        amount: fields.total, issueDate: fields.issueDate, competenceDate: options.competenceDate || fields.issueDate,
+        transactionDate: mode === 'schedule' ? fields.dueDate : fields.movementDate,
+        paymentMethod: Object.entries(paymentMethods).find(([key, label]) => key === fields.method || label === fields.method)?.[0] ?? fields.method,
+        principal: (principal / 100).toFixed(2), interest: fields.interest, penalty: fields.penalty, discount: fields.discount,
+      }, mode);
+      const attached = await tx.select({ id: receipts.id, sha256: receipts.sha256 }).from(receipts).where(and(
+        eq(receipts.organizationId, org), eq(receipts.transactionId, transactionId),
+      ));
+      const duplicate = attached.find(row => row.sha256 === upload.sha256 && row.id !== replacedId);
+      if (duplicate) {
+        if (replacedId) throw new FinanceError('Esse arquivo já está anexado ao lançamento.', 409);
+        return transactionId;
+      }
+      if (!replacedId && attached.length >= 5) throw new FinanceError('Cada lançamento aceita até cinco comprovantes.', 409);
+      const { name, mime, sha256, bytes } = upload;
+      let receiptId = replacedId;
+      if (replacedId) await tx.update(receipts).set({ name, mime, sha256, bytes }).where(attachmentScope(org, replacedId));
+      else {
+        const [created] = await tx.insert(receipts).values({ organizationId: org, transactionId, name, mime, sha256, bytes }).$returningId();
+        receiptId = created.id;
+      }
+      const reviewed = {
+        taxId: fields.taxId, documentNumber: fields.number.toUpperCase(), accessKey: fields.accessKey, pixId: fields.pixId,
+        reviewedFields: JSON.stringify(fields), updatedBy: user.id, updatedAt: ctx.at,
+      };
+      await tx.insert(details).values({
+        ...reviewed, receiptId: receiptId!, organizationId: org, addedBy: user.id, addedAt: ctx.at,
+      }).onDuplicateKeyUpdate({ set: reviewed });
+      return transactionId;
+    });
+  });
+}
+
+export async function deleteFinanceDocument(user: SessionUser, id: number, body: Body) {
+  if (!mayDeleteFinanceDocument(user)) throw new FinanceError('Somente um Master pode excluir comprovantes.', 403);
+  const reason = text(body.reason, 220);
+  if (body.confirmed !== true || !reason) throw new FinanceError('Confirme a exclusão e informe o motivo.');
+  const org = user.organizationId;
+  return getDb().transaction(async tx => {
+    await lockFinanceOrganization(tx, org);
+    return saveFinanceOperation(tx, user, { requestId: body.requestId, action: 'document_delete', id, reason }, async () => {
+      const [row] = await tx.select({ transactionId: receipts.transactionId }).from(receipts).where(attachmentScope(org, id)).limit(1);
+      if (!row) throw new FinanceError('Comprovante não encontrado.', 404);
+      await tx.delete(receipts).where(attachmentScope(org, id));
+      return row.transactionId;
+    });
+  });
+}

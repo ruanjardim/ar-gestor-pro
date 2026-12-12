@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createECDH } from 'node:crypto';
 import test from 'node:test';
 import { billingAlertText, billingLocalTime, defaultBillingPreferences, isBillingTime, selectBillingAlerts, summarizeBillingAlerts } from '../lib/billing-alerts.ts';
 import { billingVapidDetails, parseDeviceSubscription, parsePushEndpoint, validBillingCronSecret } from '../lib/billing-push-transport.ts';
@@ -31,10 +32,13 @@ void test('o resumo usa valores do ciclo e exclui coberturas pagas, isenções e
 
 void test('inscrições aceitam apenas serviços Push conhecidos, HTTPS e chaves canônicas', () => {
   const url = 'https://web.push.apple.com/pushy-test';
-  const p256dh = Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 1)]).toString('base64url');
+  const p256dh = createECDH('prime256v1').generateKeys().toString('base64url');
   const auth = Buffer.alloc(16, 2).toString('base64url');
   assert.deepEqual(parseDeviceSubscription({ endpoint: url, keys: { p256dh, auth } }), { endpoint: url, keys: { p256dh, auth } });
   assert.equal(parseDeviceSubscription({ endpoint: url, keys: { p256dh, auth: 'sem-chave' } }), null);
+  assert.equal(parseDeviceSubscription({ endpoint: url, keys: {
+    p256dh: Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 1)]).toString('base64url'), auth,
+  } }), null);
   assert.equal(parsePushEndpoint('https://web.push.apple.com.example.com/'), null);
   assert.equal(parsePushEndpoint('http://fcm.googleapis.com/fcm/send/foo'), null);
   assert.equal(parsePushEndpoint('https://fcm.googleapis.com:8443/fcm/send/foo'), null);

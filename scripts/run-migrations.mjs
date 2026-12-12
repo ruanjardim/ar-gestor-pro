@@ -5,6 +5,8 @@ import { applyBillingPushSchema, billingPushMigrationName } from './billing-push
 import { applyEnterpriseFinanceSchema, enterpriseFinanceMigrationName } from './enterprise-finance-schema.mjs';
 import { applyAppLicenseSchema, appLicenseMigrationName } from './app-license-schema.mjs';
 import { applyNotificationReadSchema, notificationReadMigrationName } from './notification-read-schema.mjs';
+import { applyFinanceDocumentSchema, financeDocumentMigrationName } from './finance-document-schema.mjs';
+import { applyOperationalNotificationSchema, operationalNotificationMigrationName } from './operational-notification-schema.mjs';
 
 const clientDevicesMigrationName = '0004_client_devices';
 const deviceLocationMigrationName = '0005_client_device_location';
@@ -253,6 +255,18 @@ async function run() {
       [notificationReadMigrationName, new Date().toISOString()],
     );
     console.log(`[migrations] ${notificationReadMigrationName} disponível.`);
+    await applyFinanceDocumentSchema(connection);
+    await connection.query(
+      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+      [financeDocumentMigrationName, new Date().toISOString()],
+    );
+    console.log('[migrations] ' + financeDocumentMigrationName + ' disponível.');
+    await applyOperationalNotificationSchema(connection);
+    await connection.query(
+      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+      [operationalNotificationMigrationName, new Date().toISOString()],
+    );
+    console.log('[migrations] ' + operationalNotificationMigrationName + ' disponível.');
   } finally {
     if (lockAcquired) await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
     await connection.end();
