@@ -1,5 +1,6 @@
 import { dateKeyDifference, isDateKey } from './business-date.ts';
 import { notificationPath, type NotificationDestination, type SystemNotification } from './system-notifications.ts';
+import type { NotificationAudience } from './notification-audience.ts';
 
 export type OutstandingNotice = {
   key: string;
@@ -16,6 +17,7 @@ export type OutstandingNotice = {
 };
 export type NoticeDraft = Pick<SystemNotification, 'kind' | 'title' | 'description' | 'tone'> & {
   eventKey: string; license: boolean; destination: string;
+  audience?: NotificationAudience; recipientUserId?: number;
 };
 
 const date = new Intl.DateTimeFormat('pt-BR', { timeZone: 'UTC', dateStyle: 'short' });

@@ -241,6 +241,9 @@ async function checkNotificationActions(page) {
   await bell.click();
   await panel.getByRole('listitem').first().waitFor();
   assert.ok(await panel.locator('.notification-row[data-unread="false"]').count() >= 6);
+  await panel.getByRole('button', { name: 'Opções de notificações' }).click();
+  await panel.getByLabel('Filtrar notificações').selectOption({ label: 'Operações do sistema' });
+  await panel.getByRole('listitem').filter({ hasText: 'Conta agendada' }).first().waitFor();
 }
 
 async function checkNotificationDevicePreferences(page, browser) {
@@ -731,7 +734,7 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     assert.doesNotMatch(JSON.stringify([failedDevice, rejected.body]), /confidencial|endpoint|authSecret/);
     assert.equal((await action(empty, { action: 'unsubscribe', endpoint: rejectedApple.endpoint })).status, 200);
 
-    const readFeed = (cookie, query = '') => request(systemNotificationRoute + '?v=2' + (query ? '&' + query.slice(1) : ''), { cookie });
+    const readFeed = (cookie, query = '') => request(systemNotificationRoute + '?v=3' + (query ? '&' + query.slice(1) : ''), { cookie });
     const [feed, isolated, sharedCompany] = await Promise.all([readFeed(owner), readFeed(other), readFeed(teammate)]);
     assert.equal(feed.body.unread, 6);
     assert.equal(isolated.body.unread, 2);
@@ -875,6 +878,91 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
       if (attempt >= 3) assert.equal((await request(jobRoute, { body: {}, cron: true })).status, 200, logs);
       await delay(350);
     }
+
+    // Verify the real correction endpoint reaches the Apple Web Push transport
+    // and the bell without treating the reversal as another confirmed payment.
+    const correctionDevice = subscription('correction', true);
+    assert.equal((await action(owner, { action: 'subscribe', subscription: correctionDevice })).status, 200);
+    const dueDate = addDaysToDateKey(today, -10);
+    const name = 'Cliente QA de estorno';
+    const data = body => request('/api/data', { cookie: owner, body });
+    const registered = await data({ action: 'createClient', name, amount: '30', dueDate, registration: { requestId: randomUUID() } });
+    assert.equal(registered.status, 200, JSON.stringify(registered.body));
+    const clientId = registered.body.id;
+    assert.equal((await data({ action: 'setClientBlock', id: clientId, blockStatus: 'permanently_blocked' })).status, 200);
+    await conn.execute("INSERT INTO audit_logs (user_id,organization_id,action,entity_type,details,created_at) VALUES (11,11,'create_note','note','Registro antigo',?)",
+      [addDaysToDateKey(today, -1) + 'T12:00:00.000Z']);
+    assert.equal((await data({ action: 'createNote', title: 'Nota QA', content: 'Texto privado da nota' })).status, 200);
+
+    const subscriptionRequest = body => request('/api/clients/subscription', { cookie: owner, body: { clientId, ...body } });
+    const preview = async action => {
+      const result = await subscriptionRequest({ action, stage: 'preview', expectedDueDate: dueDate });
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      return result.body;
+    };
+    const renew = await preview('renew');
+    const paid = await subscriptionRequest({ action: 'renew', stage: 'commit', expectedDueDate: dueDate,
+      requestId: randomUUID(), previewToken: renew.token });
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    const waitForNotice = async (filter, find) => {
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        const feed = await readFeed(owner, '?view=' + filter);
+        assert.equal(feed.status, 200, JSON.stringify(feed.body));
+        const item = feed.body.items.find(find);
+        if (item) return item;
+        if (attempt >= 3) assert.equal((await request(jobRoute, { body: {}, cron: true })).status, 200, logs);
+        await delay(250);
+      }
+      assert.fail('Notificação operacional ausente\n' + logs);
+    };
+    const paidNotice = await waitForNotice('payment', item => item.description.includes(name));
+    assert.equal(paidNotice.title, 'Pagamento recebido');
+    const correction = await preview('reverse');
+    const reverse = {
+      action: 'reverse', stage: 'commit', eventId: correction.eventId, reason: 'Motivo privado do estorno',
+      requestId: randomUUID(), previewToken: correction.token,
+    };
+    const corrected = await Promise.all([subscriptionRequest(reverse), subscriptionRequest(reverse)]);
+    assert.deepEqual(corrected.map(result => result.status), [200, 200], JSON.stringify(corrected));
+    assert.equal(corrected.filter(result => result.body.repeated === false).length, 1);
+    const notice = await waitForNotice('activity', item => item.title === 'Pagamento estornado');
+    assert.deepEqual(notice.destination, { page: 'client', clientId });
+    assert.match(notice.description, /Cliente QA de estorno · R\$\s*30,00/);
+    assert.equal(notice.readAt, null);
+    let delivery;
+    for (let attempt = 0; attempt < 15; attempt += 1) {
+      [delivery] = await conn.execute(
+        'SELECT d.state, d.attempts, s.user_id, s.endpoint FROM operational_push_deliveries d ' +
+        'JOIN billing_push_subscriptions s ON s.id=d.subscription_id WHERE d.notification_id=?',
+        [Number(notice.key.slice(3))],
+      );
+      if (delivery.some(row => row.state === 'accepted')) break;
+      assert.equal((await request(jobRoute, { body: {}, cron: true })).status, 200, logs);
+      await delay(250);
+    }
+    assert.deepEqual(delivery.map(row => [row.state, row.attempts, row.user_id, row.endpoint]),
+      [['accepted', 1, 11, correctionDevice.endpoint]]);
+    assert.ok(received.some(push => push.path.endsWith('-correction') && push.vapid && push.size > 15 && push.topic === ''));
+
+    const activities = (await readFeed(owner, '?view=activity')).body.items;
+    assert.equal(activities.filter(item => item.title === 'Pagamento estornado').length, 1);
+    assert.equal(activities.filter(item => item.title === 'Nota registrada').length, 1);
+    assert.ok(activities.some(item => item.title === 'Acesso do cliente atualizado' && item.description === name));
+    assert.ok(activities.some(item => item.title === 'Conta agendada por documento'));
+    assert.doesNotMatch(JSON.stringify(activities), /Estorno financeiro registrado|Assinatura renovada|Baixa registrada por documento|Texto privado|Motivo privado/);
+    assert.equal((await readFeed(owner, '?view=payment')).body.items.filter(item => item.description.includes(name)).length, 1);
+    const [memberFeed, otherFeed] = await Promise.all([readFeed(teammate, '?view=activity'), readFeed(other, '?view=activity')]);
+    assert.ok(memberFeed.body.items.some(item => item.title === 'Acesso do cliente atualizado' && item.description === name));
+    assert.ok(memberFeed.body.items.every(item => !['Pagamento estornado', 'Conta agendada por documento'].includes(item.title)));
+    assert.equal(otherFeed.body.items.length, 0);
+    for (const cookie of [teammate, other, owner]) {
+      assert.equal((await request(systemNotificationRoute, { cookie, body: { action: 'read', key: notice.key } })).status, 200);
+    }
+    const [readActivity] = await conn.execute('SELECT user_id FROM notification_reads WHERE notification_key=?', [notice.key]);
+    assert.deepEqual(readActivity.map(row => row.user_id), [11]);
+    assert.ok((await readFeed(owner, '?view=activity')).body.items.find(item => item.key === notice.key)?.readAt);
+    const legacy = (await request(systemNotificationRoute + '?v=2&view=activity', { cookie: owner })).body.items;
+    assert.equal(legacy.find(item => item.key === notice.key)?.kind, 'billing');
   } finally {
     if (app?.exitCode === null) { app.kill(); await once(app, 'exit').catch(() => undefined); }
     mockPush.closeAllConnections();

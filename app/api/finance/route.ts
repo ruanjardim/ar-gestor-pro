@@ -11,7 +11,7 @@ import { financeComparisonWindows, type FinanceComparison, type FinanceScope } f
 import { allocationSign, cashLines, isReceivable, ledgerCents, openTitles, readCents } from '@/lib/enterprise-finance';
 import { FinanceError, runFinanceAction } from '@/lib/finance-actions';
 import { loadFinanceLedger, type FinanceTx } from '@/lib/finance-ledger';
-import { dispatchPaymentNotification } from '@/lib/operational-push-after';
+import { dispatchOperationalNotifications } from '@/lib/operational-push-after';
 import { isOperationalPayment, queueOperationalPayment } from '@/lib/operational-payment-outbox';
 import { subscriptionEntryLink } from '@/lib/subscription-events';
 
@@ -206,8 +206,9 @@ export async function POST(request: Request) {
             organizationId: user.organizationId, createdBy: user.id, ...values,
             source: 'manual', createdAt: new Date().toISOString(),
           }).$returningId();
-          if (isOperationalPayment({ ...values, source: 'manual' })) await queueOperationalPayment(tx, user.organizationId, created.id, new Date().toISOString());
-          await writeAudit(user, 'create_financial_transaction', 'financial_transaction', created.id, `${status}: ${type}: ${description}`, tx);
+          const queuedPayment = isOperationalPayment({ ...values, source: 'manual' });
+          if (queuedPayment) await queueOperationalPayment(tx, user.organizationId, created.id, new Date().toISOString());
+          await writeAudit(user, 'create_financial_transaction', 'financial_transaction', created.id, `${status}: ${type}: ${description}`, tx, { notify: !queuedPayment });
         });
         if (clientId) await withClientBillingLock(user.organizationId, clientId, create);
         else await create(db);
@@ -215,10 +216,11 @@ export async function POST(request: Request) {
         if (!Number.isInteger(id)) return json({ error: 'Lançamento inválido.' }, 400);
         await changeTransaction(user, id, async (tx, existing) => {
           await tx.update(financialTransactions).set(values).where(transactionScope(user.organizationId, id));
-          if (existing.status === 'planned' && isOperationalPayment({ ...values, source: existing.source })) {
+          const queuedPayment = existing.status === 'planned' && isOperationalPayment({ ...values, source: existing.source });
+          if (queuedPayment) {
             await queueOperationalPayment(tx, user.organizationId, id, new Date().toISOString());
           }
-          await writeAudit(user, 'update_financial_transaction', 'financial_transaction', id, `${status}: ${type}: ${description}`, tx);
+          await writeAudit(user, 'update_financial_transaction', 'financial_transaction', id, `${status}: ${type}: ${description}`, tx, { notify: !queuedPayment });
         });
       }
     } else if (action === 'settleTransaction') {
@@ -234,8 +236,9 @@ export async function POST(request: Request) {
           }
         }
         await tx.update(financialTransactions).set({ status: 'realized', settledDate }).where(transactionScope(user.organizationId, id));
-        if (isOperationalPayment({ ...existing, status: 'realized' })) await queueOperationalPayment(tx, user.organizationId, id, new Date().toISOString());
-        await writeAudit(user, 'settle_financial_transaction', 'financial_transaction', id, `${settledDate}: ${existing.description}`, tx);
+        const queuedPayment = isOperationalPayment({ ...existing, status: 'realized' });
+        if (queuedPayment) await queueOperationalPayment(tx, user.organizationId, id, new Date().toISOString());
+        await writeAudit(user, 'settle_financial_transaction', 'financial_transaction', id, `${settledDate}: ${existing.description}`, tx, { notify: !queuedPayment });
       });
     } else if (action === 'reconcileBalance') {
       await runFinanceAction(user, {
@@ -252,7 +255,7 @@ export async function POST(request: Request) {
     } else {
       return json({ error: 'Ação desconhecida.' }, 400);
     }
-    if (['createTransaction', 'updateTransaction', 'settleTransaction'].includes(action)) dispatchPaymentNotification(user.organizationId);
+    dispatchOperationalNotifications(user.organizationId);
     return json({ ok: true });
   } catch (error) {
     if (error instanceof FinanceError) return json({ error: error.message }, error.status);

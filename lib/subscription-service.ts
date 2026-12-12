@@ -482,7 +482,7 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
       });
     }
     await writeAudit(user, `subscription_${proposal.action}`, 'client', clientId,
-      `Vencimento ${client.dueDate} → ${proposal.nextDueDate}. ${proposal.reason}`, tx);
+      `Vencimento ${client.dueDate} → ${proposal.nextDueDate}. ${proposal.reason}`, tx, { notify: !transactionId || Boolean(existingReceipt) });
     return { ok: true, eventId: event.id, repeated: false };
   }));
 }

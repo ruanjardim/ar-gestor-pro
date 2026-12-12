@@ -3,7 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { getDb } from '@/db';
 import {
   clients, deviceAppLicenses, financeAccounts, financeClassifications, financeEntryDetails, financeOperations, financeReceipts,
-  financialTransactions, organizations,
+  financialTransactions, operationalPaymentOutbox, organizations,
 } from '@/db/schema';
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { isDateKey, saoPauloDateKey } from '@/lib/business-date';
@@ -493,13 +493,16 @@ const handlers: Record<string, (context: Context, body: Form) => Promise<number 
   cancel: (ctx, body) => settleOrCancel(ctx, body, true),
   reverse, account: manageAccount, classification: manageClassification, transfer, reconcile, adjustBalance, attach, reclassify, linkAppExpense,
 };
+const actionsWithPayment = new Set(['postMovement', 'settle', 'document_postMovement', 'document_settle']);
 
 export async function lockFinanceOrganization(tx: FinanceTx, organizationId: number) {
   await tx.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, organizationId)).for('update');
 }
 
 // Call after the organization's financial lock, including when the customer form owns the transaction.
-export async function saveFinanceOperation(tx: FinanceTx, user: SessionUser, body: Form, run: (ctx: Context) => Promise<number | null>) {
+export async function saveFinanceOperation(
+  tx: FinanceTx, user: SessionUser, body: Form, run: (ctx: Context) => Promise<number | null>, options: { notify?: boolean } = {},
+) {
   const requestId = str(body.requestId);
   const action = str(body.action);
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)) {
@@ -523,15 +526,20 @@ export async function saveFinanceOperation(tx: FinanceTx, user: SessionUser, bod
   }
   const detail = str(body.reason) || str(body.reference) || str(body.description) || str(body.name);
   const method = licensePaymentMethod(body.paymentMethod);
+  const [payment] = target && actionsWithPayment.has(action) ? await tx.select({ id: operationalPaymentOutbox.transactionId })
+    .from(operationalPaymentOutbox).where(and(
+      eq(operationalPaymentOutbox.organizationId, user.organizationId), eq(operationalPaymentOutbox.transactionId, target),
+    )).limit(1) : [];
   await writeAudit(user, 'finance_' + action, 'finance_operation', created.id,
-    [target ? '#' + target : '', detail, method ? paymentMethods[method] : ''].filter(Boolean).join(' · '), tx);
+    [target ? '#' + target : '', detail, method ? paymentMethods[method] : ''].filter(Boolean).join(' · '), tx,
+    { notify: options.notify !== false && !payment });
   return { operationId: created.id, replayed: false };
 }
 
 export async function reverseSubscriptionReceipt(tx: FinanceTx, user: SessionUser, id: number, reason: string, requestId: string) {
   const body = { id, reason, requestId, action: 'reverse', origin: 'subscription' };
   const { operationId } = await saveFinanceOperation(tx, user, body, ctx =>
-    reverse(ctx, { ...body, transactionDate: ctx.today }, true));
+    reverse(ctx, { ...body, transactionDate: ctx.today }, true), { notify: false });
   const [result] = await tx.select({ id: financeOperations.targetTransactionId }).from(financeOperations)
     .where(and(eq(financeOperations.organizationId, user.organizationId), eq(financeOperations.id, operationId))).limit(1);
   if (!result?.id) throw new FinanceError('O lançamento de estorno da assinatura não foi encontrado.', 409);

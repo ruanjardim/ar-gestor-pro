@@ -14,7 +14,7 @@ const localDateTime = new Intl.DateTimeFormat('pt-BR', {
 });
 const icons: Record<SystemNotification['kind'], typeof CalendarClock> = {
   billing: CalendarClock, license: KeyRound, receivable: ArrowDownCircle, payable: ArrowUpCircle,
-  payment: CircleCheck, summary: ChartColumn,
+  payment: CircleCheck, summary: ChartColumn, activity: Bell,
 };
 
 export function NotificationCenter({ onNavigate, onOpenPreferences }: {
@@ -42,7 +42,7 @@ export function NotificationCenter({ onNavigate, onOpenPreferences }: {
       controller?.abort();
       controller = new AbortController();
       const { signal } = controller;
-      void requestNotification<NotificationFeed>(`${route}?v=2&view=${view}&page=${page}`, { signal }).then(data => {
+      void requestNotification<NotificationFeed>(`${route}?v=3&view=${view}&page=${page}`, { signal }).then(data => {
         if (signal.aborted) return;
         setUnread(data.unread);
         if (open) {

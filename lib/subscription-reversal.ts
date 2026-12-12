@@ -207,7 +207,7 @@ export async function reverseSubscriptionPayment(user: SessionUser, clientId: nu
       eq(operationalNotifications.organizationId, organizationId), eq(operationalNotifications.eventKey, 'payment:' + receipt.id),
     ));
     await writeAudit(user, 'subscription_reverse_payment', 'client', clientId,
-      `Recebimento #${receipt.id} estornado. Vencimento ${client.dueDate} → ${before.dueDate}. ${reason}`, tx);
+      `Recebimento #${receipt.id} estornado. Vencimento ${client.dueDate} → ${before.dueDate}. ${reason}`, tx, { transactionId: financeReversalId });
     return { ok: true, eventId: record.id, repeated: false };
   }));
 }

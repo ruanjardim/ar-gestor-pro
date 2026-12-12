@@ -1,6 +1,7 @@
 import { and, eq, gt } from 'drizzle-orm';
 import { getDb } from '@/db';
 import { auditLogs, organizations, sessions, users } from '@/db/schema';
+import { operationalActivityRule } from '@/lib/operational-activity-rules';
 
 export type SessionUser = {
   id: number;
@@ -160,7 +161,9 @@ export async function writeAudit(
   entityId?: string | number | null,
   details = '',
   db: Pick<ReturnType<typeof getDb>, 'insert'> = getDb(),
+  options: { notify?: boolean; transactionId?: number } = {},
 ) {
+  const notificationPending = options.notify !== false && Boolean(operationalActivityRule(action));
   await db.insert(auditLogs).values({
     userId: user.id,
     organizationId: user.organizationId,
@@ -169,6 +172,8 @@ export async function writeAudit(
     entityId: entityId == null ? null : String(entityId),
     details: details.slice(0, 500),
     createdAt: new Date().toISOString(),
+    notificationPending,
+    notificationTransactionId: notificationPending ? options.transactionId : null,
   });
 }
 

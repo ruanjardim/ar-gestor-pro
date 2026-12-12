@@ -1,5 +1,15 @@
 # Histórico de atualizações
 
+## [0.8.1] - 2026-12-12
+
+### Corrigido
+
+- Estornos de pagamentos de assinatura geram aviso no sino e Web Push após a confirmação.
+
+### Adicionado
+
+- Operações de clientes, assinaturas, Financeiro, cobranças e administração entram na central de notificações conforme as permissões de cada perfil.
+
 ## [0.8.0] - 2026-12-12
 
 ### Adicionado

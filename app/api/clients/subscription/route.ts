@@ -2,7 +2,7 @@ import { authErrorResponse, ensureSameOrigin, requireUser } from '@/lib/auth';
 import { ensureOperationalNotificationSchema } from '@/db';
 import { FinanceError } from '@/lib/finance-actions';
 import { SubscriptionError } from '@/lib/subscription-planning';
-import { dispatchPaymentNotification } from '@/lib/operational-push-after';
+import { dispatchOperationalNotifications } from '@/lib/operational-push-after';
 import { previewSubscriptionReversal, reverseSubscriptionPayment } from '@/lib/subscription-reversal';
 import {
   commitSubscription, previewSubscription, requireSubscriptionPermission, requireSubscriptionSchema,
@@ -46,11 +46,13 @@ export async function POST(request: Request) {
     if (values.action === 'reverse') {
       if (values.stage === 'preview') return json(await previewSubscriptionReversal(user, clientId));
       if (!await ensureOperationalNotificationSchema()) throw new SubscriptionError('A correção está temporariamente indisponível. Tente novamente.', 503);
-      return json(await reverseSubscriptionPayment(user, clientId, values));
+      const result = await reverseSubscriptionPayment(user, clientId, values);
+      if (!result.repeated) dispatchOperationalNotifications(user.organizationId);
+      return json(result);
     }
     if (values.stage === 'preview') return json(await previewSubscription(user, clientId, values));
     const result = await commitSubscription(user, clientId, values);
-    dispatchPaymentNotification(user.organizationId);
+    if (!result.repeated) dispatchOperationalNotifications(user.organizationId);
     return json(result);
   } catch (error) {
     if (error instanceof FinanceError) return json({ error: error.message }, error.status);

@@ -104,6 +104,8 @@ export const operationalNotifications = mysqlTable('operational_notifications', 
   title: varchar('title', { length: 191 }).notNull(),
   description: text('description').notNull(),
   destination: varchar('destination', { length: 191 }).notNull(),
+  audience: varchar('audience', { length: 16 }).notNull().default('organization'),
+  recipientUserId: int('recipient_user_id'),
   createdAt: varchar('created_at', { length: 35 }).notNull(),
   expiresAt: varchar('expires_at', { length: 35 }),
 }, (table) => [
@@ -245,10 +247,13 @@ export const auditLogs = mysqlTable('audit_logs', {
   entityId: varchar('entity_id', { length: 100 }),
   details: varchar('details', { length: 500 }).notNull().default(''),
   createdAt: varchar('created_at', { length: 35 }).notNull(),
+  notificationPending: boolean('notification_pending').notNull().default(false),
+  notificationTransactionId: int('notification_transaction_id'),
 }, (table) => [
   index('idx_audit_logs_user_id').on(table.userId),
   index('idx_audit_logs_created_at').on(table.createdAt),
   index('idx_audit_logs_organization_id').on(table.organizationId),
+  index('idx_audit_notification_pending').on(table.notificationPending, table.id),
 ]);
 
 export const clientDuplicateDecisions = mysqlTable('client_duplicate_decisions', {

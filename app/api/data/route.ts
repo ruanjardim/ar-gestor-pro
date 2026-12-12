@@ -22,7 +22,7 @@ import { parseClientDevices, type ParsedClientDevice } from '@/lib/client-device
 import { parseAppLicenseDraft, type AppLicense } from '@/lib/app-license';
 import { applyAppLicense, ensureAppLicenseBilling, readCurrentAppLicenses } from '@/lib/app-license-service';
 import { FinanceError, lockFinanceOrganization } from '@/lib/finance-actions';
-import { dispatchPaymentNotification } from '@/lib/operational-push-after';
+import { dispatchOperationalNotifications } from '@/lib/operational-push-after';
 import { queueOperationalPayment } from '@/lib/operational-payment-outbox';
 import type { FinanceTx } from '@/lib/finance-ledger';
 import { parseClientPhones } from '@/lib/client-phone';
@@ -429,10 +429,13 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
         clientId: savedId, decision: 'confirmed_distinct', detection, justification: resolution.justification,
       });
     }
-    if (previousAmount !== undefined && previousAmount !== amount) {
-      await writeAudit(user, 'subscription_price', 'client', savedId, `Valor mensal ${previousAmount.toFixed(2)} → ${amount.toFixed(2)}`, tx);
+    const priceChange = previousAmount !== undefined && previousAmount !== amount
+      ? `Valor mensal ${previousAmount.toFixed(2)} → ${amount.toFixed(2)}` : null;
+    if (priceChange) {
+      await writeAudit(user, 'subscription_price', 'client', savedId, priceChange, tx);
     }
-    await writeAudit(user, updating ? 'update_client' : 'create_client', 'client', savedId, `${name} · ${phones.length} telefone(s)`, tx);
+    await writeAudit(user, updating ? 'update_client' : 'create_client', 'client', savedId,
+      `${name} · ${phones.length} telefone(s)`, tx, { notify: !priceChange });
     return json({ ok: true, id: savedId });
   }), clientId);
 }
@@ -447,7 +450,7 @@ async function legacyRenewal(user: SessionUser, body: Record<string, unknown>) {
     throw new SubscriptionError('Há cobranças planejadas para revisar. Use Receber e renovar na assinatura.', 409);
   }
   const result = await commitSubscription(user, clientId, { ...values, previewToken: preview.token, requestId: randomUUID() });
-  dispatchPaymentNotification(user.organizationId);
+  dispatchOperationalNotifications(user.organizationId);
   return json(result);
 }
 
@@ -461,13 +464,13 @@ export async function POST(request: Request) {
 
     if (action === 'createClient' || action === 'updateClient') {
       const response = await saveClient(user, body, action === 'updateClient');
-      if (response.ok) dispatchPaymentNotification(user.organizationId);
+      if (response.ok) dispatchOperationalNotifications(user.organizationId);
       return response;
     } else if (action === 'deleteClient') {
       const id = validSubscriptionId(body.id);
       await withClientBillingLock(user.organizationId, id, locked => locked.transaction(async tx => {
-        await tx.delete(clients).where(subscriptionClientScope(user.organizationId, id));
-        await writeAudit(user, 'delete_client', 'client', id, '', tx);
+        const [deleted] = await tx.delete(clients).where(subscriptionClientScope(user.organizationId, id));
+        await writeAudit(user, 'delete_client', 'client', id, '', tx, { notify: deleted.affectedRows > 0 });
       }));
     } else if (action === 'renewClient') {
       return await legacyRenewal(user, body);
@@ -494,7 +497,7 @@ export async function POST(request: Request) {
           blockStatus, blockedAt: blockStatus === 'active' ? null : new Date().toISOString(),
         }).where(subscriptionClientScope(user.organizationId, id));
         const label = blockStatus === 'active' ? 'desbloqueado' : blockStatus === 'temporary_blocked' ? 'bloqueio temporário' : 'bloqueio definitivo';
-        await writeAudit(user, 'set_client_block', 'client', id, `${existing.name}: ${label}`, tx);
+        await writeAudit(user, 'set_client_block', 'client', id, `${existing.name}: ${label}`, tx, { notify: existing.blockStatus !== blockStatus });
       }));
     } else if (action === 'setClientBillingRelief') {
       const id = validSubscriptionId(body.id);
@@ -516,7 +519,9 @@ export async function POST(request: Request) {
         const values = { action: 'credit', creditKind: 'courtesy', unit: 'months', quantity: 1, reason };
         const preview = await previewSubscription(user, id, values);
         if (preview.pending.length) throw new SubscriptionError('Revise as cobranças planejadas em Conceder cortesia na assinatura.', 409);
-        return json(await commitSubscription(user, id, { ...values, previewToken: preview.token, requestId: randomUUID() }));
+        const result = await commitSubscription(user, id, { ...values, previewToken: preview.token, requestId: randomUUID() });
+        if (!result.repeated) dispatchOperationalNotifications(user.organizationId);
+        return json(result);
       }
       await withClientBillingLock(user.organizationId, id, locked => locked.transaction(async tx => {
         const existing = await selectClient(tx, user.organizationId, id, true);
@@ -555,15 +560,15 @@ export async function POST(request: Request) {
     } else if (action === 'createCategory') {
       const name = textValue(body.name).trim();
       if (!name) return json({ error: 'Informe o nome da categoria.' }, 400);
-      await db.insert(categories).ignore().values({ organizationId: user.organizationId, name });
-      await writeAudit(user, 'create_category', 'category', null, name);
+      const [created] = await db.insert(categories).ignore().values({ organizationId: user.organizationId, name });
+      await writeAudit(user, 'create_category', 'category', null, name, db, { notify: created.affectedRows > 0 });
     } else if (action === 'deleteCategory') {
       const id = Number(body.id);
       await db.transaction(async (tx) => {
         await tx.update(clients).set({ categoryId: null }).where(and(eq(clients.categoryId, id), eq(clients.organizationId, user.organizationId)));
-        await tx.delete(categories).where(and(eq(categories.id, id), eq(categories.organizationId, user.organizationId)));
+        const [deleted] = await tx.delete(categories).where(and(eq(categories.id, id), eq(categories.organizationId, user.organizationId)));
+        await writeAudit(user, 'delete_category', 'category', id, '', tx, { notify: deleted.affectedRows > 0 });
       });
-      await writeAudit(user, 'delete_category', 'category', id);
     } else if (action === 'createNote') {
       const title = textValue(body.title).trim();
       const content = textValue(body.content).trim();
@@ -572,8 +577,8 @@ export async function POST(request: Request) {
       await writeAudit(user, 'create_note', 'note', created.id, title);
     } else if (action === 'deleteNote') {
       const id = Number(body.id);
-      await db.delete(notes).where(and(eq(notes.id, id), eq(notes.organizationId, user.organizationId)));
-      await writeAudit(user, 'delete_note', 'note', id);
+      const [deleted] = await db.delete(notes).where(and(eq(notes.id, id), eq(notes.organizationId, user.organizationId)));
+      await writeAudit(user, 'delete_note', 'note', id, '', db, { notify: deleted.affectedRows > 0 });
     } else if (action === 'saveSettings') {
       if (!body.values || typeof body.values !== 'object' || Array.isArray(body.values)) {
         return json({ error: 'Configuração inválida.' }, 400);
@@ -592,6 +597,7 @@ export async function POST(request: Request) {
     } else {
       return json({ error: 'Ação desconhecida.' }, 400);
     }
+    dispatchOperationalNotifications(user.organizationId);
     return json({ ok: true });
   } catch (error) {
     if (error instanceof CustomerDuplicateLockTimeoutError) return json({ error: error.message }, 503);

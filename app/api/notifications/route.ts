@@ -24,11 +24,13 @@ export async function GET(request: Request) {
     const feed = await getNotificationFeed(user, {
       requestedPage, filter: Object.hasOwn(notificationFilters, view) ? view as NotificationFilter : 'all', countOnly: view === 'count',
     });
-    if (query.get('v') === '2') return json(feed);
+    const version = query.get('v');
+    if (version === '3') return json(feed);
     // An open tab from the prior release only knows the original icons and navigation targets.
     return json({ ...feed, items: feed.items.map(item => ({
-      ...item, kind: item.kind === 'license' ? 'license' : 'billing',
-      destination: item.destination.page === 'finance' ? { page: 'pending-billing' } : item.destination,
+      ...item, kind: item.kind === 'activity' || (version !== '2' && item.kind !== 'license') ? 'billing' : item.kind,
+      destination: item.destination.page === 'dashboard' || (version !== '2' && item.destination.page === 'finance')
+        ? { page: 'pending-billing' } : item.destination,
     })) });
   } catch (error) {
     return failure(error);

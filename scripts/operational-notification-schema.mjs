@@ -27,29 +27,54 @@ const deviceColumns = {
   last_push_reason: 'varchar(40)',
 };
 
+const auditColumns = { notification_pending: 'boolean NOT NULL DEFAULT false', notification_transaction_id: 'int' };
+const audienceColumns = { audience: "varchar(16) NOT NULL DEFAULT 'organization'", recipient_user_id: 'int' };
+const auditQueueIndex = 'idx_audit_notification_pending';
+
+async function knownColumns(db, table) {
+  const [columns] = await db.query(
+    'SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+    [table],
+  );
+  return new Set(columns.map(column => column.COLUMN_NAME));
+}
+
+async function hasAuditQueueIndex(db) {
+  const [indexes] = await db.query(
+    "SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'audit_logs' AND INDEX_NAME = ? LIMIT 1",
+    [auditQueueIndex],
+  );
+  return indexes.length > 0;
+}
+
+async function ensureColumns(db, table, definitions) {
+  const known = await knownColumns(db, table);
+  for (const [column, definition] of Object.entries(definitions)) {
+    if (!known.has(column)) await db.query('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' ' + definition);
+  }
+}
+
 export async function hasOperationalNotificationSchema(db) {
   const [[row]] = await db.query(
     "SELECT COUNT(*) AS total FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() " +
     "AND TABLE_NAME IN ('operational_notifications', 'operational_push_deliveries', 'operational_payment_outbox')",
   );
-  const [columns] = await db.query(
-    'SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
-    ['billing_push_subscriptions'],
-  );
-  const known = new Set(columns.map(column => column.COLUMN_NAME));
-  return Number(row?.total) === statements.length && Object.keys(deviceColumns).every(name => known.has(name));
+  if (Number(row?.total) !== statements.length) return false;
+  const [devices, audit, audience, indexed] = await Promise.all([
+    knownColumns(db, 'billing_push_subscriptions'), knownColumns(db, 'audit_logs'),
+    knownColumns(db, 'operational_notifications'), hasAuditQueueIndex(db),
+  ]);
+  return indexed && Object.keys(deviceColumns).every(name => devices.has(name))
+    && Object.keys(auditColumns).every(name => audit.has(name))
+    && Object.keys(audienceColumns).every(name => audience.has(name));
 }
 
 export async function applyOperationalNotificationSchema(db) {
-  const [columns] = await db.query(
-    'SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
-    ['billing_push_subscriptions'],
-  );
-  const known = new Set(columns.map(column => column.COLUMN_NAME));
-  for (const [column, definition] of Object.entries(deviceColumns)) {
-    if (!known.has(column)) {
-      await db.query('ALTER TABLE billing_push_subscriptions ADD COLUMN ' + column + ' ' + definition);
-    }
-  }
+  await ensureColumns(db, 'billing_push_subscriptions', deviceColumns);
   for (const statement of statements) await db.query(statement + ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci');
+  await ensureColumns(db, 'operational_notifications', audienceColumns);
+  await ensureColumns(db, 'audit_logs', auditColumns);
+  if (!await hasAuditQueueIndex(db)) {
+    await db.query('ALTER TABLE audit_logs ADD INDEX ' + auditQueueIndex + ' (notification_pending, id)');
+  }
 }

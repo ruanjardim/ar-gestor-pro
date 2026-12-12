@@ -1,7 +1,7 @@
 import { and, asc, eq, gt, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { ensureAppLicenseSchema, ensureClientDevicesSchema, ensureEnterpriseFinanceSchema, ensureFinanceDocumentSchema, ensureFinancialPlanningSchema, ensureOperationalNotificationSchema, ensureSubscriptionBillingSchema, withBillingPushJobLock, type Database } from '@/db';
 import {
-  billingPushSubscriptions as subscriptions, categories, clientDevices, clients, clientSubscriptions, deviceAppLicenses,
+  auditLogs, billingPushSubscriptions as subscriptions, categories, clientDevices, clients, clientSubscriptions, deviceAppLicenses,
   financeClassifications, financeDocumentDetails, financeEntryDetails, financeReceipts, financialTransactions as ledger,
   operationalNotifications as notifications, operationalPaymentOutbox as payments, operationalPushDeliveries as deliveries, organizations, users,
 } from '@/db/schema';
@@ -11,6 +11,8 @@ import { billingVapidDetails, pushErrorReason, pushErrorStatus, sendBillingPush 
 import { isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { allocationSign, cashDate, financeSources, isReceivable, ledgerCents, openTitles } from '@/lib/enterprise-finance';
 import { loadFinanceLedger, type FinanceTx } from '@/lib/finance-ledger';
+import { mayReceiveNotification } from '@/lib/notification-audience';
+import { activityNotice, pendingOperationalActivities } from '@/lib/operational-activity-queue';
 import { isOperationalPayment } from '@/lib/operational-payment-outbox';
 import { noticeDate, noticeMoney, operationalSummary, publicNotificationText, reminderNotice, type NoticeDraft, type OutstandingNotice } from '@/lib/operational-notification-rules';
 import { paymentMethods, isSubscriptionCharge, chargeAllowed } from '@/lib/subscription-billing';
@@ -21,6 +23,8 @@ const expires = (now: Date, ms: number) => new Date(now.getTime() + ms).toISOStr
 const paymentLabel = (value?: string | null) => value && Object.hasOwn(paymentMethods, value)
   ? paymentMethods[value as keyof typeof paymentMethods] : value ?? '';
 const compact = (value: string, size: number) => value.replace(/\s+/g, ' ').trim().slice(0, size);
+const deviceOwner = { id: users.id, role: users.role, financeAccess: users.financeAccess, platformAdmin: users.isPlatformAdmin };
+const isDueReminder = (kind: string) => kind === 'receivable' || kind === 'payable';
 
 async function outstandingNotices(db: Database, organizationId: number, day: string) {
   return db.transaction(async tx => {
@@ -80,7 +84,7 @@ async function outstandingNotices(db: Database, organizationId: number, day: str
 }
 
 async function activeDevices(tx: FinanceTx, organizationId: number) {
-  return tx.select({ id: subscriptions.id }).from(subscriptions)
+  return tx.select({ id: subscriptions.id, owner: deviceOwner }).from(subscriptions)
     .innerJoin(users, and(eq(users.id, subscriptions.userId), eq(users.organizationId, organizationId)))
     .where(and(eq(subscriptions.organizationId, organizationId), isNull(subscriptions.revokedAt), eq(users.status, 'active')));
 }
@@ -95,11 +99,13 @@ async function publish(tx: FinanceTx, organizationId: number, drafts: NoticeDraf
       ...draft, organizationId, description: compact(draft.description, 1400), createdAt: iso, expiresAt: draft.kind === 'summary' ? null : until,
     }))).onDuplicateKeyUpdate({ set: { id: sql`id` } });
     if (!devices.length) continue;
-    const rows = await tx.select({ id: notifications.id }).from(notifications).where(and(
+    const rows = await tx.select({
+      id: notifications.id, audience: notifications.audience, recipientUserId: notifications.recipientUserId,
+    }).from(notifications).where(and(
       eq(notifications.organizationId, organizationId), eq(notifications.createdAt, iso),
       inArray(notifications.eventKey, slice.filter(draft => draft.kind !== 'summary').map(draft => draft.eventKey)),
     ));
-    const work = rows.flatMap(row => devices.map(device => ({
+    const work = rows.flatMap(row => devices.filter(device => mayReceiveNotification(row.audience, row.recipientUserId, device.owner)).map(device => ({
       notificationId: row.id, subscriptionId: device.id, nextAttemptAt: iso,
     })));
     for (let offset = 0; offset < work.length; offset += 400) {
@@ -107,6 +113,25 @@ async function publish(tx: FinanceTx, organizationId: number, drafts: NoticeDraf
     }
   }
   return drafts.length;
+}
+
+async function enqueueActivities(db: Database, now: Date, organizationId?: number) {
+  return db.transaction(async tx => {
+    const rows = await pendingOperationalActivities(tx, now.toISOString(), organizationId);
+    if (!rows.length) return 0;
+    const groups = new Map<number, NoticeDraft[]>();
+    for (const row of rows) {
+      const draft = activityNotice(row);
+      if (!draft) continue;
+      const drafts = groups.get(row.organizationId) ?? [];
+      drafts.push(draft);
+      groups.set(row.organizationId, drafts);
+    }
+    let created = 0;
+    for (const [org, drafts] of groups) created += await publish(tx, org, drafts, now, expires(now, dayMs));
+    await tx.update(auditLogs).set({ notificationPending: false }).where(inArray(auditLogs.id, rows.map(row => row.id)));
+    return created;
+  });
 }
 
 async function enqueuePayments(db: Database, now: Date, organizationId?: number) {
@@ -185,6 +210,7 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
   const iso = now.toISOString();
   const result = await withBillingPushJobLock(async db => {
     const totals = { created: await enqueuePayments(db, now, organizationId), accepted: 0, retrying: 0, failed: 0, expired: 0, skipped: 0 };
+    totals.created += await enqueueActivities(db, now, organizationId);
     const dueByOrg = new Map<number, Promise<OutstandingNotice[]>>();
     function outstanding(org: number) {
       if (!dueByOrg.has(org)) dueByOrg.set(org, outstandingNotices(db, org, day));
@@ -238,7 +264,7 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
       .innerJoin(users, and(eq(users.id, subscriptions.userId), eq(users.organizationId, notifications.organizationId), eq(users.status, 'active')))
       .innerJoin(organizations, and(eq(organizations.id, notifications.organizationId), eq(organizations.status, 'active')))
       .where(and(eq(deliveries.state, 'pending'), lte(deliveries.nextAttemptAt, iso), gt(notifications.expiresAt, iso), isNull(subscriptions.revokedAt),
-        organizationId ? and(eq(notifications.organizationId, organizationId), eq(notifications.kind, 'payment')) : undefined))
+        organizationId ? and(eq(notifications.organizationId, organizationId), inArray(notifications.kind, ['payment', 'activity'])) : undefined))
       .orderBy(asc(deliveries.nextAttemptAt), asc(deliveries.id)).limit(48);
     const dueEvents = new Map<number, Promise<Map<string, NoticeDraft>>>();
     function validReminders(org: number) {
@@ -251,13 +277,13 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
     for (let index = 0; index < queue.length; index += 8) {
       // The advisory lock owns a single connection; resolve ledger reads before fan-out.
       const batch = queue.slice(index, index + 8);
-      for (const org of new Set(batch.filter(task => task.event.kind !== 'payment').map(task => task.event.organizationId))) {
+      for (const org of new Set(batch.filter(task => isDueReminder(task.event.kind)).map(task => task.event.organizationId))) {
         await validReminders(org).catch(() => undefined);
       }
       await Promise.all(batch.map(async task => {
         const filter = eq(deliveries.id, task.id);
         let message: Pick<NoticeDraft, 'title' | 'description' | 'destination'> | undefined = task.event;
-        if (task.event.kind !== 'payment') {
+        if (isDueReminder(task.event.kind)) {
           try { message = (await validReminders(task.event.organizationId)).get(task.event.eventKey); }
           catch { totals.failed += 1; return; }
           if (!message) {
@@ -270,11 +296,15 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
         const nextAttemptAt = expires(now, [2, 5, 15][Math.min(attempt - 1, 2)] * 60_000);
         await db.update(deliveries).set({ attempts: attempt, nextAttemptAt, state: attempt >= 4 ? 'failed' : 'pending' }).where(filter);
         const scope = and(eq(subscriptions.id, task.device.id), eq(subscriptions.endpointHash, task.device.endpointHash), isNull(subscriptions.revokedAt));
-        const [valid] = await db.select({ id: subscriptions.id }).from(subscriptions)
+        const [valid] = await db.select({ owner: deviceOwner }).from(subscriptions)
           .innerJoin(users, and(eq(users.id, subscriptions.userId), eq(users.organizationId, subscriptions.organizationId), eq(users.status, 'active')))
           .innerJoin(notifications, and(eq(notifications.id, task.event.id), gt(notifications.expiresAt, new Date().toISOString())))
           .where(scope).limit(1);
-        if (!valid) return;
+        if (!valid || !mayReceiveNotification(task.event.audience, task.event.recipientUserId, valid.owner)) {
+          await db.update(deliveries).set({ state: 'skipped' }).where(filter);
+          totals.skipped += 1;
+          return;
+        }
         let status: number;
         try {
           const response = await sendBillingPush({
@@ -283,7 +313,7 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
             // The previous installed worker already accepts numeric billing tags.
             title: message.title, body: compact(message.description, 900), tag: 'billing-6' + String(task.event.id).padStart(12, '0'),
             href: message.destination, timestamp: Date.parse(task.event.createdAt),
-          }, task.event.kind === 'payment' ? 3600 : 600);
+          }, isDueReminder(task.event.kind) ? 600 : 3600);
           status = response.statusCode;
         } catch (error) {
           const status = pushErrorStatus(error);

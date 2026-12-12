@@ -1,19 +1,23 @@
-import { and, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { getDb } from '@/db';
 import { notificationReads as reads, operationalNotifications as events } from '@/db/schema';
 import type { SessionUser } from '@/lib/auth';
 import { billingAlertText, type BillingNotice } from '@/lib/billing-alerts';
 import { countBillingNotices, listBillingNotices, markBillingRead } from '@/lib/billing-push';
+import { sharedNotificationAudiences } from '@/lib/notification-audience';
 import { noticeMoney } from '@/lib/operational-notification-rules';
 import { parseNotificationPath, type NotificationFeed, type NotificationFilter, type SystemNotification } from '@/lib/system-notifications';
 
-type Owner = Pick<SessionUser, 'id' | 'organizationId'>;
+type Owner = Pick<SessionUser, 'id' | 'organizationId' | 'role' | 'financeAccess' | 'platformAdmin'>;
 const pageSize = 25;
 const columns = {
   id: events.id, kind: events.kind, tone: events.tone, title: events.title, description: events.description,
   createdAt: events.createdAt, destination: events.destination, readAt: reads.readAt,
 };
-const eventScope = (user: Owner) => eq(events.organizationId, user.organizationId);
+const eventScope = (user: Owner) => and(eq(events.organizationId, user.organizationId), or(
+  inArray(events.audience, sharedNotificationAudiences(user)),
+  and(eq(events.audience, 'personal'), eq(events.recipientUserId, user.id)),
+));
 const joinRead = (user: Owner) => and(eq(reads.organizationId, user.organizationId), eq(reads.userId, user.id),
   eq(reads.notificationKey, sql`CONCAT('op:', ${events.id})`));
 
@@ -84,7 +88,7 @@ export async function markSystemNotificationsRead(user: Owner, key?: string) {
       INSERT INTO notification_reads (organization_id, user_id, notification_key, read_at)
       SELECT ${user.organizationId}, ${user.id}, CONCAT('op:', id), ${at}
       FROM operational_notifications
-      WHERE organization_id = ${user.organizationId} ${id ? sql`AND id = ${id}` : sql.empty()}
+      WHERE ${eventScope(user)} ${id ? sql`AND id = ${id}` : sql.empty()}
       ON DUPLICATE KEY UPDATE read_at = notification_reads.read_at
     `);
     if (!key) await markBillingRead(user, undefined, db);

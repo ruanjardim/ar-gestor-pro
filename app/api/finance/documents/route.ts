@@ -4,7 +4,7 @@ import { FinanceError } from '@/lib/finance-actions';
 import { maxDocumentBytes } from '@/lib/finance-document-fields';
 import { verifyDocumentFile } from '@/lib/finance-document-file';
 import { deleteFinanceDocument, documentId, FinanceDocumentDuplicate, inspectFinanceDocument, readStoredFinanceDocument, storeFinanceDocument } from '@/lib/finance-documents';
-import { dispatchPaymentNotification } from '@/lib/operational-push-after';
+import { dispatchOperationalNotifications } from '@/lib/operational-push-after';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -91,7 +91,7 @@ export async function PUT(request: Request) {
     const review = objectFrom(fields);
     if (review.confirmed !== true) throw new FinanceError('Confirme a inclusão do comprovante.');
     const result = await storeFinanceDocument(user, review, await verifyDocumentFile(file));
-    if (!result.replayed && (review.mode === 'postMovement' || review.mode === 'settle')) dispatchPaymentNotification(user.organizationId);
+    if (!result.replayed) dispatchOperationalNotifications(user.organizationId);
     return json(result);
   } catch (error) { return failure(error); }
 }
@@ -101,6 +101,8 @@ export async function DELETE(request: Request) {
     const user = await financeDocumentUser(request);
     const id = documentId(new URL(request.url).searchParams.get('receipt'))!;
     const body = objectFrom((await boundedBody(request, maxFieldsBytes)).toString('utf8'));
-    return json(await deleteFinanceDocument(user, id, body));
+    const result = await deleteFinanceDocument(user, id, body);
+    if (!result.replayed) dispatchOperationalNotifications(user.organizationId);
+    return json(result);
   } catch (error) { return failure(error); }
 }

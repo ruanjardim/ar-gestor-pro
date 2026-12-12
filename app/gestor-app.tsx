@@ -929,6 +929,10 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
               <div><strong>{currentUser.name}</strong><small>{currentUser.role==='master'?'Master':'Colaborador'}</small></div>
             </button>
             <NotificationCenter onOpenPreferences={openNotificationPreferences} onNavigate={async destination => {
+              if (destination.page === 'dashboard') {
+                selectView('dashboard');
+                return;
+              }
               if (destination.page === 'pending-billing') {
                 if (selectView('due')) setPendingOnly(true);
                 return;
