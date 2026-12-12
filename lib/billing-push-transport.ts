@@ -4,6 +4,12 @@ import { notificationPath, parseNotificationPath } from './system-notifications.
 
 const appOrigin = 'https://argestorpro.com.br';
 const publicPushHosts = new Set(['fcm.googleapis.com', 'updates.push.services.mozilla.com']);
+const applePushReasons = new Set([
+  'BadTtl', 'BadUrgency', 'BadWebPushRequest', 'BadWebPushTopic', 'VapidPkHashMismatch',
+  'BadAuthorizationHeader', 'BadJwtToken', 'BadVapidPublicKey', 'BadPath', 'MethodNotAllowed',
+  'PayloadTooLarge', 'TooManyRequests', 'IdleTimeout', 'InternalServerError', 'ServiceUnavailable', 'Shutdown',
+]);
+const isApplePushHost = (hostname: string) => hostname.endsWith('.push.apple.com');
 
 export type DeviceSubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
 type PushPayload = { title: string; body: string; tag: string; href?: string; timestamp?: number };
@@ -12,7 +18,7 @@ export function parsePushEndpoint(input: unknown) {
   if (typeof input !== 'string' || !input.length || input.length > 4096) return null;
   try {
     const url = new URL(input);
-    const accepted = publicPushHosts.has(url.hostname) || url.hostname.endsWith('.push.apple.com')
+    const accepted = publicPushHosts.has(url.hostname) || isApplePushHost(url.hostname)
       || url.hostname.endsWith('.notify.windows.com');
     return accepted && url.protocol === 'https:' && !url.port && !url.username && !url.password && !url.hash ? url.href : null;
   } catch {
@@ -96,11 +102,25 @@ export function serializeBillingPush(payload: PushPayload) {
 export function sendBillingPush(subscription: DeviceSubscription, payload: PushPayload, ttl = 600, urgency: 'normal' | 'high' = 'normal') {
   const vapidDetails = billingVapidDetails();
   if (!vapidDetails || !parseDeviceSubscription(subscription)) throw new Error('Web Push indisponível.');
+  const apple = isApplePushHost(new URL(subscription.endpoint).hostname);
   return webPush.sendNotification(subscription, serializeBillingPush(payload), {
-    vapidDetails, TTL: ttl, timeout: 6_000, topic: payload.tag, urgency,
+    vapidDetails, TTL: ttl, timeout: 6_000, urgency,
+    // Apple can reject the HTTP Topic. The payload still carries the device-side tag.
+    ...(apple ? {} : { topic: payload.tag }),
   });
 }
 
 export function pushErrorStatus(error: unknown) {
   return error && typeof error === 'object' && 'statusCode' in error && typeof error.statusCode === 'number' ? error.statusCode : 0;
+}
+
+export function pushErrorReason(error: unknown, endpoint: string): string | null {
+  if (!error || typeof error !== 'object' || !('body' in error) || typeof error.body !== 'string' || error.body.length > 1024) return null;
+  try {
+    if (!isApplePushHost(new URL(endpoint).hostname)) return null;
+    const reason = JSON.parse(error.body)?.reason;
+    return typeof reason === 'string' && applePushReasons.has(reason) ? reason : null;
+  } catch {
+    return null;
+  }
 }

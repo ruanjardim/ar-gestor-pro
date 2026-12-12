@@ -108,10 +108,11 @@ async function checkDocumentReading(page, { images = true } = {}) {
   await scan.waitFor({ state: 'hidden' });
 }
 
-function subscription(name) {
+function subscription(name, apple = false) {
   const key = createECDH('prime256v1');
   key.generateKeys();
-  return { endpoint: `https://fcm.googleapis.com/fcm/send/ar-gestor-qa-${name}`,
+  const origin = apple ? 'https://web.push.apple.com' : 'https://fcm.googleapis.com/fcm/send';
+  return { endpoint: `${origin}/ar-gestor-qa-${name}`,
     keys: { p256dh: key.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') } };
 }
 
@@ -265,7 +266,7 @@ async function checkNotificationDevicePreferences(page, browser) {
     let permission = 'default';
     let current = null;
     let enrollments = 0;
-    const registration = { active: { scriptURL: location.origin + '/billing-push-worker.js' }, pushManager: {
+    const registration = { scope: location.origin + '/', active: { scriptURL: location.origin + '/billing-push-worker.js' }, pushManager: {
       getSubscription: async () => current,
       subscribe: async ({ applicationServerKey }) => {
         if (navigator.userActivation && !navigator.userActivation.isActive) throw new Error('Inscreva diretamente no toque.');
@@ -305,15 +306,21 @@ async function checkNotificationDevicePreferences(page, browser) {
   const preferences = page.locator('main');
   await preferences.getByText('Aguardando autorização', { exact: true }).waitFor();
   await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).click();
-  await preferences.getByText(/Ativa · dispositivo/).waitFor();
+  await preferences.getByText(/Ativo · dispositivo/).waitFor();
+  assert.equal(await preferences.locator('.notification-diagnostics div').filter({ hasText: 'Versão do Service Worker' }).locator('dd').innerText(), '2');
+  assert.equal(await preferences.locator('.notification-diagnostics div').filter({ hasText: 'Escopo do Service Worker' }).locator('dd').innerText(), '/');
+  await preferences.getByRole('button', { name: 'Sincronizar este aparelho' }).click();
+  await preferences.getByText('Inscrição sincronizada com o servidor.', { exact: true }).waitFor();
   const remote = preferences.getByRole('button', { name: /^Enviar teste para/ });
   assert.ok(await remote.first().isEnabled());
   await preferences.getByRole('button', { name: 'Enviar notificação de teste' }).click();
   await preferences.getByText(/O serviço Web Push aceitou o teste/).waitFor();
+  assert.equal(await preferences.locator('.notification-diagnostics div').filter({ hasText: 'Resultado do último disparo' }).locator('dd').innerText(),
+    'HTTP 201 · Aceito pelo serviço');
   await preferences.getByRole('button', { name: 'Recriar inscrição' }).click();
   await preferences.getByText('Toque em Ativar neste aparelho para criar uma nova inscrição.', { exact: true }).waitFor();
   await preferences.getByRole('button', { name: 'Ativar neste aparelho' }).click();
-  await preferences.getByText(/Ativa · dispositivo/).waitFor();
+  await preferences.getByText(/Ativo · dispositivo/).waitFor();
   await capturePage(page);
   await preferences.getByRole('listitem').filter({ hasText: '· Atual' }).getByRole('button', { name: 'Remover', exact: true }).click();
   await preferences.getByText('Inscrição removida.', { exact: true }).waitFor();
@@ -567,6 +574,13 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     request.on('data', chunk => { size += chunk.length; });
     request.on('end', () => {
       received.push({ path: request.url, size, vapid: request.headers.authorization?.startsWith('vapid '), topic: request.headers.topic ?? '', urgency: request.headers.urgency });
+      if (request.url.startsWith('/ar-gestor-qa-') && (request.headers.topic || request.url.endsWith('-apple-rejected'))) {
+        response.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({
+          reason: request.headers.topic ? 'BadWebPushTopic' : 'BadWebPushRequest',
+          details: 'Informação confidencial do provedor',
+        }));
+        return;
+      }
       response.writeHead(request.url.endsWith('-expired') ? 410 : 201).end();
     });
   });
@@ -678,7 +692,8 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     assert.equal((await request(jobRoute, { body: {} })).status, 401);
     const device = subscription('active');
     const expired = subscription('expired');
-    for (const [cookie, endpoint] of [[owner, device], [owner, expired], [teammate, subscription('member')], [empty, subscription('without-bills')]]) {
+    const appleDevice = subscription('member', true);
+    for (const [cookie, endpoint] of [[owner, device], [owner, expired], [teammate, appleDevice], [empty, subscription('without-bills')]]) {
       assert.equal((await action(cookie, { action: 'subscribe', subscription: endpoint })).status, 200);
     }
     assert.equal((await action(owner, { action: 'preferences', preferences: { enabled: false } })).status, 409);
@@ -703,18 +718,35 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     }
     assert.equal(afterJob.body.created, 0, JSON.stringify(afterJob.body));
     assert.ok(received.every(push => push.vapid && push.size > 15));
-    for (const deviceName of ['active', 'member']) {
-      const topics = received.filter(push => push.path.endsWith('-' + deviceName) && push.topic.startsWith('billing-6')).map(push => push.topic);
-      assert.equal(topics.length, 5);
-      assert.equal(new Set(topics).size, 5);
-    }
+    const topics = received.filter(push => push.path.endsWith('-active') && push.topic.startsWith('billing-6')).map(push => push.topic);
+    assert.equal(topics.length, 5);
+    assert.equal(new Set(topics).size, 5);
+    const applePushes = received.filter(push => push.path.endsWith('-member'));
+    assert.equal(applePushes.length, 5);
+    assert.ok(applePushes.every(push => !push.topic));
     const stale = await action(owner, { action: 'device', endpoint: expired.endpoint });
     assert.deepEqual(stale.body, { registered: false, id: null, needsRenewal: true });
     assert.equal((await action(owner, { action: 'subscribe', subscription: expired })).status, 409);
     const diagnostics = await request(notificationRoute + '?view=devices', { cookie: owner });
     assert.equal(diagnostics.body.devices.length, 1);
     assert.ok(diagnostics.body.devices[0].lastContactAt);
+    assert.ok(diagnostics.body.devices[0].lastSyncedAt);
+    assert.ok(diagnostics.body.devices[0].lastPushAt);
     assert.doesNotMatch(JSON.stringify(diagnostics.body.devices), /endpoint|authSecret/);
+
+    const appleTest = await action(teammate, { action: 'test', endpoint: appleDevice.endpoint });
+    assert.deepEqual(appleTest.body, { accepted: true, status: 201 });
+    const rejectedApple = subscription('apple-rejected', true);
+    assert.equal((await action(empty, { action: 'subscribe', subscription: rejectedApple })).status, 200);
+    const rejected = await action(empty, { action: 'test', endpoint: rejectedApple.endpoint });
+    assert.equal(rejected.status, 502);
+    assert.match(rejected.body.error, /HTTP 400 · BadWebPushRequest/);
+    const failedDevice = (await request(notificationRoute + '?view=devices', { cookie: empty }))
+      .body.devices.find(item => item.lastPushStatus === 400);
+    assert.equal(failedDevice?.lastPushReason, 'BadWebPushRequest');
+    assert.ok(failedDevice?.lastPushAt);
+    assert.doesNotMatch(JSON.stringify([failedDevice, rejected.body]), /confidencial|endpoint|authSecret/);
+    assert.equal((await action(empty, { action: 'unsubscribe', endpoint: rejectedApple.endpoint })).status, 200);
 
     const readFeed = (cookie, query = '') => request(systemNotificationRoute + '?v=2' + (query ? '&' + query.slice(1) : ''), { cookie });
     const [feed, isolated, sharedCompany] = await Promise.all([readFeed(owner), readFeed(other), readFeed(teammate)]);
@@ -854,7 +886,10 @@ void test('central com MySQL descartável, Web Push, proteção por empresa e Wh
     for (let attempt = 0; attempt < 12; attempt += 1) {
       const assertions = (await readFeed(teammate, '?view=payment')).body.items;
       if (assertions.some(item => item.description.includes('22,00'))) break;
-      if (attempt === 11) assert.fail('Não houve confirmação automática do recebimento.');
+      if (attempt === 11) assert.fail('O recebimento não foi notificado após o processamento agendado.\n' + logs);
+      // Consecutive payments can share the delivery lock. Exercise the cron fallback
+      // when the post-response callback leaves the second payment queued.
+      if (attempt >= 3) assert.equal((await request(jobRoute, { body: {}, cron: true })).status, 200, logs);
       await delay(350);
     }
   } finally {

@@ -17,8 +17,15 @@ const statements = [
     "transaction_id int PRIMARY KEY, organization_id int NOT NULL, " +
     "queued_at varchar(35) NOT NULL, INDEX idx_operational_payment_org (organization_id, queued_at))",
 ];
-const deviceColumns = ['registered_at', 'last_contact_at', 'device_label', 'last_push_status'];
-const columnDefinitions = ['varchar(35)', 'varchar(35)', "varchar(80) NOT NULL DEFAULT ''", 'int'];
+const deviceColumns = {
+  registered_at: 'varchar(35)',
+  last_contact_at: 'varchar(35)',
+  device_label: "varchar(80) NOT NULL DEFAULT ''",
+  last_push_status: 'int',
+  last_synced_at: 'varchar(35)',
+  last_push_at: 'varchar(35)',
+  last_push_reason: 'varchar(40)',
+};
 
 export async function hasOperationalNotificationSchema(db) {
   const [[row]] = await db.query(
@@ -30,7 +37,7 @@ export async function hasOperationalNotificationSchema(db) {
     ['billing_push_subscriptions'],
   );
   const known = new Set(columns.map(column => column.COLUMN_NAME));
-  return Number(row?.total) === statements.length && deviceColumns.every(name => known.has(name));
+  return Number(row?.total) === statements.length && Object.keys(deviceColumns).every(name => known.has(name));
 }
 
 export async function applyOperationalNotificationSchema(db) {
@@ -39,9 +46,9 @@ export async function applyOperationalNotificationSchema(db) {
     ['billing_push_subscriptions'],
   );
   const known = new Set(columns.map(column => column.COLUMN_NAME));
-  for (const [index, column] of deviceColumns.entries()) {
+  for (const [column, definition] of Object.entries(deviceColumns)) {
     if (!known.has(column)) {
-      await db.query('ALTER TABLE billing_push_subscriptions ADD COLUMN ' + column + ' ' + columnDefinitions[index]);
+      await db.query('ALTER TABLE billing_push_subscriptions ADD COLUMN ' + column + ' ' + definition);
     }
   }
   for (const statement of statements) await db.query(statement + ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci');

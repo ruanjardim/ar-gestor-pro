@@ -3,7 +3,7 @@ import { and, count, desc, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import { getDb, type Database } from '@/db';
 import { billingPushNotifications, billingPushPreferences, billingPushSubscriptions, users } from '@/db/schema';
 import { defaultBillingPreferences, type BillingInbox, type BillingNotificationSettings } from '@/lib/billing-alerts';
-import { billingVapidDetails, pushEndpointHash, pushErrorStatus, sendBillingPush, type DeviceSubscription } from '@/lib/billing-push-transport';
+import { billingVapidDetails, pushEndpointHash, pushErrorReason, pushErrorStatus, sendBillingPush, type DeviceSubscription } from '@/lib/billing-push-transport';
 
 type Owner = { id: number; organizationId: number };
 
@@ -81,7 +81,8 @@ export async function billingDeviceDiagnostics(user: Owner) {
   const devices = await getDb().select({
     id: billingPushSubscriptions.id, label: billingPushSubscriptions.deviceLabel,
     registeredAt: billingPushSubscriptions.registeredAt, lastContactAt: billingPushSubscriptions.lastContactAt,
-    lastPushStatus: billingPushSubscriptions.lastPushStatus,
+    lastSyncedAt: billingPushSubscriptions.lastSyncedAt, lastPushAt: billingPushSubscriptions.lastPushAt,
+    lastPushStatus: billingPushSubscriptions.lastPushStatus, lastPushReason: billingPushSubscriptions.lastPushReason,
   }).from(billingPushSubscriptions).where(and(deviceOwner(user), isNull(billingPushSubscriptions.revokedAt)))
     .orderBy(desc(billingPushSubscriptions.id));
   return { devices, vapidPublicKey: billingVapidDetails()?.publicKey ?? null };
@@ -118,7 +119,7 @@ export async function registerBillingDevice(user: Owner, subscription: DeviceSub
       .where(and(owner, eq(billingPushSubscriptions.endpointHash, endpointHash))).limit(1).for('update');
     if (!claimed) throw new BillingPushError('Remova a inscrição deste navegador e tente ativá-la novamente.', 409);
     if (claimed.revokedAt && expiredStatus(claimed.status)) throw new BillingPushError('A inscrição venceu. Recrie a inscrição no aparelho.', 409);
-    await db.update(billingPushSubscriptions).set({ ...values, registeredAt: claimed.registeredAt ?? at, revokedAt: null })
+    await db.update(billingPushSubscriptions).set({ ...values, registeredAt: claimed.registeredAt ?? at, lastSyncedAt: at, revokedAt: null })
       .where(and(owner, eq(billingPushSubscriptions.id, claimed.id)));
     return claimed.id;
   });
@@ -145,6 +146,7 @@ export async function renewBillingDevice(user: Owner, previousEndpoint: string, 
     if (other && other.id !== current.id) throw new BillingPushError('A inscrição precisa ser atualizada no aparelho.', 409);
     await tx.update(billingPushSubscriptions).set({
       endpoint: subscription.endpoint, endpointHash, p256dh: subscription.keys.p256dh, authSecret: subscription.keys.auth,
+      lastSyncedAt: new Date().toISOString(),
     }).where(scope);
   });
 }
@@ -166,29 +168,34 @@ export async function testBillingDevice(user: Owner, target: string | number) {
     or(isNull(billingPushSubscriptions.lastTestAt), lt(billingPushSubscriptions.lastTestAt, new Date(Date.now() - 60_000).toISOString())),
   ));
   if (!updated.affectedRows) throw new BillingPushError('Aguarde um minuto para enviar outro teste.', 429);
+  let status: number;
   try {
     const response = await sendBillingPush(toDeviceSubscription(device), {
       title: 'AR Gestor Pro — Teste de notificação',
       body: 'Notificação de teste do AR Gestor Pro.',
       tag: 'billing-7' + randomBytes(8).readBigUInt64BE().toString(),
     }, 300, 'high');
-    const status = response.statusCode;
-    await db.update(billingPushSubscriptions).set({ lastContactAt: new Date().toISOString(), lastPushStatus: status }).where(scope);
-    return { accepted: true, status };
+    status = response.statusCode;
   } catch (error) {
     const status = pushErrorStatus(error);
+    const reason = pushErrorReason(error, device.endpoint);
+    const at = new Date().toISOString();
     await db.update(billingPushSubscriptions).set({
-      lastPushStatus: status,
-      ...(expiredStatus(status) ? { revokedAt: new Date().toISOString() } : {}),
+      lastPushAt: at, lastPushStatus: status, lastPushReason: reason,
+      ...(expiredStatus(status) ? { revokedAt: at } : {}),
     }).where(scope);
+    const result = status ? ' (HTTP ' + status + (reason ? ' · ' + reason : '') + ')' : '';
     if (expiredStatus(status)) {
-      throw new BillingPushError('A inscrição expirou. Abra o AR Gestor Pro no aparelho e recrie a inscrição.', 409);
+      throw new BillingPushError('A inscrição expirou' + result + '. Abra o AR Gestor Pro no aparelho e recrie a inscrição.', 409);
     }
-    console.warn('[billing-push] Falha no envio de teste.', { status });
+    console.warn('[billing-push] Falha no envio de teste.', { deviceId: device.id, status, reason });
     if (status === 401 || status === 403) {
-      throw new BillingPushError('O serviço recusou a inscrição deste aparelho. Recrie a inscrição e envie outro teste.', 502);
+      throw new BillingPushError('O serviço recusou a inscrição deste aparelho' + result + '. Recrie a inscrição e envie outro teste.', 502);
     }
-    throw new BillingPushError(status ? 'O serviço de notificações recusou o teste. Tente novamente.'
+    throw new BillingPushError(status ? 'O serviço de notificações recusou o teste' + result + '.'
       : 'O servidor não conseguiu enviar o teste ao serviço de notificações. Tente novamente.', 502);
   }
+  const at = new Date().toISOString();
+  await db.update(billingPushSubscriptions).set({ lastContactAt: at, lastPushAt: at, lastPushStatus: status, lastPushReason: null }).where(scope);
+  return { accepted: true, status };
 }

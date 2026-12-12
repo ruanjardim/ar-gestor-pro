@@ -7,7 +7,7 @@ import {
 } from '@/db/schema';
 import { billingLocalTime } from '@/lib/billing-alerts';
 import { BillingPushError } from '@/lib/billing-push';
-import { billingVapidDetails, pushErrorStatus, sendBillingPush } from '@/lib/billing-push-transport';
+import { billingVapidDetails, pushErrorReason, pushErrorStatus, sendBillingPush } from '@/lib/billing-push-transport';
 import { isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { allocationSign, cashDate, financeSources, isReceivable, ledgerCents, openTitles } from '@/lib/enterprise-finance';
 import { loadFinanceLedger, type FinanceTx } from '@/lib/finance-ledger';
@@ -274,6 +274,7 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
           .innerJoin(users, and(eq(users.id, subscriptions.userId), eq(users.organizationId, subscriptions.organizationId), eq(users.status, 'active')))
           .where(scope).limit(1);
         if (!valid) return;
+        let status: number;
         try {
           const response = await sendBillingPush({
             endpoint: task.device.endpoint, keys: { p256dh: task.device.p256dh, auth: task.device.authSecret },
@@ -282,25 +283,32 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
             title: message.title, body: compact(message.description, 900), tag: 'billing-6' + String(task.event.id).padStart(12, '0'),
             href: message.destination, timestamp: Date.parse(task.event.createdAt),
           }, task.event.kind === 'payment' ? 3600 : 600);
-          await db.update(deliveries).set({ state: 'accepted' }).where(filter);
-          await db.update(subscriptions).set({ lastContactAt: new Date().toISOString(), lastPushStatus: response.statusCode }).where(scope);
-          totals.accepted += 1;
+          status = response.statusCode;
         } catch (error) {
           const status = pushErrorStatus(error);
-          if (status === 404 || status === 410) {
-            await db.update(subscriptions).set({ revokedAt: iso, lastPushStatus: status }).where(scope);
+          const reason = pushErrorReason(error, task.device.endpoint);
+          const expired = status === 404 || status === 410;
+          const at = new Date().toISOString();
+          await db.update(subscriptions).set({
+            lastPushAt: at, lastPushStatus: status, lastPushReason: reason,
+            ...(expired ? { revokedAt: at } : {}),
+          }).where(scope);
+          if (expired) {
             await db.update(deliveries).set({ state: 'expired' }).where(filter);
             totals.expired += 1;
           } else if (attempt < 4 && (!status || status === 429 || status >= 500)) {
-            await db.update(subscriptions).set({ lastPushStatus: status }).where(scope);
             totals.retrying += 1;
           } else {
-            await db.update(subscriptions).set({ lastPushStatus: status }).where(scope);
             await db.update(deliveries).set({ state: 'failed' }).where(filter);
-            console.warn('[operational-push] Serviço rejeitou a notificação.', { deliveryId: task.id, status, attempt });
+            console.warn('[operational-push] Serviço rejeitou a notificação.', { deliveryId: task.id, status, reason, attempt });
             totals.failed += 1;
           }
+          return;
         }
+        await db.update(deliveries).set({ state: 'accepted' }).where(filter);
+        const at = new Date().toISOString();
+        await db.update(subscriptions).set({ lastContactAt: at, lastPushAt: at, lastPushStatus: status, lastPushReason: null }).where(scope);
+        totals.accepted += 1;
       }));
     }
     return { ...totals, pushAvailable: true };

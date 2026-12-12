@@ -1,5 +1,16 @@
 # Histórico de atualizações
 
+## [0.7.1] - 2026-12-12
+
+### Corrigido
+
+- O envio Web Push à Apple omite o cabeçalho opcional `Topic` e conserva a identificação da notificação no aparelho.
+
+### Adicionado
+
+- As preferências mostram a versão e o escopo do Service Worker, o registro do aparelho, a sincronização e o resultado dos disparos.
+- É possível ressincronizar a inscrição do aparelho e consultar a resposta do serviço após um teste real.
+
 ## [0.7.0] - 2026-12-12
 
 ### Adicionado
