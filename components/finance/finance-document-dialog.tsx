@@ -8,7 +8,8 @@ import { Input } from '@/components/ui/input';
 import { DocumentPreview } from '@/components/finance/document-preview';
 import { AccountOptions } from '@/components/finance/finance-dialog';
 import { centsMoney, dateLabel, FinanceField } from '@/components/finance/finance-ui';
-import { documentKinds, documentModes, documentTaxId, emptyDocumentFields, maxDocumentBytes,
+import { documentKinds, documentModes, documentPaymentProofMessage, documentPixRecordedMessage, documentTaxId,
+  emptyDocumentFields, isDocumentCashOperation, maxDocumentBytes, needsDocumentPaymentProof,
   type DocumentFields, type DocumentInspection, type DocumentMatch, type DocumentMode, type StoredFinanceDocument } from '@/lib/finance-document-fields';
 import { documentAccept, documentFileKind, fingerprintDocument, readFinanceDocument } from '@/lib/finance-document-reader';
 import { cashDate, financeSources, financialTypes, ledgerCents, readCents, suggestedCategories,
@@ -65,7 +66,11 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
     title.openCents > 0 && title.entry && !title.entry.protected && !title.entry.covered), [titles]);
   const replaced = seed.replace;
   const creating = mode === 'schedule' || mode === 'postMovement';
-  const movingMoney = mode === 'postMovement' || mode === 'settle';
+  const movingMoney = isDocumentCashOperation(mode);
+  const needsProof = needsDocumentPaymentProof(fields.kind, Boolean(file && documentFileKind(file) === 'xml'));
+  const recordedPix = matches.find(match => match.recordedPix);
+  const blockedOperation = (movingMoney && needsProof)
+    || Boolean(recordedPix && (mode !== 'link' || Number(targetId) !== recordedPix.id));
   const target = data.entries.find(entry => entry.id === Number(targetId));
   const title = mode === 'settle' ? titleOptions.find(item => item.entry?.id === target?.id) : undefined;
   const license = title?.entry?.source === financeSources.appLicense;
@@ -80,12 +85,15 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
 
   function configure(name: keyof ScanOptions, value: string) {
     setOptions(previous => ({ ...previous, [name]: value }));
+    setCashConfirmed(false);
   }
 
   function update<K extends keyof DocumentFields>(name: K, value: DocumentFields[K]) {
     setFields(previous => ({ ...previous, [name]: value }));
     if (name === 'direction') setOptions(previous => ({ ...previous, categoryId: '', supplierId: '', clientId: '' }));
     if (name === 'taxId' || name === 'party' || name === 'direction') { setSuggestions(null); setCreateSupplier(false); }
+    if (name === 'pixId') setMatches([]);
+    setCashConfirmed(false);
     setError('');
     setDuplicateReason('');
   }
@@ -193,7 +201,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
 
   async function save(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending.current || processing || !mode || !file || !sha256) return;
+    if (pending.current || processing || !mode || !file || !sha256 || blockedOperation || movingMoney && !cashConfirmed) return;
     pending.current = true;
     setBusy(true);
     setError('');
@@ -276,13 +284,16 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
             {!replaced && <div className="finance-form-full">
               <FinanceField label="Como usar este documento"><select required value={mode} onChange={event => chooseMode(event.target.value as DocumentMode)}>
                 <option value="">Selecione a operação</option>
-                {Object.entries(documentModes).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+                {Object.entries(documentModes).map(([key, label]) => <option value={key} key={key}
+                  disabled={recordedPix ? key !== 'link' : needsProof && isDocumentCashOperation(key as DocumentMode)}>{label}</option>)}
               </select></FinanceField>
+              {(recordedPix || needsProof) && <p className="finance-muted">{recordedPix ? documentPixRecordedMessage : documentPaymentProofMessage}</p>}
             </div>}
             {(mode === 'link' || mode === 'settle') && !replaced && <div className="finance-form-full">
               <FinanceField label="Lançamento de destino"><select required value={targetId} onChange={event => chooseMode(mode, event.target.value)}>
                 <option value="">Selecione o lançamento</option>
-                {(mode === 'settle' ? titleOptions.flatMap(item => item.entry ? [item.entry] : []) : data.entries).map(entry =>
+                {mode === 'link' && recordedPix ? <option value={recordedPix.id}>#{recordedPix.id} · {recordedPix.description}</option>
+                  : (mode === 'settle' ? titleOptions.flatMap(item => item.entry ? [item.entry] : []) : data.entries).map(entry =>
                   <option key={entry.id} value={entry.id}>#{entry.id} · {dateLabel(cashDate(entry))} · {centsMoney(ledgerCents(entry.amount))} · {entry.description}</option>)}
               </select></FinanceField>
               {target && <p className="finance-muted">{target.description}{title ? ' · Saldo em aberto ' + centsMoney(title.openCents) : ''}</p>}
@@ -334,7 +345,10 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
                 <option value="">Sem vínculo</option>{suppliers.map(row => <option value={row.id} key={row.id}>{row.name}</option>)}
               </select></FinanceField>}
               {fields.direction && fields.direction !== 'income' && !options.supplierId && fields.party && documentTaxId(fields.taxId) && !suggestions?.supplierId
-                && <label className="finance-document-checkbox finance-form-full"><input type="checkbox" checked={createSupplier} onChange={event => setCreateSupplier(event.target.checked)}/>Cadastrar fornecedor com o CPF ou CNPJ informado</label>}
+                && <label className="finance-document-checkbox finance-form-full"><input type="checkbox" checked={createSupplier} onChange={event => {
+                  setCreateSupplier(event.target.checked);
+                  setCashConfirmed(false);
+                }}/>Cadastrar fornecedor com o CPF ou CNPJ informado</label>}
             </>}
             {movingMoney && <>
               <FinanceField label="Conta bancária ou caixa"><select value={options.accountId || '0'} onChange={event => configure('accountId', event.target.value)}>
@@ -374,8 +388,9 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
               <small>{match.reason} · {dateLabel(match.date)} · {centsMoney(ledgerCents(match.amount))}</small>
               <div className="finance-document-match-actions">
                 <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => onInspect(match.id)}>Conferir lançamento</Button>
-                {!replaced && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => chooseMode('link', String(match.id))}>Vincular</Button>}
-                {!replaced && titleOptions.some(item => item.entry?.id === match.id) &&
+                {!replaced && (!recordedPix || match.id === recordedPix.id) &&
+                  <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => chooseMode('link', String(match.id))}>Vincular</Button>}
+                {!replaced && !needsProof && !recordedPix && titleOptions.some(item => item.entry?.id === match.id) &&
                   <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => chooseMode('settle', String(match.id))}>Registrar baixa</Button>}
               </div>
             </li>)}</ul>
@@ -387,7 +402,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
         {error && <p className="finance-error" role="alert">{error}</p>}
         <div className="enterprise-finance-actions">
           <Button type="button" variant="outline" onClick={onClose} disabled={busy}>Cancelar</Button>
-          <Button type="submit" disabled={busy || !mode || !sha256}>{busy ? 'Aguarde…' : confirmLabel}</Button>
+          <Button type="submit" disabled={busy || !mode || !sha256 || blockedOperation || movingMoney && !cashConfirmed}>{busy ? 'Aguarde…' : confirmLabel}</Button>
         </div>
       </form>}
       {(!file || processing) && <>

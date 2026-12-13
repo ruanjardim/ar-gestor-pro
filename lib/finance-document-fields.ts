@@ -29,6 +29,18 @@ export const documentModes = {
 } as const;
 
 export type DocumentMode = keyof typeof documentModes;
+
+export function isDocumentCashOperation(mode: DocumentMode | '') {
+  return mode === 'postMovement' || mode === 'settle';
+}
+
+export function needsDocumentPaymentProof(kind: DocumentFields['kind'], fiscalXml = false) {
+  return fiscalXml || kind === 'invoice' || kind === 'coupon' || kind === 'boleto' || kind === 'bill';
+}
+
+export const documentPaymentProofMessage = 'Use um comprovante de pagamento ou recebimento para registrar a movimentação. Este documento pode ser agendado ou anexado.';
+export const documentPixRecordedMessage = 'Este Pix já foi registrado no Financeiro. Vincule o comprovante ao lançamento existente.';
+
 export type DocumentFields = {
   kind: keyof typeof documentKinds | '';
   direction: 'income' | 'expense' | 'cost' | 'investment' | '';
@@ -61,6 +73,7 @@ export type DocumentMatch = {
   status: string;
   reason: string;
   exactFile: boolean;
+  recordedPix?: boolean;
 };
 
 export type DocumentInspection = {
@@ -121,14 +134,16 @@ function normalized(value: string) {
 export function interpretDocumentText(text: string): DocumentFields {
   const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const head = normalized(lines.slice(0, 12).join(' '));
+  const proofHeading = lines.slice(0, 4).map(normalized).find(line =>
+    /^(?:comprovante (?:de |do )?(?:pix|pagamento|recebimento|transferencia|ted|doc)|pix comprovante|recibo)\b/.test(line));
   const kind = /\b(?:danfe|nota fiscal)\b/.test(head) ? (/\b(cupom|consumidor|nfc-e)\b/.test(head) ? 'coupon' : 'invoice')
     : /\bcupom fiscal\b/.test(head) ? 'coupon'
-      : /\bcomprovante\b.*\bpix\b|\bpix\b.*\bcomp(?:rovante)?\b/.test(head) ? 'pix'
-        : /\bcomprovante\b.*\b(?:transferencia|ted|doc)\b/.test(head) ? 'transfer'
-          : /\bboleto\b|\blinha digitavel\b/.test(head) ? 'boleto'
-            : /\bfatura\b/.test(head) ? 'bill'
+      : !proofHeading && /\bboleto\b|\blinha digitavel\b/.test(head) ? 'boleto'
+        : !proofHeading && /\bfatura\b/.test(head) ? 'bill'
+          : /\bcomprovante\b.*\bpix\b|\bpix\b.*\bcomp(?:rovante)?\b/.test(head) ? 'pix'
+            : /\bcomprovante\b.*\b(?:transferencia|ted|doc)\b/.test(head) ? 'transfer'
               : /\brecibo\b/.test(head) ? 'receipt'
-                : /\bcomprovante\b.*\bpagamento\b/.test(head) ? 'proof' : '';
+                : proofHeading || /\bcomprovante\b.*\bpagamento\b/.test(head) ? 'proof' : '';
   function find(label: RegExp, parse: (value: string) => string, nextLine = true) {
     const matches = lines.flatMap((line, index) => {
       const key = label.exec(normalized(line));

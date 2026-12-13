@@ -1,10 +1,11 @@
-import { and, desc, eq, gte, inArray, lte, or } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lte, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/mysql-core';
 import { getDb, type Database } from '@/db';
 import { clients, financeClassifications, financeDocumentDetails, financeEntryDetails, financeReceipts, financialTransactions, users } from '@/db/schema';
 import type { SessionUser } from '@/lib/auth';
 import { applyDocumentLedgerAction, createDocumentSupplier, FinanceError, lockFinanceOrganization, saveFinanceOperation } from '@/lib/finance-actions';
-import { documentKinds, documentModes, documentTaxId, emptyDocumentFields, validDocumentDate,
+import { documentKinds, documentModes, documentPaymentProofMessage, documentPixRecordedMessage, documentTaxId,
+  emptyDocumentFields, isDocumentCashOperation, needsDocumentPaymentProof, validDocumentDate,
   type DocumentFields, type DocumentInspection, type DocumentMatch, type DocumentMode, type StoredFinanceDocument } from '@/lib/finance-document-fields';
 import type { DocumentUpload } from '@/lib/finance-document-file';
 import type { FinanceTx } from '@/lib/finance-ledger';
@@ -90,7 +91,8 @@ async function findMatches(db: FinanceReader, organizationId: number, fields: Do
   ];
   const amount = readCents(fields.total);
   const dates = [...new Set([fields.movementDate, fields.dueDate, fields.issueDate].filter(validDocumentDate))];
-  const [exact, similar, amountDates] = await Promise.all([
+  const e2eId = /^E\d{8}[A-Z0-9]{23}$/.test(fields.pixId) ? fields.pixId : '';
+  const [exact, similar, amountDates, settledPix] = await Promise.all([
     db.select({ ...matchColumns, receiptId: receipts.id }).from(receipts)
       .innerJoin(ledger, and(eq(ledger.id, receipts.transactionId), eq(ledger.organizationId, organizationId)))
       .where(and(eq(receipts.organizationId, organizationId), eq(receipts.sha256, sha256)))
@@ -112,6 +114,11 @@ async function findMatches(db: FinanceReader, organizationId: number, fields: Do
         or(inArray(ledger.transactionDate, dates), inArray(ledger.settledDate, dates), inArray(financeEntryDetails.issueDate, dates)),
         fields.direction ? eq(ledger.type, fields.direction) : inArray(ledger.type, documentTypes)))
       .orderBy(desc(ledger.id)).limit(25) : [],
+    e2eId ? db.select(matchColumns).from(financeEntryDetails)
+      .innerJoin(ledger, and(eq(ledger.id, financeEntryDetails.transactionId), eq(ledger.organizationId, organizationId)))
+      .where(and(eq(financeEntryDetails.organizationId, organizationId), eq(ledger.status, 'realized'), eq(ledger.type, 'income'),
+        eq(sql`UPPER(${financeEntryDetails.reconciliationReference})`, 'EFÍ PIX ' + e2eId)))
+      .limit(1) : [],
   ]);
   const matches = new Map<number, DocumentMatch>();
   const add = (row: Omit<DocumentMatch, 'reason' | 'exactFile'>, reason: string, exactFile = false) => {
@@ -137,6 +144,13 @@ async function findMatches(db: FinanceReader, organizationId: number, fields: Do
     const identityMatches = fields.taxId && documentTaxId(row.supplierTax ?? '') === fields.taxId
       || name && [row.supplier, row.customer].some(value => normalizeName(value ?? '') === name);
     add(row, identityMatches ? 'Mesmo valor, data e fornecedor ou cliente' : 'Mesmo valor e data');
+  }
+  const [recorded] = settledPix;
+  if (recorded) {
+    const match = matches.get(recorded.id);
+    matches.delete(recorded.id);
+    return [{ ...recorded, reason: 'Pix já conciliado no Financeiro', exactFile: match?.exactFile ?? false, recordedPix: true },
+      ...[...matches.values()].slice(0, 14)];
   }
   return [...matches.values()].slice(0, 15);
 }
@@ -171,8 +185,8 @@ export async function inspectFinanceDocument(user: SessionUser, body: Body): Pro
 }
 
 export class FinanceDocumentDuplicate extends FinanceError {
-  constructor(public matches: DocumentMatch[]) {
-    super('Há lançamentos semelhantes. Confira os registros antes de confirmar a operação.', 409);
+  constructor(public matches: DocumentMatch[], message = 'Há lançamentos semelhantes. Confira os registros antes de confirmar a operação.') {
+    super(message, 409);
   }
 }
 
@@ -207,8 +221,9 @@ export async function storeFinanceDocument(user: SessionUser, body: Body, upload
   if (!Object.hasOwn(documentModes, mode) || (replacedId && mode !== 'link')) throw new FinanceError('Selecione como usar o comprovante.');
   if ((mode === 'settle' || mode === 'link') && !targetId) throw new FinanceError('Selecione o lançamento.');
   if ((mode === 'schedule' || mode === 'postMovement') && targetId) throw new FinanceError('Uma nova movimentação não pode ter um lançamento de destino.');
-  if ((mode === 'postMovement' || mode === 'settle') && body.cashConfirmed !== true) {
-    throw new FinanceError('Confirme que o pagamento ou recebimento já ocorreu.');
+  if (isDocumentCashOperation(mode)) {
+    if (needsDocumentPaymentProof(fields.kind, upload.mime === 'application/xml')) throw new FinanceError(documentPaymentProofMessage);
+    if (body.cashConfirmed !== true) throw new FinanceError('Confirme que o pagamento ou recebimento já ocorreu.');
   }
   const confirmedDuplicates = Array.isArray(body.confirmedDuplicates) && body.confirmedDuplicates.length <= 15
     ? body.confirmedDuplicates.map(value => documentId(value)!).sort((a, b) => a - b) : [];
@@ -229,6 +244,10 @@ export async function storeFinanceDocument(user: SessionUser, body: Body, upload
         .where(attachmentScope(org, replacedId)).limit(1) : [];
       if (replacedId && (!prior || prior.transactionId !== targetId)) throw new FinanceError('Comprovante não encontrado.', 404);
       const matches = await findMatches(tx, org, fields, upload.sha256, replacedId);
+      const recordedPix = matches.find(match => match.recordedPix);
+      if (recordedPix && (mode !== 'link' || targetId !== recordedPix.id)) {
+        throw new FinanceDocumentDuplicate(matches, documentPixRecordedMessage);
+      }
       const conflicts = matches.filter(match => match.id !== targetId
         || (mode === 'settle' && !['Mesmo valor e data', 'Mesmo valor, data e fornecedor ou cliente'].includes(match.reason)));
       if (conflicts.length && (!reason || conflicts.some(match => !confirmedDuplicates.includes(match.id)))) {

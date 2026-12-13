@@ -933,6 +933,83 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       await commit(renewal, { chargeDecisions: decisions });
       assert.equal((await readClient(clientId)).receipts.find(row => row.id === cancel[0].insertId).status, 'cancelled');
     });
+
+    await t.test('digitalização exige comprovante de pagamento e vincula Pix já conciliado sem duplicar o caixa', async () => {
+      const documentsPath = '/api/finance/documents';
+      const pdf = (label) => new File([`%PDF-1.7\n${label}\nstartxref\n0\n%%EOF\n`], label + '.pdf', { type: 'application/pdf' });
+      const documentHash = async file => createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex');
+      async function save(file, review, cookie = owner) {
+        const form = new FormData();
+        form.set('document', file);
+        form.set('review', JSON.stringify({ confirmed: true, requestId: randomUUID(), sha256: await documentHash(file), ...review }));
+        const response = await fetch(origin + documentsPath, { method: 'PUT', headers: { cookie }, body: form, signal: AbortSignal.timeout(20_000) });
+        return { status: response.status, body: await response.json() };
+      }
+      const cash = async () => {
+        const [[row]] = await conn.query("SELECT COUNT(*) AS total FROM financial_transactions WHERE organization_id=11 AND status='realized'");
+        return Number(row.total);
+      };
+      const originalCash = await cash();
+      const title = pdf('boleto-teste');
+      const fields = { kind: 'boleto', direction: 'expense', description: 'Boleto fictício da digitalização',
+        total: '42,15', issueDate: today, movementDate: today, dueDate: today };
+      const inspection = await withOwner(documentsPath, { fields, sha256: await documentHash(title) });
+      assert.equal(inspection.status, 200, JSON.stringify(inspection.body));
+      assert.equal(await cash(), originalCash);
+      const unsafe = await save(title, { mode: 'postMovement', category: 'Serviços', fields, cashConfirmed: true });
+      assert.equal(unsafe.status, 400, JSON.stringify(unsafe.body));
+      assert.match(unsafe.body.error, /Use um comprovante/);
+      const fiscalKey = '35261212345678000190550010000000421000000001';
+      const xml = new File([`<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe Id="NFe${fiscalKey}"><ide><nNF>42</nNF><mod>55</mod></ide><emit><CNPJ>12345678000190</CNPJ><xNome>Fornecedor fictício</xNome></emit><total><ICMSTot><vNF>42.15</vNF></ICMSTot></total></infNFe></NFe>`],
+        'nota-ficticia.xml', { type: 'application/xml' });
+      const mislabeledXml = await save(xml, { mode: 'postMovement', category: 'Serviços', fields: { ...fields, kind: 'proof' }, cashConfirmed: true });
+      assert.equal(mislabeledXml.status, 400, JSON.stringify(mislabeledXml.body));
+      assert.match(mislabeledXml.body.error, /Use um comprovante/);
+      const scheduled = await save(title, { mode: 'schedule', category: 'Serviços', fields });
+      assert.equal(scheduled.status, 200, JSON.stringify(scheduled.body));
+      const [[scheduledEntry]] = await conn.execute('SELECT id, status, settled_date FROM financial_transactions WHERE organization_id=11 AND description=?', [fields.description]);
+      assert.equal(scheduledEntry.status, 'planned');
+      assert.equal(scheduledEntry.settled_date, null);
+      const unprovenSettlement = await save(title, { mode: 'settle', targetId: scheduledEntry.id, fields, cashConfirmed: true });
+      assert.equal(unprovenSettlement.status, 400, JSON.stringify(unprovenSettlement.body));
+      assert.equal(await cash(), originalCash);
+      const paymentProof = pdf('comprovante-boleto-teste');
+      const settlement = { mode: 'settle', targetId: scheduledEntry.id, fields: { ...fields, kind: 'proof' } };
+      assert.equal((await save(paymentProof, settlement)).status, 400);
+      const cleared = await save(paymentProof, { ...settlement, cashConfirmed: true });
+      assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+      assert.equal(await cash(), originalCash + 1);
+
+      const endToEnd = 'E12345678' + 'N'.repeat(23);
+      const [deposit] = await conn.execute("INSERT INTO financial_transactions (organization_id,created_by,type,category,description,amount,transaction_date,settled_date,status,source,created_at) VALUES (11,11,'income','Serviços','Recebimento fictício conciliado',37.90,?,?,'realized','manual',?)",
+        [today, today, new Date().toISOString()]);
+      await conn.execute('INSERT INTO finance_entry_details (transaction_id,organization_id,reconciled_on,reconciliation_reference) VALUES (?,11,?,?)',
+        [deposit.insertId, today, 'Efí Pix ' + endToEnd.toLowerCase().replace(/^e/, 'E')]);
+      const pixProof = pdf('comprovante-pix-teste');
+      const pixFields = { kind: 'pix', direction: 'income', method: 'PIX', pixId: endToEnd, total: '37,90',
+        issueDate: today, movementDate: today, description: 'Mesmo Pix fictício' };
+      const identify = { fields: pixFields, sha256: await documentHash(pixProof) };
+      const match = await withOwner(documentsPath, identify);
+      assert.equal(match.status, 200, JSON.stringify(match.body));
+      assert.deepEqual([match.body.matches[0]?.id, match.body.matches[0]?.recordedPix], [deposit.insertId, true]);
+      const outside = await request(documentsPath, { cookie: other, body: identify });
+      assert.equal(outside.status, 200, JSON.stringify(outside.body));
+      assert.equal(outside.body.matches.some(item => item.recordedPix), false);
+      assert.equal((await request(documentsPath, { cookie: member, body: identify })).status, 403);
+      const doubleDeposit = await save(pixProof, { mode: 'postMovement', category: 'Serviços', fields: pixFields,
+        cashConfirmed: true, duplicateReason: 'Tentativa de criar registro duplicado', confirmedDuplicates: [deposit.insertId] });
+      assert.equal(doubleDeposit.status, 409, JSON.stringify(doubleDeposit.body));
+      assert.match(doubleDeposit.body.error, /Pix já foi registrado/);
+      const wrongTarget = await save(pixProof, { mode: 'link', fields: pixFields, targetId: scheduledEntry.id });
+      assert.equal(wrongTarget.status, 409, JSON.stringify(wrongTarget.body));
+      const link = { mode: 'link', fields: pixFields, targetId: deposit.insertId, requestId: randomUUID() };
+      const repeated = await Promise.all([save(pixProof, link), save(pixProof, link)]);
+      assert.deepEqual(repeated.map(result => result.status), [200, 200], JSON.stringify(repeated));
+      assert.equal(repeated.filter(result => result.body.replayed).length, 1);
+      const [[file]] = await conn.execute('SELECT COUNT(*) AS total FROM finance_receipts WHERE organization_id=11 AND transaction_id=?', [deposit.insertId]);
+      assert.equal(Number(file.total), 1);
+      assert.equal(await cash(), originalCash + 2);
+    });
   } catch (error) {
     if (log) t.diagnostic(log);
     throw error;

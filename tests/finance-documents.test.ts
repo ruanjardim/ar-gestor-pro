@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { interpretDocumentText, parseNFeXml, documentTaxId } from '../lib/finance-document-fields.ts';
+import { interpretDocumentText, parseNFeXml, documentTaxId, isDocumentCashOperation, needsDocumentPaymentProof } from '../lib/finance-document-fields.ts';
 
 const key = '35261212345678000190550010000000421000000001';
 const xml = '<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe Id="NFe' + key + '">' +
@@ -43,4 +43,15 @@ void test('leituras conflitantes, inválidas ou incompletas ficam vazias', () =>
     'Valor do documento R$ 31,30', 'Valor a pagar R$ 32,00', 'CPF 123.456.789-00', 'CNPJ 12.345.678/0001-90'].join('\n'));
   assert.deepEqual([fields.total, fields.dueDate, fields.taxId, fields.movementDate, fields.interest], ['', '', '', '', '']);
   assert.equal(interpretDocumentText('NOTA FISCAL\nTotal de produtos 9,50').total, '');
+});
+
+void test('o Pix indicado no boleto não torna o boleto um comprovante', () => {
+  const boleto = interpretDocumentText('Boleto bancário\nValor a pagar: R$ 50,00\nPague via Pix\nGuarde o comprovante de pagamento');
+  const receipt = interpretDocumentText('Banco de Teste\nComprovante de pagamento de boleto\nValor pago: R$ 50,00');
+  assert.equal(boleto.kind, 'boleto');
+  assert.equal(receipt.kind, 'proof');
+  for (const kind of [boleto.kind, 'invoice', 'coupon', 'bill'] as const) assert.ok(needsDocumentPaymentProof(kind));
+  assert.ok(needsDocumentPaymentProof('proof', true));
+  assert.equal(needsDocumentPaymentProof(receipt.kind), false);
+  assert.deepEqual((['schedule', 'postMovement', 'settle', 'link'] as const).map(isDocumentCashOperation), [false, true, true, false]);
 });
