@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import https from 'node:https';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -20,7 +21,10 @@ const validSecret = (value: string) => /^[a-f0-9]{64}$/i.test(value);
 
 export function efiPixConfig(organizationId?: number): EfiPixConfig | null {
   const configuredOrg = int(env('EFI_PIX_ORGANIZATION_ID'));
-  if (env('EFI_PIX_ENABLED') !== 'true' || (organizationId !== undefined && configuredOrg !== organizationId)) return null;
+  const enable = env('EFI_PIX_ENABLED');
+  const whenReady = enable === 'when-ready' && env('EFI_PIX_ENV') === 'sandbox'
+    && env('EFI_PIX_ALLOW_PRODUCTION') === 'false' && /^https:\/\/[a-z0-9-]+\.hostingersite\.com$/.test(env('AR_GESTOR_AUTOMATION_ORIGIN'));
+  if ((enable !== 'true' && !whenReady) || (organizationId !== undefined && configuredOrg !== organizationId)) return null;
   const environment = env('EFI_PIX_ENV') || 'sandbox';
   if (environment !== 'sandbox' && (environment !== 'production' || env('EFI_PIX_ALLOW_PRODUCTION') !== 'true')) {
     throw new EfiPixError('Selecione um ambiente autorizado para a integração Pix.', 503, 'environment');
@@ -41,6 +45,7 @@ export function efiPixConfig(organizationId?: number): EfiPixConfig | null {
   const linkSecret = env('EFI_PIX_LINK_SECRET');
   const webhookSecret = env('EFI_PIX_WEBHOOK_SECRET');
   const webhookUrl = env('EFI_PIX_WEBHOOK_PUBLIC_URL');
+  if (whenReady && (!clientId || !clientSecret || !merchantKey || !isAbsolute(p12Path) || !existsSync(p12Path))) return null;
   if (!configuredOrg || !accountId || !efiRandomKey(merchantKey) || !clientId || !clientSecret
     || !isAbsolute(p12Path) || !/\.(p12|pfx)$/i.test(p12Path) || !validSecret(linkSecret)
     || (webhookSecret && (!validSecret(webhookSecret) || webhookSecret === linkSecret))) {

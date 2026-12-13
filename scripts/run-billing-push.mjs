@@ -4,7 +4,7 @@ if (!secret) throw new Error('AUTOMATION_SECRET indisponível para o agendamento
 try {
   const configured = process.env.AR_GESTOR_AUTOMATION_ORIGIN?.trim();
   const origin = new URL(configured || 'https://argestorpro.com.br');
-  const sandbox = process.env.EFI_PIX_ENABLED === 'true' && (process.env.EFI_PIX_ENV || 'sandbox') === 'sandbox';
+  const sandbox = ['true', 'when-ready'].includes(process.env.EFI_PIX_ENABLED) && (process.env.EFI_PIX_ENV || 'sandbox') === 'sandbox';
   if (origin.protocol !== 'https:' || origin.pathname !== '/' || origin.username || origin.password || origin.search || origin.hash
     || sandbox && (!configured || ['argestorpro.com.br', 'www.argestorpro.com.br'].includes(origin.hostname))) {
     throw new Error('Configure a origem HTTPS do próprio ambiente de automação.');

@@ -19,7 +19,7 @@ Use um aplicativo de homologação do AR Gestor Pro com **banco MySQL separado e
 
 | Variável | Valor na homologação |
 | --- | --- |
-| `EFI_PIX_ENABLED` | `true` para ativar o teste no ambiente isolado |
+| `EFI_PIX_ENABLED` | `when-ready` no site temporário da Hostinger preparado para a homologação, ou `true` em homologação configurada |
 | `EFI_PIX_ENV` | `sandbox` |
 | `EFI_PIX_ALLOW_PRODUCTION` | `false` |
 | `EFI_PIX_SANDBOX_DATABASE` | Nome exato do banco de teste, igual ao usado em `DATABASE_URL` ou `DB_NAME` |
@@ -40,6 +40,8 @@ Gere os segredos aleatórios com `openssl rand -hex 32` em um terminal seu e gua
 ## Cron e webhook
 
 Na Hostinger Business, use por padrão a consulta pelo cron. Em **Sites → Gerenciar → Avançado → Cron Jobs**, mantenha a execução do script `scripts/run-billing-push.mjs` no aplicativo correspondente. A rotina usa a origem e o `AUTOMATION_SECRET` do mesmo ambiente. O script de homologação exige uma origem própria. Use a frequência existente do AR Gestor Pro, de um minuto, e confira os resultados do processamento. O intervalo observado depende do volume de cobranças e dos limites da Efí. [Cron na Hostinger](https://www.hostinger.com/support/how-to-run-cron-jobs-for-node-js-websites-at-hostinger/)
+
+Em um site temporário preparado com `scripts/efi-pix-homologation.mjs`, o cron cria apenas cadastros fictícios no banco dedicado, confere a pasta privada e ajusta o P12 do próprio usuário do serviço para modo 600. A opção `--smoke` prepara as cobranças da homologação oficial da Efí depois de confirmar a conexão. O agendamento normal confere os pagamentos. O teste registra somente estados e quantidades, sem dados de credenciais ou do certificado.
 
 O webhook da Efí exige autenticação do certificado na entrada TLS. O Next.js da Hostinger recebe HTTP já processado pelo proxy HTTPS do serviço gerenciado. A documentação do plano não oferece um listener dedicado para exigir o certificado da Efí. O receptor interno aceita apenas a indicação assinada pelo relay e consulta a Efí antes de baixar a cobrança. [Limites do Node.js na Hostinger](https://www.hostinger.com/support/hostinger-node-js-limits-for-web-and-cloud-plans/) · [Webhook mTLS da Efí](https://dev.efipay.com.br/docs/api-pix/webhooks/)
 

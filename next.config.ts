@@ -15,7 +15,10 @@ const nextConfig: NextConfig = {
   deploymentId: release.build,
   env: { NEXT_PUBLIC_AR_RELEASE: JSON.stringify(release) },
   outputFileTracingIncludes: {
-    '/api/automation/billing-push': ['./scripts/run-billing-push.mjs'],
+    '/api/automation/billing-push': [
+      './scripts/run-billing-push.mjs', './scripts/efi-pix-homologation.mjs', './scripts/run-migrations.mjs',
+      './scripts/*-schema.mjs', './drizzle/000[0-6]_*.sql',
+    ],
   },
   async headers() {
     return [
