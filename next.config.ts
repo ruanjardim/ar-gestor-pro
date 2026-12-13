@@ -14,6 +14,7 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   deploymentId: release.build,
   env: { NEXT_PUBLIC_AR_RELEASE: JSON.stringify(release) },
+  serverExternalPackages: ['mysql2'],
   outputFileTracingIncludes: {
     '/api/automation/billing-push': [
       './scripts/run-billing-push.mjs', './scripts/efi-pix-homologation.mjs', './scripts/run-migrations.mjs',
