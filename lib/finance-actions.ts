@@ -270,6 +270,10 @@ async function settleOrCancel(ctx: Context, body: Form, cancel: boolean) {
 
 async function reverse(ctx: Context, body: Form, fromSubscription = false) {
   const { row, details, subscription } = await entry(ctx, body.id);
+  if ([financeSources.efiPix, financeSources.efiPixFee, financeSources.efiPixUnallocated].some(source => source === row.source)
+    || details?.reconciliationReference?.startsWith('Efí Pix ')) {
+    throw new FinanceError('Confira a operação bancária na Central de Cobranças antes de ajustar um Pix confirmado pela Efí.', 409);
+  }
   if (row.status !== 'realized' || subscription !== fromSubscription || details?.reversesId || row.source === financeSources.adjustment) {
     throw new FinanceError('Este item tem um fluxo próprio ou já é um estorno.', 409);
   }

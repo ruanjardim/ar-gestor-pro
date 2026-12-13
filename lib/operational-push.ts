@@ -183,7 +183,9 @@ async function enqueuePayments(db: Database, now: Date, organizationId?: number)
       ].filter(Boolean).join(' · ');
       const draft: NoticeDraft = {
         eventKey: key, kind: 'payment', license, tone: 'info',
-        title: remaining > 0 ? (income ? 'Pagamento parcial recebido' : 'Baixa parcial registrada') : (income ? 'Pagamento recebido' : 'Conta paga'),
+        title: entry.source === financeSources.efiPix ? 'Pagamento Pix recebido'
+          : remaining > 0 ? (income ? 'Pagamento parcial recebido' : 'Baixa parcial registrada') : (income ? 'Pagamento recebido' : 'Conta paga'),
+        audience: entry.source === financeSources.efiPix ? 'finance' : undefined,
         description,
         destination: notificationPath(subscription
           ? { page: 'client', clientId: entry.clientId! }

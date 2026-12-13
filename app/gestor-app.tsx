@@ -15,6 +15,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel,
   SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem,
@@ -22,6 +23,7 @@ import {
 } from '@/components/ui/sidebar';
 import WhatsAppPanel, { ClientCollectionSettings, NewCollectionConsent, type BillingClient } from '@/app/whatsapp-panel';
 import FinancePanel from '@/app/finance-panel';
+import EfiPixPanel from '@/app/efi-pix-panel';
 import SubscriptionDialog, { type SubscriptionView } from '@/app/subscription-dialog';
 import ClientDevicesEditor from '@/app/client-devices-editor';
 import ClientPhonesEditor from '@/app/client-phones-editor';
@@ -818,8 +820,16 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
 
   const exportCsv=()=>{const header=['Nome','Telefones','WhatsApp','Categoria','TVs / aparelhos','Aplicativos','MAC Addresses','Chaves / Device Keys','Observação','Vencimento','Valor','Situação','Motivo do benefício','Benefício até'];const lines=data.clients.map(c=>{const devices=clientDisplayDevices(c);const phones=(c.phones?.length?c.phones:[{id:0,label:'Principal',phone:c.phone}]).map((item,index)=>`${index===0?'Principal':item.label}: ${item.phone}`).join(' | ');return [c.name,phones,c.whatsapp,c.categoryName||'',devices.map(item=>item.tv).filter(Boolean).join(' | '),devices.map(item=>item.app).filter(Boolean).join(' | '),devices.map(item=>item.macAddress).filter(Boolean).join(' | '),devices.map(item=>item.device).filter(Boolean).join(' | '),c.observation,c.dueDate,c.amount.toFixed(2),clientDisplayStatus(c).label,c.billingReason,c.billingEndsAt||''].map(v=>'"'+String(v).replaceAll('"','""')+'"').join(';')});const blob=new Blob(['\uFEFF'+[header.join(';'),...lines].join('\n')],{type:'text/csv;charset=utf-8'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='clientes.csv';a.click();URL.revokeObjectURL(a.href)};
   const exportView=<><Heading icon={FileUp} title="Exportação de Dados" subtitle="Exporte seus dados sem enviá-los a outro serviço"/><div className="summary-strip"><span><strong>{data.clients.length}</strong>Total de Clientes</span><span><strong>{money(total)}</strong>Valor Total</span></div><Panel><h2>Exportar Dados</h2><p>O arquivo é gerado diretamente a partir desta base.</p><Button onClick={exportCsv}><Download/>Exportar CSV</Button></Panel></>;
-  const whatsapp=<WhatsAppPanel key="whatsapp-center" allowed={manageSubscriptions} isMaster={currentUser.role==='master'}
+  const whatsappCenter=<WhatsAppPanel key="whatsapp-center" allowed={manageSubscriptions} isMaster={currentUser.role==='master'}
     onClient={openCollectionClient} onAssisted={()=>{if(selectView('due'))setPendingOnly(true);}}/>;
+  const whatsapp=financeAllowed ? <Tabs defaultValue="whatsapp">
+    <TabsList variant="line" aria-label="Canais da Central de Cobranças">
+      <TabsTrigger value="whatsapp">WhatsApp</TabsTrigger><TabsTrigger value="efi">Pix Efí</TabsTrigger>
+    </TabsList>
+    <TabsContent value="whatsapp">{whatsappCenter}</TabsContent>
+    <TabsContent value="efi"><EfiPixPanel clients={data.clients} isMaster={currentUser.role==='master'}
+      onChange={()=>{void load();setFinanceRevision(value=>value+1);}}/></TabsContent>
+  </Tabs> : whatsappCenter;
   const messages=<><Heading icon={MessagesSquare} title="Configuração de Mensagens" subtitle="Personalize os textos das cobranças"/>{settingsForm('messages')}</>;
   const pix=<><Heading icon={Gem} title="Configurar PIX" subtitle="Cadastre o PIX usado nas cobranças desta equipe"/>{settingsForm('pix')}</>;
   const finance=financialWorkspace(financeSection);

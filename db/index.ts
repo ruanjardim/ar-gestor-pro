@@ -12,6 +12,7 @@ import { applyNotificationReadSchema, hasNotificationReadSchema } from '../scrip
 import { applyFinanceDocumentSchema, hasFinanceDocumentSchema } from '../scripts/finance-document-schema.mjs';
 import { applyOperationalNotificationSchema, hasOperationalNotificationSchema } from '../scripts/operational-notification-schema.mjs';
 import { applyWhatsAppCollectionSchema, hasWhatsAppCollectionSchema } from '../scripts/whatsapp-collection-schema.mjs';
+import { applyEfiPixSchema, hasEfiPixSchema } from '../scripts/efi-pix-schema.mjs';
 import * as schema from './schema';
 
 export { CustomerDuplicateLockTimeoutError } from '@/lib/customer-duplicate-lock';
@@ -33,6 +34,7 @@ const globalDatabase = globalThis as unknown as {
   arGestorFinanceDocumentSchema?: Promise<boolean>;
   arGestorOperationalNotificationSchema?: Promise<boolean>;
   arGestorWhatsAppCollectionSchema?: Promise<boolean>;
+  arGestorEfiPixSchema?: Promise<boolean>;
 };
 
 const clientDevicesSchemaSql = `
@@ -146,6 +148,31 @@ export function withBillingPushJobLock<T>(work: (db: Database) => Promise<T>) {
 
 export function withWhatsAppCollectionJobLock<T>(work: (db: Database) => Promise<T>) {
   return withJobLock('ar_whatsapp_collections', work);
+}
+
+export function withEfiPixJobLock<T>(work: (db: Database) => Promise<T>) {
+  return withJobLock('ar_efi_pix', work);
+}
+
+export function ensureEfiPixSchema() {
+  globalDatabase.arGestorEfiPixSchema ??= (async () => {
+    const pool = getPool();
+    if (await hasEfiPixSchema(pool)) return true;
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query<LockRow[]>('SELECT GET_LOCK(?, 5) AS acquired', [schemaMigrationsLock]);
+      if (Number(rows[0]?.acquired) !== 1) return false;
+      await applyEfiPixSchema(connection);
+      return true;
+    } finally { connection.destroy(); }
+  })().catch(() => {
+    console.error('[efi-pix] Não foi possível preparar as tabelas Pix.');
+    return false;
+  }).then(ready => {
+    if (!ready) globalDatabase.arGestorEfiPixSchema = undefined;
+    return ready;
+  });
+  return globalDatabase.arGestorEfiPixSchema;
 }
 
 export async function clientWhatsappSelection() {

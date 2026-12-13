@@ -217,7 +217,8 @@ function paymentRows(db: CollectionDb, organizationId: number, since: string, li
 
 export function collectionPayments(db: CollectionDb, organizationId: number, since: string, limit: number, pendingOnly = false) {
   return paymentRows(db, organizationId, since, limit, pendingOnly)
-    .then(rows => rows.filter(row => isOperationalPayment(row.entry) && row.event?.action !== cancelledChargeAction));
+    .then(rows => rows.filter(row => isOperationalPayment(row.entry) && row.event?.action !== cancelledChargeAction
+      && (!pendingOnly || ![financeSources.efiPix, financeSources.efiPixUnallocated].some(source => source === row.entry.source))));
 }
 
 export function realizedRenewal(event: typeof subscriptionEvents.$inferSelect | null) {

@@ -1,6 +1,7 @@
 import {
   bigint,
   boolean,
+  char,
   customType,
   double,
   index,
@@ -380,6 +381,75 @@ export const loginAttempts = mysqlTable('login_attempts', {
   blockedUntil: varchar('blocked_until', { length: 35 }),
   updatedAt: varchar('updated_at', { length: 35 }).notNull(),
 });
+
+export const efiPixCharges = mysqlTable('efi_pix_charges', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  environment: varchar('environment', { length: 12 }).notNull(),
+  clientId: int('client_id').notNull(),
+  clientName: varchar('client_name', { length: 191 }).notNull(),
+  accountId: int('account_id').notNull(),
+  dueDate: varchar('due_date', { length: 10 }).notNull(),
+  billingRevision: int('billing_revision').notNull(),
+  expectedCents: bigint('expected_cents', { mode: 'number' }).notNull(),
+  openDueDate: varchar('open_due_date', { length: 10 }),
+  txid: char('txid', { length: 32 }).notNull(),
+  keyDigest: char('key_digest', { length: 64 }).notNull(),
+  locationId: int('location_id'),
+  state: varchar('state', { length: 16 }).notNull(),
+  pixCode: varchar('pix_code', { length: 1024 }),
+  qrImage: text('qr_image'),
+  expiresAt: varchar('expires_at', { length: 35 }).notNull(),
+  createdAt: varchar('created_at', { length: 35 }).notNull(),
+  updatedAt: varchar('updated_at', { length: 35 }).notNull(),
+  nextCheckAt: varchar('next_check_at', { length: 35 }).notNull(),
+  lastCheckedAt: varchar('last_checked_at', { length: 35 }),
+  result: varchar('result', { length: 240 }).notNull().default(''),
+}, (table) => [
+  uniqueIndex('idx_efi_charge_txid').on(table.txid),
+  uniqueIndex('idx_efi_charge_open').on(table.organizationId, table.environment, table.clientId, table.openDueDate),
+  index('idx_efi_charge_list').on(table.organizationId, table.environment, table.id),
+  index('idx_efi_charge_poll').on(table.organizationId, table.environment, table.nextCheckAt, table.id),
+]);
+
+export const efiPixPayments = mysqlTable('efi_pix_payments', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  environment: varchar('environment', { length: 12 }).notNull(),
+  chargeId: int('charge_id').notNull(),
+  e2eId: char('e2e_id', { length: 32 }).notNull(),
+  grossCents: bigint('gross_cents', { mode: 'number' }).notNull(),
+  feeCents: bigint('fee_cents', { mode: 'number' }),
+  feeSource: varchar('fee_source', { length: 16 }),
+  paidAt: varchar('paid_at', { length: 35 }).notNull(),
+  state: varchar('state', { length: 16 }).notNull(),
+  receiptId: int('receipt_id'),
+  feeId: int('fee_id'),
+  recordedAt: varchar('recorded_at', { length: 35 }).notNull(),
+  updatedAt: varchar('updated_at', { length: 35 }).notNull(),
+  reason: varchar('reason', { length: 240 }).notNull().default(''),
+}, (table) => [
+  uniqueIndex('idx_efi_payment_bank').on(table.environment, table.e2eId),
+  uniqueIndex('idx_efi_payment_receipt').on(table.receiptId),
+  index('idx_efi_payment_charge').on(table.organizationId, table.chargeId, table.id),
+  index('idx_efi_payment_list').on(table.organizationId, table.environment, table.id),
+]);
+
+export const efiPixWebhookEvents = mysqlTable('efi_pix_webhook_events', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  environment: varchar('environment', { length: 12 }).notNull(),
+  txid: char('txid', { length: 32 }).notNull(),
+  e2eId: char('e2e_id', { length: 32 }).notNull(),
+  feeCents: bigint('fee_cents', { mode: 'number' }),
+  attempts: int('attempts').notNull().default(0),
+  done: boolean('done').notNull().default(false),
+  receivedAt: varchar('received_at', { length: 35 }).notNull(),
+  nextAttemptAt: varchar('next_attempt_at', { length: 35 }).notNull(),
+}, (table) => [
+  uniqueIndex('idx_efi_webhook_payment').on(table.environment, table.e2eId),
+  index('idx_efi_webhook_pending').on(table.organizationId, table.environment, table.done, table.nextAttemptAt, table.id),
+]);
 
 export const financialTransactions = mysqlTable('financial_transactions', {
   id: int('id').autoincrement().primaryKey(),

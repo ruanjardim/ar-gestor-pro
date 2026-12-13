@@ -5,6 +5,7 @@ import { clients, clientSubscriptions, financeEntryDetails, financialTransaction
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, dateKeyDifference, isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { appLicenseLedgerSources, financeSources } from '@/lib/enterprise-finance';
+import type { FinanceTx } from '@/lib/finance-ledger';
 import { queueOperationalPayment } from '@/lib/operational-payment-outbox';
 import {
   coverageBoundaries, coverageSummary, currentCoverage, cycleCharge, isSubscriptionCharge, legacySubscription,
@@ -21,6 +22,7 @@ type ClientRow = NonNullable<Awaited<ReturnType<typeof selectClient>>>;
 type TransactionRow = typeof financialTransactions.$inferSelect;
 type EventRow = typeof subscriptionEvents.$inferSelect;
 type ChargeResolution = 'keep' | 'cancel' | 'move';
+type BillingActor = { organizationId: number; id: number | null };
 const recordedPaymentActions = ['advance', 'renew', 'initial_payment'];
 const excludedIncomeSources = [...appLicenseLedgerSources, financeSources.reversal];
 
@@ -227,8 +229,8 @@ export const subscriptionRequestHash = (value: unknown) => createHash('sha256').
   return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
 })).digest('hex');
 
-async function insertSubscriptionReceipt(db: BillingWriter, user: SessionUser, client: Pick<ClientRow, 'id' | 'name'>,
-  proposal: BillingProposal, now: string, initialReceipt = false) {
+async function insertSubscriptionReceipt(db: BillingWriter, user: BillingActor, client: Pick<ClientRow, 'id' | 'name'>,
+  proposal: BillingProposal, now: string, initialReceipt = false, source?: string) {
   if (!proposal.receipt) return null;
   const { amount, paidOn } = proposal.receipt;
   const advance = proposal.action === 'advance' && !initialReceipt;
@@ -238,13 +240,13 @@ async function insertSubscriptionReceipt(db: BillingWriter, user: SessionUser, c
     category: advance ? 'Assinatura antecipada' : 'Mensalidade de cliente',
     description: `${description} de ${client.name}`.slice(0, 300),
     amount, transactionDate: paidOn, settledDate: paidOn, status: 'realized',
-    source: initialReceipt ? 'client_initial_payment' : advance ? 'subscription_advance' : 'client_payment', createdAt: now,
+    source: source ?? (initialReceipt ? 'client_initial_payment' : advance ? 'subscription_advance' : 'client_payment'), createdAt: now,
   }).$returningId();
   await queueOperationalPayment(db, user.organizationId, entry.id, now);
   return entry.id;
 }
 
-async function insertCoverageCredit(db: BillingWriter, user: SessionUser, clientId: number, coverage: Coverage,
+async function insertCoverageCredit(db: BillingWriter, user: BillingActor, clientId: number, coverage: Coverage,
   entry: { reason: string; requestHash: string; createdAt: string; beforeState: unknown; afterState: unknown }) {
   await db.insert(subscriptionEvents).values({
     organizationId: user.organizationId, clientId, actorId: user.id, action: 'credit', reason: entry.reason,
@@ -361,12 +363,12 @@ export async function previewSubscription(user: SessionUser, clientId: number, b
   });
 }
 
-function chargeDecisions(value: unknown, pending: BillingPreview['pending']) {
+function chargeDecisions(value: unknown, pending: BillingPreview['pending']): Map<number, ChargeResolution> {
   if (value == null && !pending.length) return new Map<number, ChargeResolution>();
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SubscriptionError('Revise as cobranças pendentes antes de confirmar.', 409);
   const input = value as Record<string, unknown>;
   if (Object.keys(input).length !== pending.length) throw new SubscriptionError('Revise todas as cobranças pendentes antes de confirmar.', 409);
-  return new Map(pending.map(row => {
+  return new Map<number, ChargeResolution>(pending.map(row => {
     const decision = input[row.id];
     if (decision !== 'keep' && decision !== 'cancel' && decision !== 'move') {
       throw new SubscriptionError('Escolha o que fazer com cada cobrança pendente.', 409);
@@ -425,8 +427,25 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
       throw new SubscriptionError('Confirme se este pagamento já foi lançado no Financeiro antes de gravar.', 409);
     }
 
+    const applied = await applyBillingChange(tx, user, client, preview, decisions, {
+      requestId, requestHash, today, existingReceipt,
+    });
+    return { ok: true, eventId: applied.eventId, repeated: false };
+  }));
+}
+
+async function applyBillingChange(tx: FinanceTx, user: BillingActor, client: ClientRow, preview: BillingPreview,
+  decisions: ReadonlyMap<number, ChargeResolution>, options: {
+    requestId: string; requestHash: string; today: string;
+    existingReceipt?: PendingCharge; pixConfirmedAt?: string;
+  }) {
+    const { organizationId } = user;
+    const clientId = client.id;
+    const { pending, proposal } = preview;
+    const { requestId, requestHash, today, existingReceipt, pixConfirmedAt } = options;
     const now = new Date().toISOString();
-    const transactionId = existingReceipt?.id ?? await insertSubscriptionReceipt(tx, user, client, proposal, now);
+    const transactionId = existingReceipt?.id ?? await insertSubscriptionReceipt(tx, user, client, proposal, now,
+      false, pixConfirmedAt ? financeSources.efiPix : undefined);
     for (const [transaction, decision] of decisions) {
       if (decision === 'keep') continue;
       if (decision === 'cancel') {
@@ -443,8 +462,8 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
       }
     }
 
-    const lastPaidAt = proposal.receipt
-      ? (proposal.receipt.paidOn === today ? now : `${proposal.receipt.paidOn}T15:00:00.000Z`) : null;
+    const lastPaidAt = pixConfirmedAt ?? (proposal.receipt
+      ? (proposal.receipt.paidOn === today ? now : `${proposal.receipt.paidOn}T15:00:00.000Z`) : null);
     const { coverage, accessExtension, dateAdjustment } = proposal;
     const reactivate = proposal.action === 'renew'
       || !!(coverage && coverage.startsOn <= today && today < (accessExtension?.endsBefore ?? coverage.endsBefore));
@@ -483,8 +502,47 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
     }
     await writeAudit(user, `subscription_${proposal.action}`, 'client', clientId,
       `Vencimento ${client.dueDate} → ${proposal.nextDueDate}. ${proposal.reason}`, tx, { notify: !transactionId || Boolean(existingReceipt) });
-    return { ok: true, eventId: event.id, repeated: false };
-  }));
+    return { eventId: event.id, transactionId };
+}
+
+export async function recordVerifiedEfiRenewal(tx: FinanceTx, user: BillingActor, client: ClientRow, payment: {
+  txid: string; e2eId: string; dueDate: string; revision: number; grossCents: number; paidAt: string; receiptId?: number;
+}): Promise<{ receiptId: number; reason?: never } | { receiptId?: never; reason: string }> {
+  if (client.dueDate !== payment.dueDate) return { reason: 'O vencimento da assinatura mudou depois da emissão.' };
+  const today = saoPauloDateKey();
+  const paidOn = saoPauloDateKey(new Date(payment.paidAt));
+  let loaded: Awaited<ReturnType<typeof loadPreview>>;
+  try { loaded = await loadPreview(tx, user.organizationId, client, { action: 'renew', expectedDueDate: payment.dueDate }, today, true); }
+  catch (error) {
+    if (error instanceof SubscriptionError) return { reason: error.message };
+    throw error;
+  }
+  const { preview, transactions } = loaded;
+  const { proposal, pending, current } = preview;
+  if (current.revision !== payment.revision || !proposal.receipt || Math.round(proposal.receipt.amount * 100) !== payment.grossCents) {
+    return { reason: 'A revisão ou o valor do ciclo mudou depois da emissão.' };
+  }
+  const matching = transactions.filter(row => row.status === 'realized'
+    && Math.round(row.amount * 100) === payment.grossCents && Math.abs(dateKeyDifference(row.settledDate || row.transactionDate, paidOn)) <= 1);
+  const selected = matching.find(row => row.id === payment.receiptId);
+  if (payment.receiptId && !selected) return { reason: 'O lançamento indicado não corresponde ao Pix recebido.' };
+  if (!selected && matching.length) return { reason: 'Há um recebimento com o mesmo valor em data próxima. Confira o lançamento no Financeiro.' };
+  if (selected) {
+    const [linked] = await tx.select({ id: subscriptionEvents.id }).from(subscriptionEvents).where(and(
+      eq(subscriptionEvents.organizationId, user.organizationId), eq(subscriptionEvents.clientId, client.id),
+      eq(subscriptionEvents.financialTransactionId, selected.id),
+    )).limit(1);
+    if (linked) return { reason: 'O recebimento indicado já pertence a uma renovação.' };
+  }
+  proposal.receipt = { ...proposal.receipt, paidOn, method: 'pix' };
+  proposal.reason = 'Recebimento Pix confirmado pela Efí';
+  const decisions = new Map<number, ChargeResolution>(pending.map(row => [row.id, row.coveredByPayment ? 'cancel' : 'keep']));
+  const applied = await applyBillingChange(tx, user, client, preview, decisions, {
+    requestId: payment.txid, requestHash: subscriptionRequestHash(payment), today, pixConfirmedAt: payment.paidAt,
+    existingReceipt: selected && presentTransaction(selected),
+  });
+  if (!applied.transactionId) throw new SubscriptionError('O recebimento Pix não foi registrado.', 409);
+  return { receiptId: applied.transactionId };
 }
 
 export function subscriptionErrorResponse(error: unknown) {

@@ -157,7 +157,7 @@ export async function revokeCurrentSession(request: Request) {
 }
 
 export async function writeAudit(
-  user: SessionUser,
+  user: { organizationId: number; id: number | null },
   action: string,
   entityType: string,
   entityId?: string | number | null,

@@ -13,6 +13,7 @@ export const financeSources = {
   appLicenseSettlement: 'finance_license_settlement', appLicenseReversal: 'finance_license_reversal',
   reversal: 'finance_reversal', transferIn: 'finance_transfer_in', transferOut: 'finance_transfer_out',
   opening: 'finance_opening', adjustment: 'balance_adjustment',
+  efiPix: 'efi_pix_payment', efiPixFee: 'efi_pix_fee', efiPixUnallocated: 'efi_pix_unallocated',
 } as const;
 export const appLicenseLedgerSources = [financeSources.appLicense, financeSources.appLicenseSettlement, financeSources.appLicenseReversal];
 
