@@ -1,9 +1,10 @@
 import { cp, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { documentAssetPath } from '../lib/finance-document-assets.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const dest = resolve(root, 'public/document-tools/v1');
+const dest = resolve(root, 'public' + documentAssetPath);
 const assets = [
   ['tesseract.js/dist/worker.min.js', 'ocr/worker.min.js'],
   ['@tesseract.js-data/por/4.0.0_best_int/por.traineddata.gz', 'ocr/por.traineddata.gz'],

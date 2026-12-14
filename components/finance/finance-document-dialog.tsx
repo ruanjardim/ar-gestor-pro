@@ -10,7 +10,8 @@ import { AccountOptions } from '@/components/finance/finance-dialog';
 import { centsMoney, dateLabel, FinanceField } from '@/components/finance/finance-ui';
 import { documentKinds, documentModes, documentPaymentProofMessage, documentPixRecordedMessage, documentTaxId,
   emptyDocumentFields, isDocumentCashOperation, maxDocumentBytes, needsDocumentPaymentProof,
-  type DocumentFields, type DocumentInspection, type DocumentMatch, type DocumentMode, type StoredFinanceDocument } from '@/lib/finance-document-fields';
+  type DocumentFields, type DocumentInspection, type DocumentInstallment, type DocumentMatch, type DocumentMode, type StoredFinanceDocument } from '@/lib/finance-document-fields';
+import { parseBoletoCode } from '@/lib/finance-document-boleto';
 import { documentAccept, documentFileKind, fingerprintDocument, readFinanceDocument } from '@/lib/finance-document-reader';
 import { cashDate, financeSources, financialTypes, ledgerCents, readCents, suggestedCategories,
   type FinanceSnapshot, type FinanceTitle } from '@/lib/enterprise-finance';
@@ -43,6 +44,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
   const [sha256, setSha256] = useState('');
   const [fileKey, setFileKey] = useState(0);
   const [fields, setFields] = useState<DocumentFields>({ ...emptyDocumentFields, ...seed.replace?.fields, ...seed.fields });
+  const [installments, setInstallments] = useState(seed.replace?.installments ?? []);
   const [flagged, setFlagged] = useState(false);
   const [mode, setMode] = useState<DocumentMode | ''>(seed.mode ?? '');
   const [targetId, setTargetId] = useState(String(seed.targetId ?? seed.replace?.transactionId ?? ''));
@@ -67,7 +69,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
   const replaced = seed.replace;
   const creating = mode === 'schedule' || mode === 'postMovement';
   const movingMoney = isDocumentCashOperation(mode);
-  const needsProof = needsDocumentPaymentProof(fields.kind, Boolean(file && documentFileKind(file) === 'xml'));
+  const needsProof = Boolean(fields.barcode) || needsDocumentPaymentProof(fields.kind, Boolean(file && documentFileKind(file) === 'xml'));
   const recordedPix = matches.find(match => match.recordedPix);
   const blockedOperation = (movingMoney && needsProof)
     || Boolean(recordedPix && (mode !== 'link' || Number(targetId) !== recordedPix.id));
@@ -106,6 +108,23 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
     setError('');
   }
 
+  function updateBoletoCode(field: 'barcode' | 'digitableLine', value: string) {
+    const code = parseBoletoCode(value);
+    setFields(previous => ({ ...previous, barcode: code?.barcode ?? '', digitableLine: code?.digitableLine ?? '',
+      [field]: code?.[field] ?? value }));
+    setCashConfirmed(false);
+    setMatches([]);
+    setDuplicateReason('');
+    setError('');
+  }
+
+  function chooseInstallment(part: DocumentInstallment, index: number) {
+    const label = 'Parcela ' + (part.number || (index + 1));
+    setFields(previous => ({ ...previous, dueDate: part.dueDate, total: part.total,
+      description: ((fields.description.split(' · Parcela ')[0] || 'Nota fiscal') + ' · ' + label).slice(0, 240) }));
+    chooseMode('schedule');
+  }
+
   function stopReading() {
     task.current?.abort();
     task.current = null;
@@ -130,6 +149,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
     setStatus('');
     setFlagged(false);
     setFields({ ...emptyDocumentFields, ...seed.fields });
+    setInstallments([]);
     setMatches([]);
     setSuggestions(null);
     setDuplicateReason('');
@@ -148,8 +168,10 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
         if (!signal.aborted) setProcessing({ label, percent });
       });
       if (signal.aborted) return;
-      const recognized = Object.fromEntries(Object.entries(result.fields).filter(([, value]) => value));
+      const { installments: recognizedInstallments, ...recognizedFieldsOnly } = result.fields;
+      const recognized = Object.fromEntries(Object.entries(recognizedFieldsOnly).filter(([, value]) => value));
       setFields({ ...emptyDocumentFields, ...seed.fields, ...recognized });
+      setInstallments(recognizedInstallments);
       setFlagged(Boolean(result.warning));
       setStatus(result.warning || (Object.keys(recognized).length ? 'Confira os campos preenchidos e complete os que estiverem faltando.'
         : 'Nenhum campo foi reconhecido com segurança. Você pode preencher os dados manualmente.'));
@@ -206,7 +228,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
     setBusy(true);
     setError('');
     const reviewed = {
-      ...options, fields, mode, sha256, targetId: targetId || undefined, receiptId: replaced?.id,
+      ...options, fields, installments, mode, sha256, targetId: targetId || undefined, receiptId: replaced?.id,
       accountId: movingMoney && options.accountId !== '0' ? options.accountId : '',
       supplierId: creating && fields.direction !== 'income' ? options.supplierId : '',
       clientId: creating && fields.direction === 'income' ? options.clientId : '',
@@ -250,7 +272,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
       </DialogHeader>
       <div>
         <input type="file" ref={picker} hidden accept={documentAccept} onChange={event => chooseFile(event.currentTarget)}/>
-        <input type="file" ref={camera} hidden accept="image/*" capture="environment" onChange={event => chooseFile(event.currentTarget)}/>
+        <input type="file" ref={camera} hidden accept="image/jpeg,image/png" capture="environment" onChange={event => chooseFile(event.currentTarget)}/>
         {!file ? <>
           <div className="finance-document-sources">
             <Button type="button" variant="outline" onClick={() => camera.current?.click()}><Camera/>Tirar foto</Button>
@@ -302,6 +324,23 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
               <option value="">A identificar</option>
               {Object.entries(documentKinds).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
             </select></FinanceField>
+            {(fields.kind === 'boleto' || fields.barcode || fields.digitableLine) && <>
+              <div className="finance-form-full"><FinanceField label="Linha digitável">
+                <Input inputMode="numeric" maxLength={64} value={fields.digitableLine} onChange={event => updateBoletoCode('digitableLine', event.target.value)}/>
+              </FinanceField></div>
+              <div className="finance-form-full"><FinanceField label="Código de barras">
+                <Input inputMode="numeric" maxLength={64} value={fields.barcode} onChange={event => updateBoletoCode('barcode', event.target.value)}/>
+              </FinanceField></div>
+            </>}
+            {installments.length > 0 && <section className="finance-form-full" aria-label="Parcelas identificadas">
+              <h3>Parcelas identificadas</h3>
+              <ul className="finance-history">{installments.map((part, index) => <li key={index}>
+                <strong>Parcela {part.number || index + 1}</strong>
+                <small>{part.dueDate ? dateLabel(part.dueDate) : 'Confira o vencimento'} · {part.total ? 'R$ ' + part.total : 'Confira o valor'}</small>
+                {!replaced && !recordedPix && part.dueDate && part.total &&
+                  <Button type="button" variant="outline" size="sm" onClick={() => chooseInstallment(part, index)}>Usar parcela {part.number || index + 1}</Button>}
+              </li>)}</ul>
+            </section>}
             {creating && <FinanceField label="Tipo financeiro"><select required value={fields.direction} onChange={event => update('direction', event.target.value as DocumentFields['direction'])}>
               <option value="">Selecione</option>
               {(['income', 'expense', 'cost', 'investment'] as const).map(key => <option value={key} key={key}>{financialTypes[key]}</option>)}

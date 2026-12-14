@@ -8,6 +8,7 @@ import { documentKinds, documentModes, documentPaymentProofMessage, documentPixR
   emptyDocumentFields, isDocumentCashOperation, needsDocumentPaymentProof, validDocumentDate,
   type DocumentFields, type DocumentInspection, type DocumentMatch, type DocumentMode, type StoredFinanceDocument } from '@/lib/finance-document-fields';
 import type { DocumentUpload } from '@/lib/finance-document-file';
+import { parseBoletoCode } from '@/lib/finance-document-boleto';
 import type { FinanceTx } from '@/lib/finance-ledger';
 import { ledgerCents, maxFinanceCents, readCents } from '@/lib/enterprise-finance';
 import { paymentMethods } from '@/lib/subscription-billing';
@@ -32,6 +33,7 @@ export function documentId(value: unknown, optional = false) {
 const fieldsLimits: Record<keyof DocumentFields, number> = {
   kind: 16, direction: 12, party: 150, taxId: 22, issueDate: 10, movementDate: 10, dueDate: 10,
   total: 24, discount: 24, interest: 24, penalty: 24, description: 240, number: 40, accessKey: 60, method: 45, pixId: 64,
+  digitableLine: 64, barcode: 64,
 };
 
 function readFields(value: unknown, final = false): DocumentFields {
@@ -47,16 +49,36 @@ function readFields(value: unknown, final = false): DocumentFields {
   const direction = documentTypes.includes(fields.direction) ? fields.direction : '';
   const taxId = documentTaxId(fields.taxId);
   const key = fields.accessKey.replace(/\s/g, '');
+  const barcode = parseBoletoCode(fields.barcode);
+  const line = parseBoletoCode(fields.digitableLine);
   if (final) {
     if (fields.taxId && !taxId) throw new FinanceError('Confira o CPF ou CNPJ do documento.');
     if (fields.accessKey && !/^\d{44}$/.test(key)) throw new FinanceError('A chave da nota fiscal deve ter 44 dígitos.');
     if (fields.pixId && !/^[A-Za-z0-9-]{1,64}$/.test(fields.pixId)) throw new FinanceError('Confira o identificador da transação PIX.');
+    if ((fields.barcode && !barcode) || (fields.digitableLine && !line) || (barcode && line && barcode.barcode !== line.barcode)) {
+      throw new FinanceError('Confira a linha digitável e o código de barras do boleto.');
+    }
     if ([fields.issueDate, fields.movementDate, fields.dueDate].some(date => date && !validDocumentDate(date))) throw new FinanceError('Confira as datas do documento.');
     if ([fields.total, fields.discount, fields.interest, fields.penalty].some(amount => amount && readCents(amount) === null)) {
       throw new FinanceError('Informe valores em reais com até duas casas decimais.');
     }
   }
-  return { ...fields, kind, direction, taxId, accessKey: /^\d{44}$/.test(key) ? key : '', pixId: fields.pixId.toUpperCase() };
+  const boleto = barcode ?? line;
+  return { ...fields, kind, direction, taxId, accessKey: /^\d{44}$/.test(key) ? key : '', pixId: fields.pixId.toUpperCase(),
+    barcode: boleto?.barcode ?? '', digitableLine: boleto?.digitableLine ?? '' };
+}
+
+function readInstallments(value: unknown) {
+  if (!Array.isArray(value) || value.length > 60) return [];
+  return value.flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const number = text(item.number, 40);
+    const date = text(item.dueDate, 10);
+    const amount = text(item.total, 24);
+    const dueDate = validDocumentDate(date) ? date : '';
+    const total = amount && readCents(amount) !== null ? amount : '';
+    return number || dueDate || total ? [{ number, dueDate, total }] : [];
+  });
 }
 
 function normalizeName(value: string) {
@@ -207,13 +229,16 @@ export async function readStoredFinanceDocument(user: SessionUser, id: number): 
     .where(attachmentScope(org, id)).limit(1);
   if (!row) throw new FinanceError('Comprovante não encontrado.', 404);
   const { raw, ...rest } = row;
-  return { ...rest, fields: raw ? readFields(JSON.parse(raw)) : null, canDelete: mayDeleteFinanceDocument(user) };
+  const reviewed = raw ? JSON.parse(raw) : null;
+  return { ...rest, fields: reviewed ? readFields(reviewed) : null, installments: readInstallments(reviewed?.installments),
+    canDelete: mayDeleteFinanceDocument(user) };
 }
 
 export async function storeFinanceDocument(user: SessionUser, body: Body, upload: DocumentUpload) {
   if (body.confirmed !== true) throw new FinanceError('Confirme a inclusão do comprovante e a operação escolhida.');
   if (body.sha256 !== upload.sha256) throw new FinanceError('O arquivo mudou desde a conferência. Digitalize novamente.');
   const fields = readFields(body.fields, true);
+  const installments = readInstallments(body.installments);
   const org = user.organizationId;
   const mode = text(body.mode, 20) as DocumentMode;
   const replacedId = documentId(body.receiptId, true);
@@ -222,7 +247,7 @@ export async function storeFinanceDocument(user: SessionUser, body: Body, upload
   if ((mode === 'settle' || mode === 'link') && !targetId) throw new FinanceError('Selecione o lançamento.');
   if ((mode === 'schedule' || mode === 'postMovement') && targetId) throw new FinanceError('Uma nova movimentação não pode ter um lançamento de destino.');
   if (isDocumentCashOperation(mode)) {
-    if (needsDocumentPaymentProof(fields.kind, upload.mime === 'application/xml')) throw new FinanceError(documentPaymentProofMessage);
+    if (fields.barcode || needsDocumentPaymentProof(fields.kind, upload.mime === 'application/xml')) throw new FinanceError(documentPaymentProofMessage);
     if (body.cashConfirmed !== true) throw new FinanceError('Confirme que o pagamento ou recebimento já ocorreu.');
   }
   const confirmedDuplicates = Array.isArray(body.confirmedDuplicates) && body.confirmedDuplicates.length <= 15
@@ -234,10 +259,12 @@ export async function storeFinanceDocument(user: SessionUser, body: Body, upload
     clientId: documentId(body.clientId, true), category: text(body.category, 100), competenceDate: text(body.competenceDate, 10),
   };
   const action = replacedId ? 'document_replace' : 'document_' + mode;
+  const { barcode, digitableLine, ...legacyFields } = fields;
+  const requestFields = barcode || digitableLine ? fields : legacyFields;
   return getDb().transaction(async tx => {
     await lockFinanceOrganization(tx, org);
     return saveFinanceOperation(tx, user, {
-      action, requestId: body.requestId, targetId, replacedId, ...options, fields, confirmedDuplicates,
+      action, requestId: body.requestId, targetId, replacedId, ...options, fields: requestFields, ...(installments.length ? { installments } : {}), confirmedDuplicates,
       reason, createSupplier: body.createSupplier === true, name: upload.name, sha256: upload.sha256,
     }, async ctx => {
       const [prior] = replacedId ? await tx.select({ id: receipts.id, transactionId: receipts.transactionId, sha256: receipts.sha256 }).from(receipts)
@@ -293,7 +320,7 @@ export async function storeFinanceDocument(user: SessionUser, body: Body, upload
       }
       const reviewed = {
         taxId: fields.taxId, documentNumber: fields.number.toUpperCase(), accessKey: fields.accessKey, pixId: fields.pixId,
-        reviewedFields: JSON.stringify(fields), updatedBy: user.id, updatedAt: ctx.at,
+        reviewedFields: JSON.stringify({ ...fields, installments }), updatedBy: user.id, updatedAt: ctx.at,
       };
       await tx.insert(details).values({
         ...reviewed, receiptId: receiptId!, organizationId: org, addedBy: user.id, addedAt: ctx.at,

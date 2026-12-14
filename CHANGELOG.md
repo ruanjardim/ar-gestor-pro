@@ -1,5 +1,16 @@
 # Histórico de atualizações
 
+## [0.9.0] - 2026-12-13
+
+### Adicionado
+
+- A digitalização confere os dígitos da linha digitável e do código de barras do boleto e lê as parcelas de notas fiscais.
+- O reconhecimento de PDFs digitais, digitalizações e fotos organiza os campos do documento para a conferência no Financeiro.
+
+### Corrigido
+
+- A digitalização identifica comprovantes de Pix já conciliados e exige comprovação e confirmação para registrar pagamentos ou recebimentos.
+
 ## [0.8.1] - 2026-12-13
 
 ### Corrigido

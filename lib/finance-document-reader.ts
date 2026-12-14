@@ -1,13 +1,37 @@
 import type { PDFPageProxy } from 'pdfjs-dist';
 import type { Worker } from 'tesseract.js';
-import { interpretDocumentText, parseNFeXml, type DocumentFields } from '@/lib/finance-document-fields';
+import { documentAssetPath } from '@/lib/finance-document-assets.mjs';
+import { readItfBoleto } from '@/lib/finance-document-boleto';
+import { interpretDocumentText, parseNFeXml, type RecognizedDocumentFields } from '@/lib/finance-document-fields';
 
-const assets = '/document-tools/v1/';
+const assets = documentAssetPath + '/';
 const maxTextPages = 16;
 const maxOcrPages = 4;
 export const documentAccept = '.jpg,.jpeg,.png,.pdf,.xml,image/jpeg,image/png,application/pdf,application/xml';
 export type DocumentProgress = (label: string, percent?: number) => void;
-type Reading = { fields: DocumentFields; warning: string };
+type Reading = { fields: RecognizedDocumentFields; warning: string };
+
+type TextRun = { x: number; y: number; width: number; height: number; text: string };
+
+function documentLines(runs: TextRun[]) {
+  const rows: { y: number; height: number; runs: TextRun[] }[] = [];
+  for (const run of runs.sort((a, b) => a.y - b.y)) {
+    const row = rows.at(-1);
+    if (!row || run.y - row.y > Math.max(2, Math.min(row.height, run.height) * 0.48)) {
+      rows.push({ y: run.y, height: run.height, runs: [run] });
+    } else row.runs.push(run);
+  }
+  return rows.map(row => {
+    let text = '';
+    let right = 0;
+    for (const run of row.runs.sort((a, b) => a.x - b.x)) {
+      if (text) text += run.x - right > Math.max(8, row.height * 1.25) ? '   ' : ' ';
+      text += run.text;
+      right = run.x + run.width;
+    }
+    return text;
+  }).join('\n');
+}
 
 export function documentFileKind(file: Pick<File, 'name' | 'type'>) {
   const ext = file.name.split('.').at(-1)?.toLowerCase();
@@ -61,20 +85,18 @@ async function readPdfPage(page: PDFPageProxy, signal: AbortSignal) {
   const reader = page.streamTextContent().getReader();
   const cancel = () => void reader.cancel().catch(() => undefined);
   signal.addEventListener('abort', cancel, { once: true });
-  let text = '';
-  let previousY: number | undefined;
+  const runs: TextRun[] = [];
+  let characters = 0;
   try {
     for (;;) {
       signal.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) return text;
+      if (done) return documentLines(runs);
       for (const item of value.items) {
-        if (!('str' in item)) continue;
-        const y = item.transform[5];
-        if (previousY !== undefined && Math.abs(y - previousY) > 4) text += '\n';
-        text += item.str + (item.hasEOL ? '\n' : ' ');
-        previousY = item.hasEOL ? undefined : y;
-        if (text.length >= 40_000) { cancel(); return text; }
+        if (!('str' in item) || !item.str.trim()) continue;
+        runs.push({ x: item.transform[4], y: -item.transform[5], width: item.width, height: item.height, text: item.str.trim() });
+        characters += item.str.length;
+        if (characters >= 40_000) { cancel(); return documentLines(runs); }
       }
     }
   } finally { signal.removeEventListener('abort', cancel); reader.releaseLock(); }
@@ -127,6 +149,25 @@ async function canvasFromPhoto(file: File, signal: AbortSignal) {
   } finally { URL.revokeObjectURL(url); }
 }
 
+function readPrintedBarcode(canvas: HTMLCanvasElement, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) return '';
+  const { width, height } = canvas;
+  return readItfBoleto(context.getImageData(0, 0, width, height).data, width, height);
+}
+
+function shouldReadBarcode(fields: RecognizedDocumentFields) {
+  return (!fields.kind || fields.kind === 'boleto') && !fields.barcode;
+}
+
+function assembleReading(fields: RecognizedDocumentFields, warning = ''): Reading {
+  if (!warning && fields.kind === 'boleto' && (!fields.barcode || !fields.total || !fields.dueDate)) {
+    warning = 'Confira a linha digitável, o valor e o vencimento no boleto original. Os dados sem confirmação ficaram em branco.';
+  }
+  return { fields, warning };
+}
+
 export async function readFinanceDocument(file: File, signal: AbortSignal, progress: DocumentProgress): Promise<Reading> {
   const kind = documentFileKind(file);
   if (!kind) throw new Error('Selecione JPEG, PNG, PDF ou XML de NF-e.');
@@ -170,26 +211,34 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
     }
     progress(label, start + range / 3);
     signal.throwIfAborted();
-    try {
-      const result = await Promise.race([worker.recognize(canvas, { rotateAuto: true }), interrupted]);
-      signal.throwIfAborted();
-      progress(label, start + range);
-      return result.data;
-    } finally { canvas.width = 0; canvas.height = 0; }
+    const result = await Promise.race([worker.recognize(canvas, { rotateAuto: true }, { text: true, blocks: true }), interrupted]);
+    signal.throwIfAborted();
+    progress(label, start + range);
+    const runs = result.data.blocks?.flatMap(block => block.paragraphs.flatMap(paragraph => paragraph.lines.flatMap(line =>
+      line.words.filter(word => word.text.trim()).map(word => ({
+        x: word.bbox.x0, y: word.bbox.y1, width: word.bbox.x1 - word.bbox.x0, height: word.bbox.y1 - word.bbox.y0, text: word.text,
+      }))))) ?? [];
+    return { text: runs.length ? documentLines(runs) : result.data.text, confidence: result.data.confidence };
   };
   try {
     if (kind === 'image') {
       progress('Preparando a imagem', 5);
       const image = await canvasFromPhoto(file, signal);
-      const result = await scan(image, 'Reconhecendo o texto da imagem', 15, 80);
-      return { fields: interpretDocumentText(result.text), warning: result.confidence < 70 || result.text.trim().length < 30
-        ? 'A leitura da imagem tem baixa confiança. Confira todos os dados ou preencha manualmente.' : '' };
+      try {
+        const result = await scan(image, 'Reconhecendo o texto da imagem', 15, 75);
+        const fields = interpretDocumentText(result.text);
+        const barcode = shouldReadBarcode(fields) ? readPrintedBarcode(image, signal) : '';
+        return assembleReading(barcode ? interpretDocumentText(result.text, [barcode]) : fields,
+          result.confidence < 70 || result.text.trim().length < 30
+            ? 'A leitura da imagem tem baixa confiança. Confira os dados com o original.' : '');
+      } finally { image.width = 0; image.height = 0; }
     }
     progress('Abrindo PDF', 5);
     openedPdf = await openDocumentPdf(file, signal);
     const { pdf } = openedPdf;
     const pageLimit = Math.min(pdf.numPages, maxTextPages);
     const pages: string[] = [];
+    const barcodes: string[] = [];
     let ocrPages = 0;
     let incomplete = pdf.numPages > pageLimit;
     let uncertain = false;
@@ -200,24 +249,36 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
       const pass = 88 / pageLimit;
       const position = 8 + (index - 1) * pass;
       progress('Lendo ' + name.toLowerCase(), position);
-      const text = await readPdfPage(page, signal);
-      if (text.replace(/\s/g, '').length >= 45) pages.push(text);
-      else if (ocrPages < maxOcrPages) {
-        ocrPages += 1;
+      let text = await readPdfPage(page, signal);
+      let fields = interpretDocumentText(text);
+      const needsOcr = text.replace(/\s/g, '').length < 45 || !(fields.total || fields.taxId || fields.accessKey || fields.barcode || fields.dueDate);
+      if (needsOcr && ocrPages >= maxOcrPages) incomplete = true;
+      const runOcr = needsOcr && ocrPages < maxOcrPages;
+      if (runOcr || fields.kind === 'boleto' && shouldReadBarcode(fields)) {
         const canvas = document.createElement('canvas');
-        await renderDocumentPdfPage(page, canvas, 2000, signal);
-        const recognized = await scan(canvas, 'Reconhecendo a ' + name.toLowerCase(), position, pass);
-        pages.push(recognized.text.trim().length > text.trim().length ? recognized.text : text);
-        if (recognized.confidence < 70) uncertain = true;
-      } else {
-        pages.push(text);
-        incomplete = true;
+        try {
+          await renderDocumentPdfPage(page, canvas, 2000, signal);
+          if (runOcr) {
+            ocrPages += 1;
+            const recognized = await scan(canvas, 'Reconhecendo a ' + name.toLowerCase(), position, pass);
+            if (recognized.text.trim().length > text.trim().length || interpretDocumentText(recognized.text).kind) {
+              text = recognized.text;
+              fields = interpretDocumentText(text);
+            }
+            if (recognized.confidence < 70) uncertain = true;
+          }
+          if (shouldReadBarcode(fields)) {
+            const code = readPrintedBarcode(canvas, signal);
+            if (code) barcodes.push(code);
+          }
+        } finally { canvas.width = 0; canvas.height = 0; }
       }
+      pages.push(text);
       page.cleanup();
     }
-    return { fields: interpretDocumentText(pages.join('\n')), warning: incomplete
+    return assembleReading(interpretDocumentText(pages.join('\n'), barcodes), incomplete
       ? 'O reconhecimento cobre até 16 páginas, sendo até 4 digitalizadas. Confira as páginas restantes no original.'
-      : uncertain ? 'Uma ou mais páginas tiveram leitura incerta. Confira os dados com o PDF original.' : '' };
+      : uncertain ? 'Uma ou mais páginas tiveram leitura incerta. Confira os dados com o PDF original.' : '');
   } finally {
     stop();
     signal.removeEventListener('abort', abort);

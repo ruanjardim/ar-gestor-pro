@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { interpretDocumentText, parseNFeXml, documentTaxId, isDocumentCashOperation, needsDocumentPaymentProof } from '../lib/finance-document-fields.ts';
+import { parseBoletoCode } from '../lib/finance-document-boleto.ts';
 
 const key = '35261212345678000190550010000000421000000001';
 const xml = '<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe Id="NFe' + key + '">' +
@@ -54,4 +55,57 @@ void test('o Pix indicado no boleto não torna o boleto um comprovante', () => {
   assert.ok(needsDocumentPaymentProof('proof', true));
   assert.equal(needsDocumentPaymentProof(receipt.kind), false);
   assert.deepEqual((['schedule', 'postMovement', 'settle', 'link'] as const).map(isDocumentCashOperation), [false, true, true, false]);
+});
+
+void test('boleto de cobrança valida linha digitável, código e os dois ciclos do fator', () => {
+  const barcode = '00196169300000136751234567890123456789012345';
+  const line = '00191.23454 67890.123457 67890.123457 6 16930000013675';
+  const code = parseBoletoCode(barcode);
+  assert.ok(code);
+  assert.equal(code.total, '136,75');
+  assert.deepEqual(parseBoletoCode(line), code);
+  assert.deepEqual(parseBoletoCode(code.digitableLine), code);
+  assert.equal(parseBoletoCode('9' + code.digitableLine.slice(1)), null);
+  assert.equal(code.dueDates.length, 2);
+  const recognized = interpretDocumentText('Boleto bancário\nLinha digitável: ' + code.digitableLine + '\nData do documento: 04/12/2026');
+  assert.deepEqual([recognized.kind, recognized.barcode, recognized.total, recognized.dueDate], ['boleto', barcode, '136,75', '2027-01-16']);
+  assert.equal(interpretDocumentText('Boleto bancário\nLinha digitável: ' + code.digitableLine).dueDate, '');
+  assert.equal(parseBoletoCode(line.replace(/^00191/, '00101')), null);
+});
+
+void test('boleto distingue o CNPJ do beneficiário e o do pagador', () => {
+  const recognized = interpretDocumentText([
+    'Boleto bancário', 'Beneficiário   CNPJ   Vencimento',
+    'Oficina Horizonte Ltda   12.345.678/0001-95   16/01/2027',
+    'Pagador   CNPJ', 'Comércio Fictício Ltda   31.987.654/0001-45',
+  ].join('\n'));
+  assert.deepEqual([recognized.party, recognized.taxId], ['Oficina Horizonte Ltda', '12345678000195']);
+});
+
+void test('DANFE reconhece emitente, CNPJ do fornecedor e prestações na seção fiscal', () => {
+  const danfe = [
+    'DANFE', 'EMITENTE   CNPJ', 'Fornecedor Exemplo Ltda   12.345.678/0001-95',
+    'DESTINATÁRIO   CNPJ', 'Cliente Exemplo   01.987.654/0001-85',
+    'DATA DA EMISSÃO   VALOR TOTAL DA NOTA', '04/12/2026   245,70', 'FATURA / DUPLICATAS',
+    '001   04/01/2027   R$ 100,00     002   15/02/2027   R$ 145,70',
+  ].join('\n');
+  const fields = interpretDocumentText(danfe);
+  assert.deepEqual([fields.kind, fields.party, fields.taxId, fields.issueDate, fields.total, fields.dueDate],
+    ['invoice', 'Fornecedor Exemplo Ltda', '12345678000195', '2026-12-04', '245,70', '']);
+  assert.deepEqual(fields.installments, [
+    { number: '001', dueDate: '2027-01-04', total: '100,00' },
+    { number: '002', dueDate: '2027-02-15', total: '145,70' },
+  ]);
+});
+
+void test('XML de NF-e preserva vencimento e valor individual de cada duplicata', () => {
+  const result = parseNFeXml(xml.replace('<dup><dVenc>2026-12-20</dVenc></dup>', [
+    '<dup><nDup>001</nDup><dVenc>2026-12-20</dVenc><vDup>100.00</vDup></dup>',
+    '<dup><nDup>002</nDup><dVenc>2027-01-26</dVenc><vDup>30.00</vDup></dup>',
+  ].join('')));
+  assert.equal(result.dueDate, '');
+  assert.deepEqual(result.installments, [
+    { number: '001', dueDate: '2026-12-20', total: '100,00' },
+    { number: '002', dueDate: '2027-01-26', total: '30,00' },
+  ]);
 });

@@ -16,6 +16,7 @@ import { financialResult } from '../lib/enterprise-finance.ts';
 import { appRecovery, licenseEnd } from '../lib/app-license.ts';
 import { collectionLocalTime, collectionMoney } from '../lib/whatsapp-collection-rules.ts';
 import { serveBrowserOverHttps } from './fixtures/browser-https.mjs';
+import { checkFinanceDocumentBrowser } from './fixtures/finance-document-browser.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const mock = new URL('./fixtures/subscription-whatsapp.mjs', import.meta.url).href;
@@ -163,13 +164,13 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
     assert.ok(initial.body.clients.every(client => client.dueDate === today && client.cycle === 'monthly' && client.amount === 30));
     assert.deepEqual((await conn.query('SELECT id, due_date, amount, block_status FROM clients ORDER BY id'))[0], before);
     assert.equal((await conn.query('SELECT COUNT(*) AS count FROM client_subscriptions'))[0][0].count, 0);
-    const health = await withOwner('/api/health');
-    assert.equal(health.status, 200, JSON.stringify(health.body));
-    assert.equal(health.body.checks.subscriptions, true);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const migration = spawnSync(process.execPath, ['scripts/run-migrations.mjs'], { cwd: repo, env, encoding: 'utf8', windowsHide: true });
       assert.equal(migration.status, 0, migration.stdout + migration.stderr);
     }
+    const health = await withOwner('/api/health');
+    assert.equal(health.status, 200, JSON.stringify(health.body));
+    assert.equal(health.body.checks.subscriptions, true);
     assert.equal((await conn.query("SELECT COUNT(*) AS count FROM app_schema_migrations WHERE name='0009_flexible_subscription_billing'"))[0][0].count, 1);
     assert.equal((await request(`${route}?clientId=101`)).status, 401);
     assert.equal((await request(`${route}?clientId=101`, { cookie: other })).status, 404);
@@ -1010,6 +1011,24 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       assert.equal(Number(file.total), 1);
       assert.equal(await cash(), originalCash + 2);
     });
+
+    const { AR_GESTOR_DOCUMENT_BROWSER_MODULES: documentBrowserModules, AR_GESTOR_DOCUMENT_CHROME: documentChrome } = process.env;
+    if (documentBrowserModules && documentChrome) {
+      await t.test('navegador reconhece boleto digital, PDF digitalizado, foto de DANFE e NF-e parcelada', async () => {
+        const require = createRequire(import.meta.url);
+        const { chromium } = require(join(documentBrowserModules, 'playwright-core'));
+        const { proxy, origin: browserOrigin } = await serveBrowserOverHttps(origin);
+        let browser;
+        try {
+          browser = await chromium.launch({ executablePath: documentChrome, headless: true });
+          await checkFinanceDocumentBrowser(browser, browserOrigin, owner);
+        } finally {
+          await browser?.close();
+          proxy.closeAllConnections();
+          await new Promise(resolve => proxy.close(resolve));
+        }
+      });
+    }
   } catch (error) {
     if (log) t.diagnostic(log);
     throw error;

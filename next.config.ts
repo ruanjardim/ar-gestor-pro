@@ -1,5 +1,6 @@
 import type { NextConfig } from 'next';
 import { readReleaseInfo } from './scripts/release-info.mjs';
+import { documentAssetPath } from './lib/finance-document-assets.mjs';
 
 const release = readReleaseInfo();
 
@@ -20,8 +21,11 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       { source: '/(.*)', headers: securityHeaders },
-      { source: '/document-tools/v1/:asset*', headers: [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }] },
+      { source: documentAssetPath + '/:asset*', headers: [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }] },
     ];
+  },
+  async rewrites() {
+    return [{ source: '/document-tools/v1/:asset*', destination: documentAssetPath + '/:asset*' }];
   },
 };
 
