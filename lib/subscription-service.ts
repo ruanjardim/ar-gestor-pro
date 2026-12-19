@@ -5,9 +5,11 @@ import { clients, clientSubscriptions, financeEntryDetails, financialTransaction
 import { writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, dateKeyDifference, isDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { appLicenseLedgerSources, financeSources } from '@/lib/enterprise-finance';
+import { lockFinanceOrganization } from '@/lib/finance-actions';
 import { queueOperationalPayment } from '@/lib/operational-payment-outbox';
 import {
-  coverageBoundaries, coverageSummary, currentCoverage, cycleCharge, isSubscriptionCharge, legacySubscription,
+  coverageBoundaries, coverageSummary, currentCoverage, cycleCharge, isSubscriptionCharge, legacyReliefActive, legacySubscription,
+  regularChargeType, subscriptionChargeLabels, unpaidCycleStatus,
   type BillingCycle, type Coverage, type RegularCycle, type SubscriptionSettings,
 } from '@/lib/subscription-billing';
 import { planBillingOperation, SubscriptionError, type BillingProposal, type planClientRegistration } from '@/lib/subscription-planning';
@@ -22,6 +24,7 @@ type TransactionRow = typeof financialTransactions.$inferSelect;
 type EventRow = typeof subscriptionEvents.$inferSelect;
 type ChargeResolution = 'keep' | 'cancel' | 'move';
 const recordedPaymentActions = ['advance', 'renew', 'initial_payment'];
+const linkedPaymentActions = [...recordedPaymentActions, 'one_off'];
 const excludedIncomeSources = [...appLicenseLedgerSources, financeSources.reversal];
 
 export function canManageSubscriptions(user: Pick<SessionUser, 'role' | 'platformAdmin' | 'financeAccess'>) {
@@ -126,6 +129,20 @@ function recordedReceipt(afterState: string | null) {
   }
 }
 
+async function isFirstCycle(db: BillingReader, organizationId: number, client: ClientRow) {
+  if (client.lastPaidAt) return false;
+  const [registration] = await db.select({ id: subscriptionEvents.id }).from(subscriptionEvents).where(and(
+    eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, client.id),
+    inArray(subscriptionEvents.action, ['create', 'initial_payment']),
+  )).limit(1);
+  if (!registration) return false;
+  const [prior] = await db.select({ id: subscriptionEvents.id }).from(subscriptionEvents).where(and(
+    eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, client.id),
+    inArray(subscriptionEvents.action, [...recordedPaymentActions, 'cycle_relief']), activeSubscriptionEvent(db),
+  )).limit(1);
+  return !prior;
+}
+
 function receiptNotReversed(db: BillingReader) {
   return notExists(db.select({ id: financeEntryDetails.transactionId }).from(financeEntryDetails).where(and(
     eq(financeEntryDetails.organizationId, financialTransactions.organizationId),
@@ -173,7 +190,7 @@ export async function subscriptionDetails(organizationId: number, clientId: numb
     if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
     const today = saoPauloDateKey();
     const { settings, periods } = await loadClientBilling(db, organizationId, clientId, today);
-    const [events, transactions, [credits], payments, cancellations] = await Promise.all([
+    const [events, transactions, [credits], payments, cancellations, firstCycle] = await Promise.all([
       db.select({
         id: subscriptionEvents.id, action: subscriptionEvents.action, reason: subscriptionEvents.reason, actorName: users.name,
         startsOn: subscriptionEvents.startsOn, endsBefore: subscriptionEvents.endsBefore, coverageKind: subscriptionEvents.coverageKind,
@@ -198,15 +215,25 @@ export async function subscriptionDetails(organizationId: number, clientId: numb
         beforeReceiptId ? lt(financialTransactions.id, beforeReceiptId) : undefined,
       )).orderBy(desc(financialTransactions.id)).limit(limit + 1),
       db.select({ total: count() }).from(subscriptionEvents).where(and(
-        eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId), eq(subscriptionEvents.action, 'credit'),
+        eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId), inArray(subscriptionEvents.action, ['credit', 'cycle_relief']),
         activeSubscriptionEvent(db),
       )),
       subscriptionPaymentSummary(db, organizationId, clientId, today),
       activeChargeCancellations(db, organizationId, clientId),
+      isFirstCycle(db, organizationId, client),
     ]);
     const cancelled = new Set(cancellations.map(charge => charge.transactionId));
+    const schedule = settings ?? legacySubscription(client.dueDate);
+    const openCharge = {
+      type: firstCycle ? 'initial' as const : regularChargeType(schedule.nextRegularCycle),
+      dueDate: client.dueDate,
+      status: legacyReliefActive(client, today) ? client.billingStatus === 'exempt' ? 'exempt' as const : 'courtesy' as const
+        : unpaidCycleStatus(client.dueDate, today),
+    };
     return {
-      ...displayData(client, settings ?? legacySubscription(client.dueDate), periods, today),
+      ...displayData(client, schedule, periods, today),
+      openCharge,
+      today,
       ...payments,
       grantedCredits: credits.total,
       events: events.slice(0, limit).map(event => ({
@@ -232,13 +259,15 @@ async function insertSubscriptionReceipt(db: BillingWriter, user: SessionUser, c
   if (!proposal.receipt) return null;
   const { amount, paidOn } = proposal.receipt;
   const advance = proposal.action === 'advance' && !initialReceipt;
-  const description = initialReceipt ? 'Primeiro recebimento' : advance ? 'Pagamento antecipado' : 'Recebimento';
+  const oneOff = proposal.charge?.type === 'one_off';
+  const description = proposal.charge ? subscriptionChargeLabels[proposal.charge.type]
+    : initialReceipt ? 'Primeiro recebimento' : advance ? 'Pagamento antecipado' : 'Recebimento';
   const [entry] = await db.insert(financialTransactions).values({
     organizationId: user.organizationId, clientId: client.id, createdBy: user.id, type: 'income',
-    category: advance ? 'Assinatura antecipada' : 'Mensalidade de cliente',
+    category: oneOff ? 'Pagamento avulso' : advance ? 'Assinatura antecipada' : 'Mensalidade de cliente',
     description: `${description} de ${client.name}`.slice(0, 300),
     amount, transactionDate: paidOn, settledDate: paidOn, status: 'realized',
-    source: initialReceipt ? 'client_initial_payment' : advance ? 'subscription_advance' : 'client_payment', createdAt: now,
+    source: oneOff ? 'subscription_one_off' : initialReceipt ? 'client_initial_payment' : advance ? 'subscription_advance' : 'client_payment', createdAt: now,
   }).$returningId();
   await queueOperationalPayment(db, user.organizationId, entry.id, now);
   return entry.id;
@@ -308,7 +337,23 @@ function wouldAffect(row: TransactionRow, proposal: BillingProposal) {
 async function loadPreview(db: BillingReader, organizationId: number, client: ClientRow, body: Record<string, unknown>, today: string, lock: boolean) {
   const { settings: existing, periods } = await loadClientBilling(db, organizationId, client.id);
   const settings = existing ?? legacySubscription(client.dueDate);
-  const proposal = planBillingOperation(client, settings, periods, today, body);
+  const firstCycle = body.action === 'financial' && await isFirstCycle(db, organizationId, client);
+  const proposal = planBillingOperation(client, settings, periods, today, body, firstCycle);
+  if (proposal.charge?.type === 'one_off' && body.previousChargeId != null) {
+    const previousChargeId = validSubscriptionId(body.previousChargeId);
+    const history = await db.select({ id: subscriptionEvents.id, state: subscriptionEvents.afterState, reversed: subscriptionReversal.id })
+      .from(subscriptionEvents).leftJoin(subscriptionReversal, and(eq(subscriptionReversal.reversesEventId, subscriptionEvents.id),
+        eq(subscriptionReversal.organizationId, organizationId), eq(subscriptionReversal.clientId, client.id)))
+      .where(and(eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, client.id),
+        eq(subscriptionEvents.action, 'one_off')));
+    const previous = history.find(event => event.id === previousChargeId && event.reversed);
+    const payload = (state: string) => JSON.parse(state) as { charge?: BillingProposal['charge'] };
+    if (!previous || payload(previous.state).charge?.dueDate !== proposal.charge.dueDate
+      || history.some(event => payload(event.state).charge?.previousChargeId === previousChargeId)) {
+      throw new SubscriptionError('A cobrança avulsa mudou. Abra novamente a assinatura.', 409);
+    }
+    proposal.charge.previousChargeId = previousChargeId;
+  }
   const query = db.select().from(financialTransactions).where(and(
     eq(financialTransactions.organizationId, organizationId), eq(financialTransactions.clientId, client.id),
     eq(financialTransactions.type, 'income'), notInArray(financialTransactions.source, excludedIncomeSources), receiptNotReversed(db),
@@ -323,24 +368,26 @@ async function loadPreview(db: BillingReader, organizationId: number, client: Cl
   const coverageAfterConfirmation = proposal.coverage ? [...periods, proposal.coverage] : periods;
   const pending = transactions.filter(row => row.status === 'planned' && wouldAffect(row, proposal)).map(row => ({
     ...presentTransaction(row),
-    coveredByPayment: isSubscriptionCharge(row) && currentCoverage(coverageAfterConfirmation, row.transactionDate)?.kind === 'paid',
+    coveredByPayment: isSubscriptionCharge(row) && (proposal.charge && proposal.coverage
+      ? Boolean(currentCoverage(coverageAfterConfirmation, row.transactionDate)) : currentCoverage(coverageAfterConfirmation, row.transactionDate)?.kind === 'paid'),
   }));
   const { receipt } = proposal;
   let matchingReceipts: PendingCharge[] = [];
   let alreadyRecordedReceipts: PendingCharge[] = [];
-  if (proposal.action === 'advance' && receipt) {
+  if ((proposal.action === 'advance' || proposal.action === 'financial') && receipt) {
     const links = new Map(linked.map(row => [row.id, row]));
     const receivedCents = Math.round(receipt.amount * 100);
     const sameAmount = transactions.filter(row => row.status === 'realized' && Math.round(row.amount * 100) === receivedCents);
     // Compare the booking and reported payment dates because a receipt can be booked the day before or after.
     const nearby = (day: string) => Math.abs(dateKeyDifference(day, receipt.paidOn)) <= 1;
     const daysFromPayment = (row: PendingCharge) => Math.abs(dateKeyDifference(row.transactionDate, receipt.paidOn));
-    matchingReceipts = sameAmount.filter(row => !links.has(row.id)).map(presentTransaction)
+    matchingReceipts = sameAmount.filter(row => !links.has(row.id)
+      && (proposal.charge?.type !== 'one_off' || !isSubscriptionCharge(row))).map(presentTransaction)
       .filter(row => nearby(row.transactionDate))
       .sort((first, second) => daysFromPayment(first) - daysFromPayment(second) || second.id - first.id);
     alreadyRecordedReceipts = sameAmount.filter(row => {
       const link = links.get(row.id);
-      return link && recordedPaymentActions.includes(link.action)
+      return link && linkedPaymentActions.includes(link.action)
         && (nearby(row.settledDate || row.transactionDate) || nearby(recordedReceipt(link.afterState)?.paidOn ?? ''));
     }).map(presentTransaction);
   }
@@ -391,6 +438,7 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
   }
   const requestHash = subscriptionRequestHash(body);
   return withClientBillingLock(organizationId, clientId, db => db.transaction(async tx => {
+    if (body.action === 'financial') await lockFinanceOrganization(tx, organizationId);
     const client = await selectClient(tx, organizationId, clientId, true);
     if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
     const [alreadyApplied] = await tx.select({ id: subscriptionEvents.id, hash: subscriptionEvents.requestHash }).from(subscriptionEvents)
@@ -426,7 +474,9 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
     }
 
     const now = new Date().toISOString();
-    const transactionId = existingReceipt?.id ?? await insertSubscriptionReceipt(tx, user, client, proposal, now);
+    const { charge, operation } = proposal;
+    const initialPayment = charge?.type === 'initial' && charge.status === 'paid';
+    const transactionId = existingReceipt?.id ?? await insertSubscriptionReceipt(tx, user, client, proposal, now, initialPayment);
     for (const [transaction, decision] of decisions) {
       if (decision === 'keep') continue;
       if (decision === 'cancel') {
@@ -443,21 +493,24 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
       }
     }
 
-    const lastPaidAt = proposal.receipt
+    const lastPaidAt = proposal.receipt && charge?.type !== 'one_off'
       ? (proposal.receipt.paidOn === today ? now : `${proposal.receipt.paidOn}T15:00:00.000Z`) : null;
     const { coverage, accessExtension, dateAdjustment } = proposal;
-    const reactivate = proposal.action === 'renew'
-      || !!(coverage && coverage.startsOn <= today && today < (accessExtension?.endsBefore ?? coverage.endsBefore));
+    const reactivate = !charge && client.blockStatus !== 'cancelled' && (proposal.action === 'renew'
+      || !!(coverage && coverage.startsOn <= today && today < (accessExtension?.endsBefore ?? coverage.endsBefore)));
     const clientChanges = {
       dueDate: proposal.nextDueDate,
       ...(lastPaidAt && (!client.lastPaidAt || lastPaidAt > client.lastPaidAt) ? { lastPaidAt } : {}),
-      ...(reactivate ? { blockStatus: 'active', blockedAt: null } : {}),
+      ...(operation ? { blockStatus: operation, blockedAt: operation === 'active' ? null : now }
+        : reactivate ? { blockStatus: 'active', blockedAt: null } : {}),
     };
     await tx.update(clients).set(clientChanges).where(subscriptionClientScope(organizationId, clientId));
     await tx.insert(clientSubscriptions).values({ clientId, organizationId, ...proposal.settings })
       .onDuplicateKeyUpdate({ set: proposal.settings });
+    const eventAction = !charge ? proposal.action : charge.type === 'one_off' ? 'one_off'
+      : charge.status !== 'paid' ? 'cycle_relief' : initialPayment ? 'initial_payment' : 'renew';
     const [event] = await tx.insert(subscriptionEvents).values({
-      organizationId, clientId, actorId: user.id, action: proposal.action, reason: proposal.reason,
+      organizationId, clientId, actorId: user.id, action: eventAction, reason: proposal.reason,
       startsOn: coverage?.startsOn, endsBefore: coverage?.endsBefore, coverageKind: coverage?.kind,
       financialTransactionId: transactionId, requestId, requestHash, createdAt: now,
       beforeState: JSON.stringify({
@@ -466,6 +519,7 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
       afterState: JSON.stringify({
         ...proposal.settings, ...clientChanges, lastPaidAt: clientChanges.lastPaidAt ?? client.lastPaidAt,
         receipt: proposal.receipt && { ...proposal.receipt, bookedOn: existingReceipt?.transactionDate ?? proposal.receipt.paidOn },
+        ...(charge ? { charge } : {}),
         linkedReceipt: Boolean(existingReceipt),
         ...(proposal.advancePrice ? { advancePrice: proposal.advancePrice } : {}),
         ...(dateAdjustment ? { dateAdjustment } : {}),
@@ -481,7 +535,7 @@ export async function commitSubscription(user: SessionUser, clientId: number, bo
         afterState: { coverage: accessExtension, advanceEventId: event.id },
       });
     }
-    await writeAudit(user, `subscription_${proposal.action}`, 'client', clientId,
+    await writeAudit(user, `subscription_${eventAction}`, 'client', clientId,
       `Vencimento ${client.dueDate} → ${proposal.nextDueDate}. ${proposal.reason}`, tx, { notify: !transactionId || Boolean(existingReceipt) });
     return { ok: true, eventId: event.id, repeated: false };
   }));

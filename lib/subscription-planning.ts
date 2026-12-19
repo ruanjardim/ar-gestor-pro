@@ -2,9 +2,9 @@ import { isDateKey } from './business-date.ts';
 import {
   advancePaymentDates, advancePaymentPrice, coverageBoundaries, creditEndBefore, creditLabels, creditLimits,
   cycleCharge, cycleMonths, legacyReliefActive, legacySubscription, MAX_ADVANCE_MONTHS,
-  paymentMethods, periodConflicts, renewalAfter,
+  paymentMethods, periodConflicts, regularChargeType, renewalAfter,
   type BillingClientState, type BillingCycle, type Coverage, type CreditKind, type PaymentMethod,
-  type RegularCycle, type SubscriptionSettings,
+  type RegularCycle, type SubscriptionChargeType, type SubscriptionSettings,
 } from './subscription-billing.ts';
 
 export class SubscriptionError extends Error {
@@ -16,7 +16,7 @@ export class SubscriptionError extends Error {
   }
 }
 
-export type BillingOperation = 'advance' | 'cycle' | 'due' | 'credit' | 'renew';
+export type BillingOperation = 'advance' | 'cycle' | 'due' | 'credit' | 'renew' | 'financial' | 'operation';
 export type BillingProposal = {
   action: BillingOperation;
   previousDueDate: string;
@@ -27,6 +27,8 @@ export type BillingProposal = {
   dateAdjustment?: { calculatedAccessUntil: string; calculatedDueDate: string; accessUntil: string; nextDueDate: string };
   advancePrice?: NonNullable<ReturnType<typeof advancePaymentPrice>>;
   receipt: { amount: number; paidOn: string; method: PaymentMethod | 'unspecified'; months: number } | null;
+  charge?: { type: SubscriptionChargeType; status: 'paid' | 'courtesy' | 'exempt'; dueDate: string; previousChargeId?: number };
+  operation?: 'active' | 'temporary_blocked' | 'cancelled';
   reason: string;
 };
 
@@ -113,7 +115,7 @@ export function planClientRegistration(client: BillingClientState, today: string
 }
 
 export function planBillingOperation(client: BillingClientState, settings: SubscriptionSettings, periods: readonly Coverage[],
-  today: string, body: Record<string, unknown>): BillingProposal {
+  today: string, body: Record<string, unknown>, firstCycle = false): BillingProposal {
   const action = input(body.action);
   const reason = input(body.reason);
   if (reason.length > 1000) throw new SubscriptionError('O motivo ou observação deve ter até 1.000 caracteres.');
@@ -124,7 +126,57 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
   };
   const { protectedThrough, appendAt } = coverageBoundaries(client, periods, today);
 
-  if (action === 'advance') {
+  if (action === 'operation') {
+    const status = body.blockStatus;
+    if (status !== 'active' && status !== 'temporary_blocked' && status !== 'cancelled') {
+      throw new SubscriptionError('Selecione a situação da assinatura.');
+    }
+    if (!reason) throw new SubscriptionError('Informe o motivo da alteração.');
+    if (status === client.blockStatus) throw new SubscriptionError('A assinatura já está nessa situação.', 409);
+    if (status === 'temporary_blocked' && (legacyReliefActive(client, today)
+      || periods.some(period => period.startsOn <= today && today < period.endsBefore))) {
+      throw new SubscriptionError('O acesso possui cobertura vigente e está protegido contra bloqueio.', 409);
+    }
+    result.operation = status;
+    return result;
+  }
+  if (client.blockStatus === 'cancelled' && action !== 'due' && action !== 'cycle') {
+    throw new SubscriptionError('Reative a assinatura antes de registrar uma cobrança.', 409);
+  }
+  if (action === 'financial') {
+    const type = body.chargeType;
+    const status = body.financialStatus;
+    const contractedType = firstCycle ? 'initial' : regularChargeType(settings.nextRegularCycle);
+    if (type !== contractedType && type !== 'one_off') {
+      throw new SubscriptionError('Selecione o tipo correspondente ao ciclo contratado.');
+    }
+    if (status !== 'paid' && status !== 'courtesy' && status !== 'exempt') {
+      throw new SubscriptionError('Selecione uma situação financeira para registrar.');
+    }
+    if (input(body.expectedDueDate) !== client.dueDate) {
+      throw new SubscriptionError('O vencimento mudou. Abra novamente a assinatura.', 409);
+    }
+    if (type !== 'one_off' && legacyReliefActive(client, today)) {
+      throw new SubscriptionError('A cobrança está suspensa por um benefício vigente.', 409);
+    }
+    const dueDate = type === 'one_off' ? date(body.chargeDueDate, 'o pagamento avulso') : client.dueDate;
+    result.charge = { type: type === 'one_off' ? type : contractedType, status, dueDate };
+    if (type !== 'one_off') {
+      result.nextDueDate = renewalAfter(dueDate, settings).nextDueDate;
+      result.coverage = { startsOn: dueDate, endsBefore: result.nextDueDate, kind: status };
+    }
+    if (status === 'paid') {
+      const paidOn = date(body.paidOn, 'a data do pagamento');
+      if (paidOn > today) throw new SubscriptionError('A data do pagamento não pode estar no futuro.');
+      const method = input(body.method);
+      if (!Object.hasOwn(paymentMethods, method)) throw new SubscriptionError('Selecione a forma de pagamento.');
+      const amount = type === 'one_off' ? advancePaymentPrice(0, 1, body.amount)?.receivedCents : Math.round(cycleCharge(client.amount, settings) * 100);
+      if (!amount || !Number.isSafeInteger(amount) || amount < 0) throw new SubscriptionError('Informe um valor recebido positivo, com até duas casas decimais.');
+      result.receipt = { amount: amount / 100, paidOn, method: method as PaymentMethod, months: type === 'one_off' ? 0 : cycleMonths[settings.nextRegularCycle] };
+      result.reason ||= 'Confirmação do pagamento';
+    } else if (!reason) throw new SubscriptionError('Informe o motivo da cortesia ou isenção.');
+    if (type === 'one_off') return result;
+  } else if (action === 'advance') {
     const paidOn = date(body.paidOn, 'a data do pagamento');
     if (paidOn > today) throw new SubscriptionError('A data do pagamento não pode estar no futuro.');
     const months = integer(body.months, MAX_ADVANCE_MONTHS, 'a quantidade de meses');
@@ -212,10 +264,10 @@ export function planBillingOperation(client: BillingClientState, settings: Subsc
   }
   if (result.nextDueDate !== client.dueDate || result.coverage || result.settings.cycle === 'custom') {
     const boundary = coverageEnd && coverageEnd > protectedThrough ? coverageEnd : protectedThrough;
-    if (result.nextDueDate < boundary && (action !== 'renew' || periods.some(period => period.endsBefore > result.nextDueDate))) {
+    if (result.nextDueDate < boundary && ((action !== 'renew' && action !== 'financial') || periods.some(period => period.endsBefore > result.nextDueDate))) {
       throw new SubscriptionError(`O vencimento precisa ser em ${boundary} ou depois para respeitar a cobertura vigente.`, 409);
     }
   }
-  if (result.nextDueDate !== client.dueDate && action !== 'renew') result.settings.anchorDay = Number(result.nextDueDate.slice(8, 10));
+  if (result.nextDueDate !== client.dueDate && action !== 'renew' && action !== 'financial') result.settings.anchorDay = Number(result.nextDueDate.slice(8, 10));
   return result;
 }

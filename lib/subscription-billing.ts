@@ -34,6 +34,23 @@ export const paymentMethods = { pix: 'PIX', cash: 'Dinheiro', card: 'Cartão', t
 export type PaymentMethod = keyof typeof paymentMethods;
 export const MAX_ADVANCE_MONTHS = 12;
 
+export const subscriptionChargeLabels = {
+  initial: 'Pagamento inicial', monthly: 'Mensalidade', annual: 'Anuidade', one_off: 'Pagamento avulso', contracted: 'Ciclo contratado',
+} as const;
+export const subscriptionFinancialLabels = {
+  pending: 'Aguardando pagamento', paid: 'Pago', overdue: 'Vencido', courtesy: 'Cortesia', exempt: 'Isento',
+} as const;
+export type SubscriptionChargeType = keyof typeof subscriptionChargeLabels;
+export type SubscriptionFinancialStatus = keyof typeof subscriptionFinancialLabels;
+
+export function regularChargeType(cycle: RegularCycle): SubscriptionChargeType {
+  return cycle === 'monthly' ? 'monthly' : cycle === 'annual' ? 'annual' : 'contracted';
+}
+
+export function unpaidCycleStatus(dueDate: string, today: string): 'overdue' | 'pending' {
+  return dueDate < today ? 'overdue' : 'pending';
+}
+
 export type BillingClientState = {
   dueDate: string;
   amount: number;
@@ -55,7 +72,7 @@ export type SubscriptionSettings = {
 export type Coverage = {
   startsOn: string;
   endsBefore: string;
-  kind: 'paid' | CreditKind;
+  kind: 'paid' | 'exempt' | CreditKind;
   advance?: boolean;
 };
 
@@ -182,7 +199,7 @@ export function periodConflicts(periods: readonly Coverage[], startsOn: string, 
 }
 
 export function chargeAllowed(client: BillingClientState, periods: readonly Coverage[], today: string) {
-  return isDateKey(client.dueDate) && !legacyReliefActive(client, today)
+  return client.blockStatus !== 'cancelled' && isDateKey(client.dueDate) && !legacyReliefActive(client, today)
     && !(client.dueDate < today && currentCoverage(periods, today))
     && !periods.some(period => period.startsOn <= client.dueDate && client.dueDate < period.endsBefore);
 }

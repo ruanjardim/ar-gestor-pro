@@ -221,10 +221,11 @@ export function collectionPayments(db: CollectionDb, organizationId: number, sin
 }
 
 export function realizedRenewal(event: typeof subscriptionEvents.$inferSelect | null) {
-  if (!event || !['renew', 'advance'].includes(event.action) || event.coverageKind !== 'paid') return null;
+  if (!event || !['renew', 'advance', 'initial_payment'].includes(event.action) || event.coverageKind !== 'paid') return null;
   const before = JSON.parse(event.beforeState) as { dueDate?: string };
   const after = JSON.parse(event.afterState) as { dueDate?: string };
-  return after.dueDate && after.dueDate !== before.dueDate && isDateKey(after.dueDate) ? after.dueDate : null;
+  return after.dueDate && (event.action !== 'initial_payment' || before.dueDate)
+    && after.dueDate !== before.dueDate && isDateKey(after.dueDate) ? after.dueDate : null;
 }
 
 const historyProjection = {

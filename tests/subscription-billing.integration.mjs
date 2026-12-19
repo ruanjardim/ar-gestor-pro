@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createCipheriv, createHash, createHmac, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, readdir, rmdir, unlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -98,7 +98,7 @@ async function configureMock(conn) {
 
 void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartável', {
   skip: !testDbUrl && 'Defina AR_GESTOR_SUBSCRIPTION_TEST_DB_URL com uma instância descartável de teste.',
-  timeout: 155_000,
+  timeout: 220_000,
 }, async (t) => {
   const url = new URL(testDbUrl);
   assert.equal(url.protocol, 'mysql:');
@@ -842,6 +842,220 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       assert.equal((await read()).filter(item => item.payload.to.endsWith('0903')).length, 2);
     });
 
+    await t.test('gerenciar assinatura separa cobrança, ciclo, operação e estorno', async () => {
+      const upcoming = addDaysToDateKey(today, 1);
+      const overdue = addDaysToDateKey(today, -1);
+      const rangePath = '/api/finance?scope=year&period=' + today.slice(0, 4);
+      const balance = async () => (await withOwner(rangePath)).body.summary.currentBalance;
+      const collectionEligible = async (clientId) => {
+        const result = await withOwner('/api/whatsapp/collections');
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        return [...result.body.near, ...result.body.overdue].some(row => row.clientId === clientId);
+      };
+      const register = async (name, dueDate, cycle = 'monthly', payment = null, whatsapp = '') => {
+        const result = await withOwner('/api/data', {
+          action: 'createClient', name, dueDate, amount: '30', whatsapp,
+          registration: { requestId: randomUUID(), subscription: { cycle }, payment },
+        });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        return result.body.id;
+      };
+      const initial = await register('QA Assinatura Anual', upcoming, 'annual', null, '21955508601');
+      const oldStart = addDaysToDateKey(today, -15);
+      const legacyDate = addMonthsToDateKey(oldStart, 1);
+      const adjustment = { mode: 'first', startsOn: oldStart, paidOn: oldStart, amount: '30', method: 'cash' };
+      const regular = await register('QA Mensalidade recorrente', legacyDate, 'monthly', adjustment);
+      const courtesy = await register('QA Ciclo cortesia', today);
+      const exempt = await register('QA Ciclo isento', today);
+      const past = await register('QA Ciclo vencido', overdue);
+      const reconciled = await register('QA Pix conciliado', today);
+      const initialDetails = await readClient(initial);
+      assert.deepEqual(initialDetails.openCharge, { type: 'initial', status: 'pending', dueDate: upcoming });
+      assert.equal(initialDetails.blockStatus, 'active');
+      assert.equal((await readClient(past)).openCharge.status, 'overdue');
+      assert.equal((await readClient(regular)).openCharge.type, 'monthly');
+      assert.equal(await collectionEligible(initial), true);
+      const baseline = await balance();
+      const prior = (await readClient(regular)).receipts.find(row => row.status === 'realized');
+
+      const fields = (clientId, dueDate, chargeType, financialStatus, extra = {}) => ({
+        clientId, expectedDueDate: dueDate, chargeType, financialStatus, action: 'financial',
+        reason: 'Validação do ciclo financeiro', ...(financialStatus === 'paid' ? { paidOn: today, method: 'cash' } : {}), ...extra,
+      });
+      const undoFields = (clientId, eventId) => ({ clientId, eventId, action: 'reverse' });
+      const reverseReason = 'Confirmação registrada por engano';
+      const screenshots = [];
+      const evidenceDir = process.env.AR_GESTOR_SUBSCRIPTION_EVIDENCE_DIR;
+      if (evidenceDir) await mkdir(evidenceDir, { recursive: true });
+      const { AR_GESTOR_PUSH_BROWSER_MODULES: modules, AR_GESTOR_PUSH_CHROME: executablePath } = process.env;
+      const remember = async (page, name) => {
+        if (!evidenceDir) return;
+        await page.screenshot({ path: join(evidenceDir, name) });
+        screenshots.push(name);
+      };
+      const checkBrowser = Boolean(modules && executablePath);
+      if (evidenceDir) assert.ok(checkBrowser, 'A geração de evidências exige Chromium e Playwright.');
+      if (checkBrowser) {
+        const { chromium } = createRequire(import.meta.url)(join(modules, 'playwright-core'));
+        const { proxy, origin: browserOrigin } = await serveBrowserOverHttps(origin);
+        let browser;
+        try {
+          browser = await chromium.launch({ executablePath, headless: true });
+          for (const [width, scheme] of [[1440, 'light'], [375, 'dark'], [1440, 'dark'], [375, 'light']]) {
+            const context = await browser.newContext({ viewport: { width, height: 920 }, colorScheme: scheme, ignoreHTTPSErrors: true });
+            try {
+              await context.addCookies([{ name: 'ar_session', value: owner.slice('ar_session='.length), url: browserOrigin, httpOnly: true, secure: true }]);
+              const page = await context.newPage();
+              const screen = async (clientId) => {
+                await page.goto(browserOrigin + '/dashboard?cliente=' + clientId);
+                const dialog = page.getByRole('dialog', { name: 'Gerenciar assinatura' });
+                await dialog.getByLabel('Situação financeira').waitFor();
+                assert.ok(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+                assert.equal(await page.locator('html').evaluate(node => node.classList.contains('dark')), scheme === 'dark');
+                return dialog;
+              };
+              const state = (dialog, label) => dialog.getByLabel(label, { exact: true }).evaluate(node => node.selectedOptions[0].textContent.trim());
+              const change = async (financialStatus, reason = '') => {
+                const dialog = page.getByRole('dialog', { name: 'Gerenciar assinatura' });
+                await dialog.getByLabel('Situação financeira', { exact: true }).selectOption(financialStatus);
+                const form = page.getByRole('dialog', { name: 'Registrar situação financeira' });
+                if (financialStatus === 'paid') await form.getByLabel('Forma de pagamento').selectOption('cash');
+                else await form.getByLabel('Motivo da concessão').fill(reason);
+                await form.getByRole('button', { name: 'Ver prévia' }).click();
+                await form.getByRole('button', { name: financialStatus === 'paid' ? 'Confirmar e registrar pagamento' : 'Confirmar alteração' }).click();
+                await dialog.getByLabel('Situação financeira').waitFor();
+                return dialog;
+              };
+              const undo = async () => {
+                const dialog = page.getByRole('dialog', { name: 'Gerenciar assinatura' });
+                await dialog.getByRole('button', { name: 'Reverter pagamento' }).click();
+                const confirmation = page.getByRole('dialog', { name: 'Reverter pagamento' });
+                await confirmation.getByLabel('Motivo do estorno').fill(reverseReason);
+                await remember(page, `reversao-confirmacao-${width}-${scheme}.png`);
+                await confirmation.getByRole('button', { name: 'Confirmar estorno' }).click();
+                await dialog.getByLabel('Situação financeira').waitFor();
+                return dialog;
+              };
+              const dialog = await screen(initial);
+              assert.equal(await state(dialog, 'Tipo de cobrança'), 'Pagamento inicial');
+              assert.equal(await state(dialog, 'Situação financeira'), 'Aguardando pagamento');
+              assert.equal(await state(dialog, 'Situação da assinatura'), 'Ativa');
+              await remember(page, `inicial-${width}-${scheme}.png`);
+              if (width === 1440 && scheme === 'light') {
+                assert.equal(await state(await change('paid'), 'Situação financeira'), 'Pago');
+                const charged = await readClient(initial);
+                assert.equal(charged.nextRegularCycle, 'annual');
+                assert.equal(charged.openCharge.type, 'annual');
+                assert.equal(await balance(), baseline + 360);
+                assert.equal(await state(await undo(), 'Situação financeira'), 'Aguardando pagamento');
+                assert.equal(await balance(), baseline);
+                assert.equal(await collectionEligible(initial), true);
+              }
+              if (width === 375 && scheme === 'dark') {
+                assert.equal(await state(await screen(regular), 'Tipo de cobrança'), 'Mensalidade');
+                assert.equal(await state(await change('paid'), 'Situação financeira'), 'Pago');
+                assert.equal(await state(await undo(), 'Situação financeira'), 'Aguardando pagamento');
+                await screen(courtesy);
+                assert.equal(await state(await change('courtesy', 'Cortesia integral do ciclo'), 'Situação financeira'), 'Cortesia');
+                await remember(page, 'cortesia-mobile-escuro.png');
+                await screen(exempt);
+                assert.equal(await state(await change('exempt', 'Isenção integral do ciclo'), 'Situação financeira'), 'Isento');
+                assert.equal(await state(await screen(past), 'Situação financeira'), 'Vencido');
+              }
+            } finally {
+              await context.close();
+            }
+          }
+        } finally {
+          await browser?.close();
+          proxy.closeAllConnections();
+          await new Promise(resolve => proxy.close(resolve));
+        }
+      } else {
+        const paidInitial = await commit(fields(initial, upcoming, 'initial', 'paid'));
+        await commit(undoFields(initial, paidInitial.eventId), { eventId: paidInitial.eventId, reason: reverseReason });
+        const paidRegular = await commit(fields(regular, legacyDate, 'monthly', 'paid', { paidOn: addDaysToDateKey(today, -2) }));
+        await commit(undoFields(regular, paidRegular.eventId), { eventId: paidRegular.eventId, reason: reverseReason });
+        await commit(fields(courtesy, today, 'initial', 'courtesy'));
+        await commit(fields(exempt, today, 'initial', 'exempt'));
+      }
+      const restored = await readClient(initial);
+      assert.equal(restored.dueDate, upcoming);
+      assert.equal(restored.nextRegularCycle, 'annual');
+      assert.equal(restored.receipts.filter(row => row.status === 'reversed').length, 1);
+      assert.equal(restored.receipts.filter(row => row.status === 'reversal').length, 1);
+      const audit = restored.events.find(event => event.action === 'reverse_payment');
+      assert.equal(audit.reason, reverseReason);
+      assert.equal(audit.actorName, 'Operador 11');
+      assert.ok(Number.isFinite(Date.parse(audit.createdAt)));
+      const older = await readClient(regular);
+      assert.equal(older.dueDate, legacyDate);
+      assert.equal(older.receipts.find(row => row.id === prior.id).status, 'realized');
+      assert.equal(older.receipts.filter(row => row.status === 'reversal').length, 1);
+      const finance = (await withOwner(rangePath)).body;
+      assert.equal(finance.summary.currentBalance, baseline);
+      for (const [clientId, kind] of [[courtesy, 'courtesy'], [exempt, 'exempt']]) {
+        assert.equal((await readClient(clientId)).kind, kind);
+        assert.equal((await readClient(clientId)).receipts.length, 0);
+        assert.ok(!finance.accounts.receivable.some(row => row.clientId === clientId && row.dueDate === today));
+      }
+      const lateFields = fields(past, overdue, 'initial', 'paid');
+      const latePlan = await preview(lateFields);
+      const lateBody = confirmation(lateFields, latePlan);
+      const replay = await Promise.all([withOwner(route, lateBody), withOwner(route, lateBody)]);
+      assert.deepEqual(replay.map(row => row.status), [200, 200]);
+      assert.equal(replay.filter(row => row.body.repeated === false).length, 1);
+      const stale = await withOwner(route, { ...lateBody, requestId: randomUUID() });
+      assert.ok([400, 409].includes(stale.status), JSON.stringify(stale.body));
+      const eventId = replay.find(row => row.status === 200).body.eventId;
+      const reverse = undoFields(past, eventId);
+      const reversePlan = await preview(reverse);
+      assert.equal(reversePlan.restoredFinancialStatus, 'overdue');
+      const reversal = confirmation(reverse, reversePlan, { reason: reverseReason });
+      assert.equal((await request(route, { body: reversal, cookie: other })).status, 404);
+      assert.equal((await request(route, { body: reversal, cookie: member })).status, 403);
+      const repeated = await Promise.all([withOwner(route, reversal), withOwner(route, reversal)]);
+      assert.equal(repeated.filter(row => row.body.repeated === false).length, 1);
+      assert.equal((await withOwner(route, { ...reversal, requestId: randomUUID() })).status, 409);
+      assert.equal((await readClient(past)).openCharge.status, 'overdue');
+      assert.equal((await readClient(past)).receipts.filter(row => row.status === 'reversal').length, 1);
+
+      const oneOff = await commit(fields(initial, upcoming, 'one_off', 'paid', { chargeDueDate: today, amount: '14.50' }));
+      assert.equal((await readClient(initial)).dueDate, upcoming);
+      const oneOffUndo = undoFields(initial, oneOff.eventId);
+      const oneOffPlan = await preview(oneOffUndo);
+      assert.equal(oneOffPlan.restoredFinancialStatus, 'pending');
+      assert.equal((await withOwner(route, confirmation(oneOffUndo, oneOffPlan, { reason: reverseReason }))).status, 200);
+      assert.equal(await balance(), baseline);
+      const pix = await commit(fields(reconciled, today, 'initial', 'paid', { method: 'pix' }));
+      const pixReceipt = (await readClient(reconciled)).receipts.find(row => row.status === 'realized');
+      await conn.execute('INSERT INTO finance_entry_details (transaction_id,organization_id,reconciled_on) VALUES (?,11,?)', [pixReceipt.id, today]);
+      const blocked = await withOwner(route, { ...undoFields(reconciled, pix.eventId), stage: 'preview' });
+      assert.equal(blocked.status, 409);
+      assert.match(blocked.body.error, /Recebimento conciliado/);
+
+      const oldInitial = (await readClient(regular)).events.find(event => event.action === 'initial_payment');
+      const oldUndo = undoFields(regular, oldInitial.id);
+      const oldPlan = await preview(oldUndo);
+      assert.equal(oldPlan.restoredDueDate, oldStart);
+      assert.equal((await withOwner(route, confirmation(oldUndo, oldPlan, { reason: reverseReason }))).status, 200);
+      assert.equal((await readClient(regular)).openCharge.type, 'initial');
+      for (const blockStatus of ['temporary_blocked', 'cancelled', 'active']) {
+        await commit({ clientId: initial, action: 'operation', blockStatus, reason: 'Validação operacional' });
+        const state = await readClient(initial);
+        assert.equal(state.blockStatus, blockStatus);
+        assert.equal(state.openCharge.status, 'pending');
+        assert.equal(await collectionEligible(initial), blockStatus !== 'cancelled');
+      }
+      assert.equal((await request(`${route}?clientId=${initial}`, { cookie: other })).status, 404);
+      if (evidenceDir) await writeFile(join(evidenceDir, 'validacao.json'), JSON.stringify({
+        authenticatedBrowser: checkBrowser, syntheticCompanies: 2, authorizedAndUnauthorizedProfiles: 3,
+        requirementsVerified: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        paymentAndReversalReplay: true, reconciledPixProtected: true, legacyInitialReversal: true,
+        oneOffDoesNotRenew: true, cashRestored: true, collectionEligibleAfterReversal: true, screenshots: [...new Set(screenshots)],
+      }, null, 2) + '\n');
+    });
+
     await t.test('estorno de recebimento recompõe o débito, o vencimento, o bloqueio e o caixa', async () => {
       const dueDate = addDaysToDateKey(today, -10);
       const registered = await withOwner('/api/data', {
@@ -892,10 +1106,10 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
               await page.goto(browserOrigin + '/dashboard?cliente=' + clientId);
               const management = page.getByRole('dialog', { name: 'Gerenciar assinatura' });
               const previewResponse = page.waitForResponse(response => response.url().endsWith(route) && response.request().method() === 'POST');
-              await management.getByRole('button', { name: 'Corrigir pagamento' }).click();
+              await management.getByRole('button', { name: 'Reverter pagamento' }).click();
               const response = await previewResponse;
               assert.equal(response.status(), 200, await response.text());
-              const dialog = page.getByRole('dialog', { name: 'Corrigir pagamento' });
+              const dialog = page.getByRole('dialog', { name: 'Reverter pagamento' });
               await dialog.getByText('Bloqueio definitivo', { exact: true }).waitFor({ timeout: 4000 });
               await dialog.getByLabel('Motivo do estorno').fill('Recebimento lançado por engano.');
               assert.ok(await dialog.getByRole('button', { name: 'Confirmar estorno' }).isEnabled());

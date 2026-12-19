@@ -200,7 +200,7 @@ select { width:100%; min-height:var(--control-height); padding:0 12px; border:1p
 .status-proximo,.status-next { border-color:var(--upcoming-border); background:var(--upcoming-surface); color:var(--upcoming); }
 .status-em.dia,.status-em-dia,.status-paid,.status-covered,.status-current { border-color:var(--success-border); background:var(--success-surface); color:var(--success); }
 .status-courtesy { border-color:var(--benefit-border); background:var(--benefit-surface); color:var(--benefit); }
-.status-exempt { border-color:var(--exempt-border); background:var(--exempt-surface); color:var(--exempt); }
+.status-exempt,.status-cancelled { border-color:var(--exempt-border); background:var(--exempt-surface); color:var(--exempt); }
 .status-temporary-blocked { border-color:var(--suspended-border); background:var(--suspended-surface); color:var(--suspended); }
 .block-options { display:grid; gap:11px; }
 .block-options>button { min-height:42px; justify-content:flex-start; }
@@ -390,6 +390,15 @@ select { width:100%; min-height:var(--control-height); padding:0 12px; border:1p
 .finance-transaction-status.cancelled { color:var(--muted-foreground); background:var(--muted); }
 
 .subscription-dialog { width:min(720px, calc(100vw - 32px)); max-width:min(720px, calc(100vw - 32px)); max-height:calc(100dvh - 32px); overflow-y:auto; }
+.subscription-selectors { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px 12px; }
+.subscription-selectors .field-label { min-width:0; }
+.subscription-selectors .field-label select { width:100%; min-height:40px; text-overflow:ellipsis; }
+.subscription-selectors .subscription-financial-select.status-today { border-color:var(--warning-border); background-color:var(--warning-surface); color:var(--warning); }
+.subscription-selectors .subscription-financial-select.status-vencido { border-color:var(--danger-border); background-color:var(--danger-surface); color:var(--destructive); }
+.subscription-selectors .subscription-financial-select.status-paid { border-color:var(--success-border); background-color:var(--success-surface); color:var(--success); }
+.subscription-selectors .subscription-financial-select.status-courtesy { border-color:var(--benefit-border); background-color:var(--benefit-surface); color:var(--benefit); }
+.subscription-selectors .subscription-financial-select.status-exempt { border-color:var(--exempt-border); background-color:var(--exempt-surface); color:var(--exempt); }
+@media(max-width:440px) { .subscription-selectors { grid-template-columns:minmax(0,1fr); } }
 .subscription-summary { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
 .subscription-summary > div { border:1px solid var(--border); background:var(--muted); border-radius:var(--radius); padding:10px 12px; min-width:0; }
 .subscription-summary dt { color:var(--muted-foreground); font-size:.78rem; }

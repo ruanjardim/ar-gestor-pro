@@ -1,5 +1,16 @@
 # Histórico de atualizações
 
+## [0.11.0] - 2026-12-19
+
+### Adicionado
+
+- Gerenciar assinatura distingue o ciclo de cobrança, a situação financeira e o estado operacional. Pagamento inicial, mensalidade, anuidade e pagamento avulso usam o histórico financeiro da assinatura.
+- Cortesia e isenção podem ser registradas no ciclo sem lançar receita.
+
+### Corrigido
+
+- A reversão auditada aceita o primeiro pagamento e recompõe o vencimento, as cobranças planejadas e o caixa quando aplicável. Recebimentos conciliados seguem o procedimento do Financeiro.
+
 ## [0.10.0] - 2026-12-19
 
 ### Alterado

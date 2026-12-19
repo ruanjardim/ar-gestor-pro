@@ -12,15 +12,18 @@ import { ledgerCents } from '@/lib/enterprise-finance';
 import { lockFinanceOrganization, reverseSubscriptionReceipt } from '@/lib/finance-actions';
 import type { FinanceTx } from '@/lib/finance-ledger';
 import { activeChargeCancellations, activeSubscriptionEvent } from '@/lib/subscription-events';
-import { coverageSummary, cycleMonths, type BillingCycle, type RegularCycle, type SubscriptionSettings } from '@/lib/subscription-billing';
+import { coverageSummary, cycleMonths, regularChargeType, unpaidCycleStatus, type BillingCycle, type RegularCycle, type SubscriptionSettings } from '@/lib/subscription-billing';
 import { SubscriptionError } from '@/lib/subscription-planning';
 import {
   loadClientBilling, selectClient, subscriptionClientScope, subscriptionRequestHash, validSubscriptionId,
 } from '@/lib/subscription-service';
 
 const correctionAction = 'reverse_payment';
-const stateActions = ['create', 'initial_payment', 'renew', 'advance', 'cycle', 'due', 'credit', 'relief'];
-const blockStatuses: readonly ClientBlockStatus[] = ['active', 'temporary_blocked', 'permanently_blocked'];
+const stateActions = ['create', 'initial_payment', 'renew', 'advance', 'cycle', 'due', 'credit', 'relief', 'cycle_relief'];
+const paymentSources: Record<string, string> = {
+  renew: 'client_payment', advance: 'subscription_advance', initial_payment: 'client_initial_payment', one_off: 'subscription_one_off',
+};
+const blockStatuses: readonly ClientBlockStatus[] = ['active', 'temporary_blocked', 'permanently_blocked', 'cancelled'];
 const conflict = () => new SubscriptionError('A assinatura ou a cobrança foi alterada depois do recebimento. Consulte o histórico antes de estornar.', 409);
 
 function parseState(json: string): Record<string, unknown> {
@@ -68,31 +71,38 @@ function correctedCharges(state: Record<string, unknown>) {
   });
 }
 
-async function prepareReversal(tx: FinanceTx, organizationId: number, clientId: number, lock = false) {
+async function prepareReversal(tx: FinanceTx, organizationId: number, clientId: number, eventId?: number, lock = false) {
   const client = await selectClient(tx, organizationId, clientId, lock);
   if (!client) throw new SubscriptionError('Cliente não encontrado.', 404);
   const scope = and(eq(subscriptionEvents.organizationId, organizationId), eq(subscriptionEvents.clientId, clientId));
   const [latest, previous] = await tx.select().from(subscriptionEvents).where(and(
     scope, inArray(subscriptionEvents.action, stateActions), activeSubscriptionEvent(tx),
   )).orderBy(desc(subscriptionEvents.id)).limit(2);
-  const extra = latest?.action === 'credit' && latest.coverageKind === 'extension' && previous
-    && parseState(latest.afterState).advanceEventId === previous.id ? latest : null;
-  const event = extra ? previous : latest;
-  if (!event || (event.action !== 'renew' && event.action !== 'advance') || event.coverageKind !== 'paid' || !event.financialTransactionId) {
+  const creditState = latest?.action === 'credit' && latest.coverageKind === 'extension' ? parseState(latest.afterState) : null;
+  const extra = creditState && previous && (creditState.advanceEventId === previous.id
+    || (previous.action === 'initial_payment' && creditState.registrationEventId === previous.id)) ? latest : null;
+  const [oneOff] = eventId ? await tx.select().from(subscriptionEvents).where(and(
+    scope, eq(subscriptionEvents.id, eventId), eq(subscriptionEvents.action, 'one_off'), activeSubscriptionEvent(tx),
+  )).limit(1) : [];
+  const event = oneOff ?? (extra ? previous : latest);
+  if (!event || (eventId && event.id !== eventId) || !Object.hasOwn(paymentSources, event.action)
+    || (!oneOff && event.coverageKind !== 'paid') || !event.financialTransactionId) {
     throw new SubscriptionError('Para estornar nesta tela, o recebimento precisa ser a operação mais recente da assinatura.', 409);
   }
-  const before = originalState(parseState(event.beforeState));
   const after = parseState(event.afterState);
+  const snapshot = parseState(event.beforeState);
+  const registeredInitial = event.action === 'initial_payment' && Object.keys(snapshot).length === 0;
+  const before = originalState(registeredInitial
+    ? { ...after, dueDate: event.startsOn, blockStatus: 'active', blockedAt: null, lastPaidAt: null }
+    : snapshot);
   if (after.linkedReceipt === true) {
-    throw new SubscriptionError('Esse lançamento já existia no Financeiro antes de ser vinculado. Confira a movimentação de origem no histórico.', 409);
+    throw new SubscriptionError('O recebimento foi vinculado a um lançamento existente. Confira a conciliação e o procedimento de devolução na movimentação de origem do Financeiro.', 409);
   }
   const today = saoPauloDateKey();
-  const { settings, periods } = await loadClientBilling(tx, organizationId, clientId, today, [event.id, ...(extra ? [extra.id] : [])]);
-  if (!settings || client.dueDate !== after.dueDate || client.lastPaidAt !== after.lastPaidAt
-    || client.blockStatus !== (after.blockStatus ?? before.blockStatus)
-    || ('blockedAt' in after && client.blockedAt !== after.blockedAt)
+  const { settings, periods } = await loadClientBilling(tx, organizationId, clientId, today, [event.id, ...(!oneOff && extra ? [extra.id] : [])]);
+  if (!settings || (!oneOff && (client.dueDate !== after.dueDate || (!registeredInitial && client.lastPaidAt !== after.lastPaidAt)
     || settings.planName !== after.planName || settings.cycle !== after.cycle || settings.nextRegularCycle !== after.nextRegularCycle
-    || settings.anchorDay !== after.anchorDay) throw conflict();
+    || settings.anchorDay !== after.anchorDay))) throw conflict();
 
   const [receipt] = await tx.select({
     id: financialTransactions.id, amount: financialTransactions.amount, date: financialTransactions.transactionDate,
@@ -102,12 +112,12 @@ async function prepareReversal(tx: FinanceTx, organizationId: number, clientId: 
   )).where(and(
     eq(financialTransactions.id, event.financialTransactionId), eq(financialTransactions.organizationId, organizationId),
     eq(financialTransactions.clientId, clientId), eq(financialTransactions.type, 'income'), eq(financialTransactions.status, 'realized'),
-    eq(financialTransactions.source, event.action === 'renew' ? 'client_payment' : 'subscription_advance'),
+    eq(financialTransactions.source, paymentSources[event.action]),
   )).limit(1);
   if (!receipt || !Number.isFinite(receipt.amount) || receipt.amount <= 0) throw conflict();
-  if (receipt.reconciledOn) throw new SubscriptionError('Reabra a conciliação do recebimento no Financeiro antes de estorná-lo.', 409);
+  if (receipt.reconciledOn) throw new SubscriptionError('Recebimento conciliado. Trate a conciliação e, se aplicável, a devolução bancária no Financeiro antes do estorno.', 409);
 
-  const affected = correctedCharges(after);
+  const affected = registeredInitial ? [] : correctedCharges(after);
   const charges = affected.length ? await tx.select({
     id: financialTransactions.id, amount: financialTransactions.amount, date: financialTransactions.transactionDate, status: financialTransactions.status,
   }).from(financialTransactions).where(and(
@@ -122,21 +132,33 @@ async function prepareReversal(tx: FinanceTx, organizationId: number, clientId: 
       || (charge.decision === 'cancel' && !cancellations.some(row => row.transactionId === charge.id));
   })) throw conflict();
 
-  const next = { ...client, ...before };
+  const restoreBlock = !oneOff && !registeredInitial && ('blockStatus' in after)
+    && client.blockStatus === after.blockStatus && (!('blockedAt' in after) || client.blockedAt === after.blockedAt);
+  const next = oneOff ? client : { ...client, dueDate: before.dueDate, lastPaidAt: before.lastPaidAt,
+    blockStatus: restoreBlock ? before.blockStatus : client.blockStatus };
   const status = clientDisplayStatus({ ...next, coverage: coverageSummary(next, periods, today) });
+  const restoredStatus = next.blockStatus === 'cancelled' ? 'Cancelada'
+    : next.blockStatus === 'permanently_blocked' || status.isAutomaticBlock ? 'Bloqueio definitivo'
+      : next.blockStatus === 'temporary_blocked' ? 'Suspensa' : 'Ativa';
+  const chargeDate = oneOff && after.charge && typeof after.charge === 'object'
+    && 'dueDate' in after.charge && isDay(after.charge.dueDate) ? after.charge.dueDate : event.startsOn ?? next.dueDate;
   const preview = {
     eventId: event.id, amount: receipt.amount, paidOn: receipt.settledDate ?? receipt.date,
-    currentDueDate: client.dueDate, restoredDueDate: before.dueDate, restoredStatus: status.label,
+    chargeType: oneOff ? 'one_off' as const : event.action === 'initial_payment' ? 'initial' as const : regularChargeType(before.nextRegularCycle),
+    chargeDate,
+    currentDueDate: client.dueDate, restoredDueDate: next.dueDate, restoredStatus,
+    restoredFinancialStatus: unpaidCycleStatus(oneOff ? chargeDate : next.dueDate, today),
+    oneOff: Boolean(oneOff),
     affectedCharges: affected.length,
     token: subscriptionRequestHash({ eventId: event.id, clientId, organizationId, client, receipt, settings, affected, cancellations, today }),
   };
-  return { preview, event, before, client, settings, receipt, affected, cancellations, extra };
+  return { preview, event, before, client, settings, receipt, affected, cancellations, extra: oneOff ? null : extra, restoreBlock };
 }
 
 export type SubscriptionReversalPreview = Awaited<ReturnType<typeof prepareReversal>>['preview'];
 
-export async function previewSubscriptionReversal(user: SessionUser, clientId: number) {
-  return getDb().transaction(async tx => (await prepareReversal(tx, user.organizationId, clientId)).preview);
+export async function previewSubscriptionReversal(user: SessionUser, clientId: number, eventId?: number) {
+  return getDb().transaction(async tx => (await prepareReversal(tx, user.organizationId, clientId, eventId)).preview);
 }
 
 export async function reverseSubscriptionPayment(user: SessionUser, clientId: number, body: Record<string, unknown>) {
@@ -159,15 +181,15 @@ export async function reverseSubscriptionPayment(user: SessionUser, clientId: nu
       if (applied.hash !== requestHash) throw conflict();
       return { ok: true, eventId: applied.id, repeated: true };
     }
-    const { preview, event, before, client, settings, receipt, affected, cancellations, extra } =
-      await prepareReversal(tx, organizationId, clientId, true);
+    const { preview, event, before, client, settings, receipt, affected, cancellations, extra, restoreBlock } =
+      await prepareReversal(tx, organizationId, clientId, eventId, true);
     if (event.id !== eventId || preview.token !== body.previewToken) {
       throw new SubscriptionError('Os dados desse recebimento mudaram. Abra a correção novamente.', 409);
     }
     const financeReversalId = await reverseSubscriptionReceipt(tx, user, receipt.id, reason, requestId);
     const now = new Date().toISOString();
     let blockedAt = before.blockedAt ?? null;
-    if (before.blockStatus !== 'active' && before.blockedAt === undefined) {
+    if (restoreBlock && before.blockStatus !== 'active' && before.blockedAt === undefined) {
       const label = before.blockStatus === 'temporary_blocked' ? 'bloqueio temporário' : 'bloqueio definitivo';
       const [block] = await tx.select({ at: auditLogs.createdAt, detail: auditLogs.details }).from(auditLogs).where(and(
         eq(auditLogs.organizationId, organizationId), eq(auditLogs.entityType, 'client'), eq(auditLogs.entityId, String(clientId)),
@@ -175,15 +197,18 @@ export async function reverseSubscriptionPayment(user: SessionUser, clientId: nu
       )).orderBy(desc(auditLogs.id)).limit(1);
       if (block?.detail.endsWith(': ' + label)) blockedAt = block.at;
     }
-    const clientValues = { dueDate: before.dueDate, lastPaidAt: before.lastPaidAt, blockStatus: before.blockStatus, blockedAt };
+    const clientValues = { dueDate: preview.restoredDueDate, lastPaidAt: preview.oneOff ? client.lastPaidAt : before.lastPaidAt,
+      blockStatus: restoreBlock ? before.blockStatus : client.blockStatus, blockedAt: restoreBlock ? blockedAt : client.blockedAt };
     const subscriptionValues: SubscriptionSettings = {
       planName: before.planName, cycle: before.cycle, nextRegularCycle: before.nextRegularCycle, anchorDay: before.anchorDay,
       revision: settings.revision + 1,
     };
-    await tx.update(clients).set(clientValues).where(clientScope);
-    await tx.update(clientSubscriptions).set(subscriptionValues).where(and(
-      eq(clientSubscriptions.organizationId, organizationId), eq(clientSubscriptions.clientId, clientId),
-    ));
+    if (!preview.oneOff) {
+      await tx.update(clients).set(clientValues).where(clientScope);
+      await tx.update(clientSubscriptions).set(subscriptionValues).where(and(
+        eq(clientSubscriptions.organizationId, organizationId), eq(clientSubscriptions.clientId, clientId),
+      ));
+    }
     for (const charge of affected) {
       if (charge.decision !== 'move') continue;
       await tx.update(financialTransactions).set({ transactionDate: charge.transactionDate }).where(and(
@@ -194,7 +219,7 @@ export async function reverseSubscriptionPayment(user: SessionUser, clientId: nu
     const [record] = await tx.insert(subscriptionEvents).values({
       ...audit, action: correctionAction, reversesEventId: event.id, financialTransactionId: financeReversalId, requestId,
       beforeState: JSON.stringify({ ...settings, dueDate: client.dueDate, blockStatus: client.blockStatus, blockedAt: client.blockedAt, lastPaidAt: client.lastPaidAt }),
-      afterState: JSON.stringify({ ...subscriptionValues, ...clientValues, originalReceiptId: receipt.id, restoredCharges: affected }),
+      afterState: JSON.stringify({ ...(preview.oneOff ? settings : subscriptionValues), ...clientValues, originalReceiptId: receipt.id, restoredCharges: affected }),
     }).$returningId();
     const related = [
       ...cancellations.map(charge => ({ action: 'restore_charge', reversesEventId: charge.eventId })),
@@ -207,7 +232,7 @@ export async function reverseSubscriptionPayment(user: SessionUser, clientId: nu
       eq(operationalNotifications.organizationId, organizationId), eq(operationalNotifications.eventKey, 'payment:' + receipt.id),
     ));
     await writeAudit(user, 'subscription_reverse_payment', 'client', clientId,
-      `Recebimento #${receipt.id} estornado. Vencimento ${client.dueDate} → ${before.dueDate}. ${reason}`, tx, { transactionId: financeReversalId });
+      `Recebimento #${receipt.id} estornado. Vencimento ${client.dueDate} → ${preview.restoredDueDate}. ${reason}`, tx, { transactionId: financeReversalId });
     return { ok: true, eventId: record.id, repeated: false };
   }));
 }

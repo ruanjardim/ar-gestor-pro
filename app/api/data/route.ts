@@ -499,6 +499,7 @@ export async function POST(request: Request) {
       await withClientBillingLock(user.organizationId, id, locked => locked.transaction(async tx => {
         const existing = await selectClient(tx, user.organizationId, id, true);
         if (!existing) throw new SubscriptionError('Cliente não encontrado.', 404);
+        if (existing.blockStatus === 'cancelled') throw new SubscriptionError('Reative a assinatura em Gerenciar assinatura.', 409);
         const today = saoPauloDateKey();
         const { periods } = await loadClientBilling(tx, user.organizationId, id, today);
         if (blockStatus !== 'active' && (isBillingReliefActive(existing) || currentCoverage(periods, today))) {
@@ -550,7 +551,8 @@ export async function POST(request: Request) {
           dueDate, billingStatus: isResuming ? 'normal' : 'exempt', billingReason: isResuming ? '' : reason,
           billingStartedAt: isResuming ? null : new Date().toISOString(),
           billingEndsAt: mode === 'exempt_until' ? endsAt : null,
-          blockStatus: 'active', blockedAt: null,
+          blockStatus: existing.blockStatus === 'cancelled' ? 'cancelled' : 'active',
+          blockedAt: existing.blockStatus === 'cancelled' ? existing.blockedAt : null,
         };
         await tx.update(clients).set(values).where(subscriptionClientScope(user.organizationId, id));
         const previous = subscription ?? legacySubscription(existing.dueDate);

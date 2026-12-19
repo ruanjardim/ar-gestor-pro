@@ -4,7 +4,7 @@ import type { Coverage } from './subscription-billing.ts';
 export const PAYMENT_GRACE_DAYS = 5;
 export const PAID_HIGHLIGHT_MS = 72 * 60 * 60 * 1000;
 
-export type ClientBlockStatus = 'active' | 'temporary_blocked' | 'permanently_blocked';
+export type ClientBlockStatus = 'active' | 'temporary_blocked' | 'permanently_blocked' | 'cancelled';
 export type ClientBillingStatus = 'normal' | 'courtesy' | 'exempt';
 
 export type ClientStatusInput = {
@@ -17,7 +17,7 @@ export type ClientStatusInput = {
 };
 
 export type ClientDisplayStatus = {
-  key: 'courtesy' | 'exempt' | 'paid' | 'covered' | 'grace' | 'today' | 'next' | 'current' | 'temporary-blocked' | 'permanently-blocked';
+  key: 'courtesy' | 'exempt' | 'paid' | 'covered' | 'grace' | 'today' | 'next' | 'current' | 'temporary-blocked' | 'permanently-blocked' | 'cancelled';
   label: string;
   overdueDays: number;
   isAutomaticBlock: boolean;
@@ -48,7 +48,9 @@ export function isBillingReliefActive(client: ClientStatusInput, now = new Date(
 
 export function clientDisplayStatus(client: ClientStatusInput, now = new Date()): ClientDisplayStatus {
   const overdue = overdueDays(client.dueDate, now);
+  if (client.blockStatus === 'cancelled') return { key: 'cancelled', label: 'Cancelada', overdueDays: overdue, isAutomaticBlock: false };
   if (client.coverage?.kind && client.coverage.accessUntil && client.coverage.accessUntil >= dateKey(now)) {
+    if (client.coverage.kind === 'exempt') return { key: 'exempt', label: 'Isento', overdueDays: 0, isAutomaticBlock: false };
     if (client.coverage.kind !== 'paid') return { key: 'courtesy', label: 'Cortesia', overdueDays: 0, isAutomaticBlock: false };
     return { key: 'covered', label: client.coverage.advancePaid ? 'Pago antecipadamente' : 'Cobertura paga', overdueDays: 0, isAutomaticBlock: false };
   }

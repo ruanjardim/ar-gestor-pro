@@ -44,7 +44,8 @@ export async function POST(request: Request) {
     if (values.stage !== 'preview' && values.stage !== 'commit') throw new SubscriptionError('Selecione a etapa da operação.');
     await requireSubscriptionSchema();
     if (values.action === 'reverse') {
-      if (values.stage === 'preview') return json(await previewSubscriptionReversal(user, clientId));
+      if (values.stage === 'preview') return json(await previewSubscriptionReversal(user, clientId,
+        values.eventId == null ? undefined : validSubscriptionId(values.eventId)));
       if (!await ensureOperationalNotificationSchema()) throw new SubscriptionError('A correção está temporariamente indisponível. Tente novamente.', 503);
       const result = await reverseSubscriptionPayment(user, clientId, values);
       if (!result.repeated) dispatchOperationalNotifications(user.organizationId);

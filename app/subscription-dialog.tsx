@@ -9,7 +9,8 @@ import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
 import { clientDisplayStatus } from '@/lib/client-status';
 import {
   advancePaymentDates, advancePaymentPrice, advanceReferenceCents, creditLabels, creditLimits, cycleLabel, cycleMonths, MAX_ADVANCE_MONTHS, paymentMethods,
-  type BillingCycle, type CreditKind, type RegularCycle,
+  regularChargeType, subscriptionChargeLabels, subscriptionFinancialLabels, unpaidCycleStatus,
+  type BillingCycle, type CreditKind, type RegularCycle, type SubscriptionChargeType, type SubscriptionFinancialStatus,
 } from '@/lib/subscription-billing';
 import type { BillingOperation } from '@/lib/subscription-planning';
 import type { BillingPreview, subscriptionDetails } from '@/lib/subscription-service';
@@ -27,6 +28,7 @@ const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: '
 const actions: Record<BillingOperation, string> = {
   advance: 'Registrar pagamento antecipado', cycle: 'Alterar periodicidade', due: 'Alterar vencimento',
   credit: 'Conceder cortesia ou prorrogar assinatura', renew: 'Receber e renovar',
+  financial: 'Registrar situação financeira', operation: 'Alterar situação da assinatura',
 };
 const eventLabels: Record<string, string> = {
   create: 'Assinatura cadastrada',
@@ -34,6 +36,7 @@ const eventLabels: Record<string, string> = {
   advance: 'Pagamento antecipado', cycle: 'Alteração de periodicidade', due: 'Alteração de vencimento',
   credit: 'Benefício concedido', renew: 'Recebimento e renovação', relief: 'Alteração de isenção', cancel_charge: 'Cobrança planejada cancelada',
   reverse_payment: 'Pagamento estornado', restore_charge: 'Cobrança planejada reaberta', reverse_credit: 'Prorrogação estornada',
+  cycle_relief: 'Benefício no ciclo de cobrança', one_off: 'Cobrança avulsa', operation: 'Situação da assinatura alterada',
 };
 const receiptStatuses: Record<string, string> = {
   realized: 'Recebido', planned: 'Planejado', cancelled: 'Cancelado', reversed: 'Estornado', reversal: 'Estorno',
@@ -45,6 +48,29 @@ const differenceLabel = (cents: number | undefined) => cents && cents > 0 ? 'Des
   : cents && cents < 0 ? 'Valor acima da referência' : 'Diferença comercial';
 const formatCents = (cents: number | null | undefined) => cents == null ? '—' : currency.format(cents / 100);
 const formatMoney = (value: number) => Number.isFinite(value) ? currency.format(value) : '—';
+const financialColors: Record<SubscriptionFinancialStatus, string> = {
+  pending: 'today', paid: 'paid', overdue: 'vencido', courtesy: 'courtesy', exempt: 'exempt',
+};
+const operationalLabels = {
+  active: 'Ativa', temporary_blocked: 'Suspensa', cancelled: 'Cancelada', permanently_blocked: 'Bloqueio definitivo',
+};
+type OperationalStatus = keyof typeof operationalLabels;
+type ChargeChoice = { type: SubscriptionChargeType; status: SubscriptionFinancialStatus; dueDate: string;
+  eventId?: number; previousChargeId?: number; reversible?: boolean };
+
+function closedCharge(event: Details['events'][number], today: string): ChargeChoice | null {
+  const state = event.afterState as { charge?: ChargeChoice; cycle?: RegularCycle; receipt?: { months?: number } };
+  if (state.charge && (!event.reversalId || event.action === 'one_off')) {
+    return { ...state.charge, eventId: event.id, reversible: Boolean(event.financialTransactionId && !event.reversalId),
+      status: event.reversalId ? unpaidCycleStatus(state.charge.dueDate, today) : state.charge.status };
+  }
+  if (event.reversalId || !event.startsOn || !event.coverageKind || event.action === 'credit') return null;
+  return {
+    type: event.action === 'initial_payment' ? 'initial' : state.cycle ? regularChargeType(state.cycle) : 'contracted',
+    dueDate: event.startsOn, status: event.coverageKind === 'exempt' ? 'exempt' : event.coverageKind === 'paid' ? 'paid' : 'courtesy',
+    eventId: event.id, reversible: Boolean(event.financialTransactionId),
+  };
+}
 
 async function request<T>(path: string, init?: RequestInit, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, { ...init, cache: 'no-store', signal });
@@ -77,7 +103,7 @@ export function SubscriptionSummary({ details, draft = false }: { details: Summa
   const status = clientDisplayStatus({
     ...details, coverage: { kind: details.kind, accessUntil: details.accessUntil, advancePaid: Boolean(details.activeAdvance) },
   });
-  const blocked = status.key === 'temporary-blocked' || status.key === 'permanently-blocked';
+  const blocked = status.key === 'temporary-blocked' || status.key === 'permanently-blocked' || status.key === 'cancelled';
   const scheduled = draft && !details.kind && !status.overdueDays;
   const futureStatus = details.paidUntil ? 'Cobertura paga programada' : details.creditDays ? 'Benefício programado' : 'A receber';
   const financial = scheduled ? futureStatus : status.overdueDays > 0 && status.key !== 'courtesy' && status.key !== 'exempt'
@@ -109,14 +135,15 @@ export function SubscriptionSummary({ details, draft = false }: { details: Summa
     <div><dt>Último dia coberto por pagamento</dt><dd>{details.paidUntil ? formatDate(details.paidUntil) : 'Sem cobertura paga registrada'}</dd></div>
     <div><dt>Créditos de acesso</dt><dd>{details.creditDays} {details.creditDays === 1 ? 'dia' : 'dias'}</dd></div>
     <div><dt>Benefícios concedidos</dt><dd>{details.grantedCredits}</dd></div>
-    <div><dt>Situação financeira</dt><dd><span className={`status status-${status.key}`}>{financial}</span></dd></div>
-    <div><dt>Situação da assinatura</dt><dd>{blocked ? status.label : 'Ativa'}</dd></div>
+    {draft && <><div><dt>Situação financeira</dt><dd><span className={`status status-${status.key}`}>{financial}</span></dd></div>
+      <div><dt>Situação da assinatura</dt><dd>{blocked ? status.label : 'Ativa'}</dd></div></>}
     </dl>
   </div>;
 }
 
-function OperationForm({ action, details, busy, onPreview }: {
+function OperationForm({ action, details, busy, onPreview, financial, operation }: {
   action: BillingOperation; details: Details; busy: boolean; onPreview: (fields: OperationFields) => void;
+  financial: ChargeChoice | null; operation: OperationalStatus | null;
 }) {
   const [cycle, setCycle] = useState(details.cycle);
   const [startMode, setStartMode] = useState(details.accessUntil ? 'append' : 'date');
@@ -145,6 +172,37 @@ function OperationForm({ action, details, busy, onPreview }: {
     onPreview(Object.fromEntries(new FormData(event.currentTarget)));
   };
   return <form className="stack-form" onSubmit={submit}>
+    {action === 'financial' && financial && <>
+      <dl className="subscription-summary">
+        <div><dt>Tipo de cobrança</dt><dd>{subscriptionChargeLabels[financial.type]}</dd></div>
+        <div><dt>Situação financeira</dt><dd>{subscriptionFinancialLabels[financial.status]}</dd></div>
+        {financial.type !== 'one_off' && <div><dt>Vencimento do ciclo</dt><dd>{formatDate(financial.dueDate)}</dd></div>}
+      </dl>
+      <input name="chargeType" type="hidden" value={financial.type} />
+      <input name="financialStatus" type="hidden" value={financial.status} />
+      {financial.eventId && <input name="previousChargeId" type="hidden" value={financial.eventId} />}
+      <div className="client-form-grid">
+        {financial.type === 'one_off' && <Field label="Data da cobrança avulsa">
+          <Input name="chargeDueDate" type="date" defaultValue={financial.dueDate} readOnly={Boolean(financial.eventId)} required />
+        </Field>}
+        {financial.status === 'paid' && <>
+          {financial.type === 'one_off' ? <Field label="Valor recebido (R$)"><Input name="amount" type="number" min="0.01" step="0.01" required /></Field>
+            : <Field label="Valor do ciclo"><Input readOnly value={formatMoney(details.cycleAmount)} /></Field>}
+          <Field label="Data do pagamento"><Input name="paidOn" type="date" defaultValue={today} max={today} required /></Field>
+          <Field label="Forma de pagamento"><select name="method" required defaultValue="">
+            <option value="" disabled>Selecione</option>
+            {Object.entries(paymentMethods).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></Field>
+        </>}
+      </div>
+      <Field label={financial.status === 'paid' ? 'Observação' : 'Motivo da concessão'}>
+        <Textarea name="reason" rows={2} maxLength={1000} required={financial.status !== 'paid'} />
+      </Field>
+    </>}
+    {action === 'operation' && operation && <>
+      <p>Situação selecionada <strong>{operationalLabels[operation]}</strong></p>
+      <input name="blockStatus" type="hidden" value={operation} />
+    </>}
     {action === 'renew' && <p>Confirme o recebimento de {currency.format(details.cycleAmount)} para renovar o ciclo com vencimento em {formatDate(details.dueDate)}.</p>}
     {action === 'advance' && <>
       <div className="client-form-grid">
@@ -221,7 +279,7 @@ function OperationForm({ action, details, busy, onPreview }: {
       {unit === 'until' ? <Field label="Último dia de acesso"><Input name="accessUntil" type="date" required /></Field>
         : <Field label={unit === 'days' ? 'Quantidade de dias' : 'Quantidade de meses'}><Input key={unit} name="quantity" type="number" min="1" max={unit === 'days' ? creditLimits.days : creditLimits.months} defaultValue={unit === 'days' ? '7' : '1'} required /></Field>}
     </div>}
-    {action !== 'advance' && action !== 'renew' && <Field label="Motivo da alteração"><Textarea name="reason" rows={3} maxLength={1000} required /></Field>}
+    {action !== 'advance' && action !== 'renew' && action !== 'financial' && <Field label="Motivo da alteração"><Textarea name="reason" rows={3} maxLength={1000} required /></Field>}
     <Button type="submit" disabled={busy || Boolean(advanceDatesInvalid)}>{busy ? 'Calculando…' : 'Ver prévia'}</Button>
   </form>;
 }
@@ -285,7 +343,7 @@ function Preview({ prepared, busy, canConfirm, decisions, receipt, onDecision, o
       <Button variant="outline" disabled={busy} onClick={onCancel}>Voltar à edição</Button>
       <Button disabled={busy || !canConfirm} onClick={onConfirm}>{busy ? 'Confirmando…'
         : selectedReceipt ? 'Vincular recebimento e registrar cobertura'
-          : proposal.action === 'advance' ? 'Confirmar e registrar pagamento' : 'Confirmar alteração'}</Button>
+          : proposal.receipt && (proposal.action === 'financial' || proposal.action === 'advance') ? 'Confirmar e registrar pagamento' : 'Confirmar alteração'}</Button>
     </div>
   </section>;
 }
@@ -337,8 +395,13 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
   const [reversal, setReversal] = useState<PreparedReversal | null>(null);
   const [decisions, setDecisions] = useState<ChargeDecisions>({});
   const [receipt, setReceipt] = useState('');
+  const [selectedCharge, setSelectedCharge] = useState('open');
+  const [chargeType, setChargeType] = useState<SubscriptionChargeType | null>(null);
+  const [financial, setFinancial] = useState<ChargeChoice | null>(null);
+  const [operation, setOperation] = useState<OperationalStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const action = view === 'renew' ? 'financial' : view;
   const url = `${endpoint}?clientId=${client.id}`;
   const load = useCallback((signal?: AbortSignal) => request<Details>(url, undefined, signal), [url]);
   useEffect(() => {
@@ -355,8 +418,8 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
     setBusy(true);
     setError('');
     try {
-      const payload = { ...fields, clientId: client.id, action: view,
-        ...(view === 'renew' ? { expectedDueDate: details.dueDate } : {}) };
+      const payload = { ...fields, clientId: client.id, action,
+        ...(action === 'financial' ? { expectedDueDate: details.dueDate } : {}) };
       const nextPreview = await post<BillingPreview>({ ...payload, stage: 'preview' });
       setPrepared({ preview: nextPreview, fields, requestId: crypto.randomUUID() });
       setDecisions({});
@@ -372,27 +435,29 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
     setBusy(true);
     setError('');
     try {
-      await post({ ...prepared.fields, clientId: client.id, action: view, stage: 'commit',
-        ...(view === 'renew' ? { expectedDueDate: details.dueDate } : {}),
+      const saved = await post<{ eventId: number }>({ ...prepared.fields, clientId: client.id, action, stage: 'commit',
+        ...(action === 'financial' ? { expectedDueDate: details.dueDate } : {}),
         previewToken: prepared.preview.token, requestId: prepared.requestId, chargeDecisions: decisions,
         existingReceiptId: receipt === 'none' || receipt === 'new' ? null : Number(receipt),
         confirmNewReceipt: receipt === 'new',
       });
+      setDetails(await load());
       setPrepared(null);
       setView('overview');
+      setChargeType(null);
+      if (action === 'financial') setSelectedCharge(String(saved.eventId));
       await onSaved();
-      setDetails(await load());
     } catch (failure) {
       setError((failure as Error).message);
     } finally {
       setBusy(false);
     }
   };
-  const openReversal = async () => {
+  const openReversal = async (eventId?: number) => {
     changeView('reverse');
     setBusy(true);
     try {
-      const preview = await post<SubscriptionReversalPreview>({ clientId: client.id, action: 'reverse', stage: 'preview' });
+      const preview = await post<SubscriptionReversalPreview>({ clientId: client.id, action: 'reverse', stage: 'preview', eventId });
       setReversal({ preview, requestId: crypto.randomUUID() });
     } catch (failure) {
       setError((failure as Error).message);
@@ -411,9 +476,11 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
         clientId: client.id, action: 'reverse', stage: 'commit', reason,
         eventId: reversal.preview.eventId, previewToken: reversal.preview.token, requestId: reversal.requestId,
       });
-      changeView('overview');
-      await onSaved('Pagamento estornado. Vencimento e situação de acesso restaurados.');
       setDetails(await load());
+      changeView('overview');
+      setSelectedCharge(reversal.preview.oneOff ? String(reversal.preview.eventId) : 'open');
+      setChargeType(null);
+      await onSaved('Pagamento revertido. O lançamento e a correção estão no histórico.');
     } catch (failure) {
       setError((failure as Error).message);
     } finally {
@@ -434,46 +501,108 @@ export default function SubscriptionDialog({ client, initialView, onClose, onSav
 
   const canConfirm = !!prepared && prepared.preview.pending.every(row => Boolean(decisions[row.id])) && Boolean(receipt)
     && (!prepared.preview.alreadyRecordedReceipts.length || prepared.preview.matchingReceipts.some(row => String(row.id) === receipt));
-  const hasPaymentToReview = details?.events.some(event => !event.reversalId && event.financialTransactionId
-    && (event.action === 'renew' || event.action === 'advance'));
+  const recordedCharges = details?.events.map(event => closedCharge(event, details.today))
+    .filter((item): item is ChargeChoice => item !== null) ?? [];
+  const replacedCharges = new Set(recordedCharges.map(item => item.previousChargeId));
+  const closedCharges = recordedCharges.filter(item => !replacedCharges.has(item.eventId));
+  const closed = closedCharges.find(item => String(item.eventId) === selectedCharge);
+  const baseCharge = closed ?? details?.openCharge;
+  const choice: ChargeChoice | undefined = baseCharge && (chargeType === 'one_off'
+    ? { type: 'one_off', status: 'pending', dueDate: details?.today ?? baseCharge.dueDate } : baseCharge);
+  const candidate = closed?.reversible ? closed : !closed && !chargeType ? closedCharges.find(item => item.reversible) : undefined;
+  const currentOperational = details ? clientDisplayStatus(details) : null;
+  const currentOperation = details && (currentOperational?.isAutomaticBlock && details.blockStatus === 'active'
+    ? 'permanently_blocked' : details.blockStatus as OperationalStatus);
+  const beginFinancial = (status: SubscriptionFinancialStatus) => {
+    if (!choice || status === choice.status) return;
+    if (status === 'pending' && choice.reversible) void openReversal(choice.eventId);
+    else {
+      setFinancial({ ...choice, status });
+      changeView('financial');
+    }
+  };
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
     <DialogContent className="subscription-dialog">
       <DialogHeader>
         <DialogTitle>{view === 'overview' ? 'Gerenciar assinatura' : view === 'history' ? 'Histórico financeiro e de acesso'
-          : view === 'reverse' ? 'Corrigir pagamento' : actions[view]}</DialogTitle>
+          : view === 'reverse' ? 'Reverter pagamento' : actions[view]}</DialogTitle>
         <DialogDescription>{client.name} · Assinatura #{client.id}</DialogDescription>
       </DialogHeader>
       {error && <p className="duplicate-form-error" role="alert">{error}</p>}
       {!details && !error && <output>Carregando assinatura…</output>}
       {!details && error && <Button variant="outline" onClick={() => { setError(''); void load().then(setDetails).catch((failure: Error) => setError(failure.message)); }}>Tentar novamente</Button>}
-      {details && view === 'overview' && <>
+      {details && choice && view === 'overview' && <>
+        <div className="subscription-selectors">
+          <Field label="Ciclo de cobrança"><select aria-label="Ciclo de cobrança" value={closed?.eventId ?? 'open'} onChange={event => {
+            setSelectedCharge(event.target.value);
+            setChargeType(null);
+          }}>
+            <option value="open">Em aberto · {formatDate(details.openCharge.dueDate)}</option>
+            {closedCharges.map(item => <option key={item.eventId} value={item.eventId}>
+              {subscriptionChargeLabels[item.type]} · {formatDate(item.dueDate)} · {subscriptionFinancialLabels[item.status]}
+            </option>)}
+          </select></Field>
+          <Field label="Tipo de cobrança"><select aria-label="Tipo de cobrança" value={choice.type} disabled={Boolean(closed) || details.blockStatus === 'cancelled'}
+            onChange={event => setChargeType(event.target.value === 'one_off' ? 'one_off' : null)}>
+            {Object.entries(subscriptionChargeLabels).map(([value, label]) => (value !== 'contracted' || choice.type === value || details.openCharge.type === value)
+              && <option key={value} value={value} disabled={value !== 'one_off' && value !== details.openCharge.type && value !== closed?.type}>{label}</option>)}
+          </select></Field>
+          <Field label="Situação financeira">
+            <select aria-label="Situação financeira" className={`subscription-financial-select status-${financialColors[choice.status]}`}
+              value={choice.status} disabled={details.blockStatus === 'cancelled' && !choice.reversible}
+              onChange={event => beginFinancial(event.target.value as SubscriptionFinancialStatus)}>
+              {Object.entries(subscriptionFinancialLabels).map(([value, label]) => <option key={value} value={value}
+                disabled={value !== choice.status && (value === 'overdue'
+                  || (choice.status === 'paid' ? value !== 'pending' || !choice.reversible
+                    : choice.status === 'courtesy' || choice.status === 'exempt' || value === 'pending'))}>{label}</option>)}
+            </select>
+          </Field>
+          <Field label="Situação da assinatura"><select aria-label="Situação da assinatura" value={currentOperation ?? 'active'} onChange={event => {
+            setOperation(event.target.value as OperationalStatus);
+            changeView('operation');
+          }}>
+            {Object.entries(operationalLabels).map(([value, label]) => (value !== 'permanently_blocked' || currentOperation === value)
+              && <option key={value} value={value} disabled={value === 'permanently_blocked'
+                || (value === 'active' && currentOperational?.isAutomaticBlock === true && details.blockStatus === 'active')}>
+                {label}{value === 'permanently_blocked' && currentOperational?.isAutomaticBlock && ' (automático)'}
+              </option>)}
+          </select></Field>
+        </div>
+        {candidate && <div className="subscription-actions">
+          <Button variant="outline" onClick={() => void openReversal(candidate.eventId)} disabled={busy}>Reverter pagamento</Button>
+        </div>}
         <SubscriptionSummary details={details} />
         <div className="subscription-actions">
-          <Button onClick={() => changeView('advance')} disabled={busy}>{actions.advance}</Button>
-          <Button variant="outline" onClick={() => changeView('renew')} disabled={busy}>{actions.renew}</Button>
+          <Button onClick={() => changeView('advance')} disabled={busy || details.blockStatus === 'cancelled'}>{actions.advance}</Button>
+          <Button variant="outline" onClick={() => {
+            setFinancial({ ...details.openCharge, status: 'paid' });
+            changeView('financial');
+          }} disabled={busy || details.blockStatus === 'cancelled' || details.openCharge.status === 'courtesy' || details.openCharge.status === 'exempt'}>{actions.renew}</Button>
           <Button variant="outline" onClick={() => changeView('cycle')} disabled={busy}>{actions.cycle}</Button>
           <Button variant="outline" onClick={() => changeView('due')} disabled={busy}>{actions.due}</Button>
-          <Button variant="outline" onClick={() => changeView('credit')} disabled={busy}>{actions.credit}</Button>
-          {hasPaymentToReview && <Button variant="outline" onClick={() => void openReversal()} disabled={busy}>Corrigir pagamento</Button>}
+          <Button variant="outline" onClick={() => changeView('credit')} disabled={busy || details.blockStatus === 'cancelled'}>{actions.credit}</Button>
           <Button variant="outline" onClick={() => changeView('history')} disabled={busy}>Consultar histórico financeiro</Button>
         </div>
       </>}
       {details && view === 'history' && <History details={details} busy={busy} onMore={section => void more(section)} />}
       {view === 'reverse' && (reversal ? <form className="stack-form" onSubmit={event => void confirmReversal(event)}>
         <dl className="subscription-summary">
+          <div><dt>Ciclo a reverter</dt><dd>{subscriptionChargeLabels[reversal.preview.chargeType]} · {formatDate(reversal.preview.chargeDate)}</dd></div>
           <div><dt>Recebimento a estornar</dt><dd>{currency.format(reversal.preview.amount)} · {formatDate(reversal.preview.paidOn)}</dd></div>
-          <div><dt>Vencimento a restaurar</dt><dd>{formatDate(reversal.preview.restoredDueDate)}</dd></div>
-          <div><dt>Situação após o estorno</dt><dd>{reversal.preview.restoredStatus}</dd></div>
+          {!reversal.preview.oneOff && <div><dt>Vencimento a restaurar</dt><dd>{formatDate(reversal.preview.restoredDueDate)}</dd></div>}
+          <div><dt>Situação financeira após o estorno</dt><dd>{subscriptionFinancialLabels[reversal.preview.restoredFinancialStatus]}</dd></div>
+          {!reversal.preview.oneOff && <div><dt>Situação da assinatura após o estorno</dt><dd>{reversal.preview.restoredStatus}</dd></div>}
         </dl>
-        <p>O estorno corrige o caixa e desfaz a cobertura desse recebimento. A operação fica no histórico da assinatura.</p>
+        <p>O estorno corrige o caixa e fica no histórico da assinatura. Para devolver um Pix recebido, use o procedimento de devolução bancária.</p>
         {reversal.preview.affectedCharges > 0 && <p>As cobranças alteradas por esse recebimento voltam às condições anteriores.</p>}
         <Field label="Motivo do estorno"><Textarea name="reason" rows={3} maxLength={250} required /></Field>
         <div className="subscription-actions">
           <Button type="submit" variant="destructive" disabled={busy}>{busy ? 'Estornando…' : 'Confirmar estorno'}</Button>
         </div>
       </form> : busy && <output>Consultando o recebimento…</output>)}
-      {details && view !== 'overview' && view !== 'history' && view !== 'reverse' && <>
-        <div hidden={Boolean(prepared)}><OperationForm key={view} action={view} details={details} busy={busy} onPreview={fields => void preview(fields)} /></div>
+      {details && action !== 'overview' && action !== 'history' && action !== 'reverse' && <>
+        <div hidden={Boolean(prepared)}><OperationForm key={view} action={action} details={details} busy={busy}
+          financial={view === 'renew' ? { ...details.openCharge, status: 'paid' } : financial} operation={operation} onPreview={fields => void preview(fields)} /></div>
         {prepared && <Preview prepared={prepared} busy={busy} canConfirm={canConfirm} decisions={decisions} receipt={receipt}
           onDecision={(id, value) => setDecisions(previous => ({ ...previous, [id]: value }))}
           onReceipt={setReceipt} onCancel={() => { setPrepared(null); setError(''); }} onConfirm={() => void confirm()} />}
