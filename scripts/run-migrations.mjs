@@ -1,5 +1,6 @@
 import mysql from 'mysql2/promise';
 import { applyCustomerDuplicateSchema, schemaMigrationsLock as lockName } from './customer-duplicate-schema.mjs';
+import { applyClientRegistrySchema, backfillAllClientRegistries, clientRegistryMigrationName } from './client-registry-schema.mjs';
 import { applySubscriptionBillingSchema, subscriptionMigrationName } from './subscription-billing-schema.mjs';
 import { applyBillingPushSchema, billingPushMigrationName } from './billing-push-schema.mjs';
 import { applyEnterpriseFinanceSchema, enterpriseFinanceMigrationName } from './enterprise-finance-schema.mjs';
@@ -274,6 +275,13 @@ async function run() {
       [whatsappCollectionMigrationName, new Date().toISOString()],
     );
     console.log('[migrations] ' + whatsappCollectionMigrationName + ' disponível.');
+    await applyClientRegistrySchema(connection);
+    const numberedClients = await backfillAllClientRegistries(connection);
+    await connection.query(
+      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
+      [clientRegistryMigrationName, new Date().toISOString()],
+    );
+    console.log(`[migrations] Cadastro sequencial disponível. ${numberedClients} cliente(s) numerado(s).`);
   } finally {
     if (lockAcquired) await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
     await connection.end();

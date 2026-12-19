@@ -10,11 +10,14 @@ import {
   ensureSubscriptionBillingSchema,
   ensureWhatsAppCollectionSchema,
   getDb,
+  loadClientRegistryCodes,
   migrateLegacyClientDevices,
   migrateLegacyClientPhones,
+  prepareClientRegistryForCreate,
   withCustomerDuplicateLock,
   withClientBillingLock,
 } from '@/db';
+import { reserveClientRegistryCode, saveClientRegistryCode } from '@/scripts/client-registry-schema.mjs';
 import { categories, clientDevices, clientPhones, clients, clientSubscriptions, financeAccounts, financialTransactions, notes, settings, subscriptionEvents } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireUser, writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, isDateKey, saoPauloDateKey } from '@/lib/business-date';
@@ -168,12 +171,18 @@ export async function GET(request: Request) {
       phones.push({ id: row.id, label: row.label, phone: row.phone });
       phonesByClient.set(row.clientId, phones);
     }
+    const registryCodes = await loadClientRegistryCodes(user.organizationId, clientRows.map(client => client.id)).catch((error: unknown) => {
+      const code = error && typeof error === 'object' && 'code' in error ? error.code : null;
+      console.error('[data] Clientes carregados sem os códigos cadastrais.', code ?? '');
+      return new Map<number, number>();
+    });
     return json({
       clients: clientRows.map((client) => {
         const subscription = billing?.settings.get(client.id);
         const periods = billing?.periods.get(client.id) ?? [];
         return {
           ...client,
+          registryCode: registryCodes.get(client.id) ?? null,
           subscriptionManaged: Boolean(subscription),
           cycle: subscription?.cycle ?? 'monthly',
           cycleAmount: cycleCharge(client.amount, subscription),
@@ -324,8 +333,11 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
   if (!await ensureCustomerDuplicateSchema()) {
     return json({ error: 'A verificação de duplicidades está temporariamente indisponível. Tente salvar novamente em instantes.' }, 503);
   }
+  if (!updating && !await prepareClientRegistryForCreate(user.organizationId)) {
+    return json({ error: 'A numeração de clientes está sendo preparada. Tente salvar novamente em instantes.' }, 503);
+  }
   const { organizationId } = user;
-  return withCustomerDuplicateLock(organizationId, (db) => db.transaction(async (tx) => {
+  return withCustomerDuplicateLock(organizationId, (db, connection) => db.transaction(async (tx) => {
     if (withLicenses) await lockFinanceOrganization(tx, organizationId);
     if (registrationRequest) {
       const [saved] = await tx.select({ clientId: subscriptionEvents.clientId, requestHash: subscriptionEvents.requestHash })
@@ -386,12 +398,14 @@ async function saveClient(user: SessionUser, body: Record<string, unknown>, upda
     };
     let savedId: number;
     if (clientId === null) {
+      const registryCode = await reserveClientRegistryCode(connection, organizationId);
       const paidOn = initialBilling?.advance?.receipt?.paidOn;
       const lastPaidAt = paidOn && paidOn !== today ? `${paidOn}T15:00:00.000Z` : paidOn || createInitialPayment ? createdAt : null;
       const [created] = await tx.insert(clients).values({
         ...clientValues, organizationId, createdAt, lastPaidAt,
       }).$returningId();
       savedId = created.id;
+      await saveClientRegistryCode(connection, organizationId, savedId, registryCode);
       if (whatsappConsent && consentPhone) {
         await initialCollectionConsent(tx, user, savedId, consentPhone, evidence, whatsappConsent.automatic === true, createdAt);
       }

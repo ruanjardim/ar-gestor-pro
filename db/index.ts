@@ -4,6 +4,7 @@ import mysql, { type Pool, type PoolConnection, type ResultSetHeader, type RowDa
 import { parseLegacyClientDevices } from '@/lib/client-device';
 import { runWithCustomerDuplicateLock } from '@/lib/customer-duplicate-lock';
 import { applyCustomerDuplicateSchema, readCustomerDuplicateSchema, schemaMigrationsLock } from '../scripts/customer-duplicate-schema.mjs';
+import { applyClientRegistrySchema, backfillClientRegistry, hasClientRegistrySchema, hasUnnumberedClients, readClientRegistryCodes } from '../scripts/client-registry-schema.mjs';
 import { applySubscriptionBillingSchema, hasSubscriptionBillingSchema } from '../scripts/subscription-billing-schema.mjs';
 import { applyBillingPushSchema, hasBillingPushSchema } from '../scripts/billing-push-schema.mjs';
 import { applyEnterpriseFinanceSchema, hasEnterpriseFinanceSchema } from '../scripts/enterprise-finance-schema.mjs';
@@ -24,6 +25,7 @@ const globalDatabase = globalThis as unknown as {
   arGestorLegacyPhonesMigration?: Promise<number>;
   arGestorFinancialPlanningSchema?: Promise<boolean>;
   arGestorCustomerDuplicateSchema?: Promise<boolean>;
+  arGestorClientRegistrySchema?: Promise<boolean>;
   arGestorClientWhatsappAvailable?: boolean;
   arGestorSubscriptionBillingSchema?: Promise<boolean>;
   arGestorBillingPushSchema?: Promise<boolean>;
@@ -196,6 +198,44 @@ export async function ensureCustomerDuplicateSchema() {
       return ready;
     });
   return globalDatabase.arGestorCustomerDuplicateSchema;
+}
+
+export function ensureClientRegistrySchema() {
+  globalDatabase.arGestorClientRegistrySchema ??= (async () => {
+    const pool = getPool();
+    if (!await hasClientRegistrySchema(pool)) await applyClientRegistrySchema(pool);
+    return true;
+  })().catch((error: unknown) => {
+    globalDatabase.arGestorClientRegistrySchema = undefined;
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : null;
+    console.error('[database] Não foi possível preparar os códigos cadastrais.', code ?? '');
+    return false;
+  });
+  return globalDatabase.arGestorClientRegistrySchema;
+}
+
+export async function loadClientRegistryCodes(organizationId: number, clientIds: readonly number[]) {
+  if (!clientIds.length || !await ensureClientRegistrySchema()) return new Map<number, number>();
+  const pool = getPool();
+  const codes = await readClientRegistryCodes(pool, organizationId);
+  if (clientIds.every(id => codes.has(id))) return codes;
+  await backfillOrganizationRegistry(organizationId);
+  return readClientRegistryCodes(pool, organizationId);
+}
+
+async function backfillOrganizationRegistry(organizationId: number) {
+  const connection = await getPool().getConnection();
+  try {
+    await backfillClientRegistry(connection, organizationId);
+  } finally {
+    connection.release();
+  }
+}
+
+export async function prepareClientRegistryForCreate(organizationId: number) {
+  if (!await ensureClientRegistrySchema()) return false;
+  if (await hasUnnumberedClients(getPool(), organizationId)) await backfillOrganizationRegistry(organizationId);
+  return true;
 }
 
 export async function ensureClientDevicesSchema() {
@@ -485,7 +525,7 @@ export async function withClientBillingLock<T>(organizationId: number, clientId:
 
 export async function withCustomerDuplicateLock<T>(
   organizationId: number,
-  callback: (db: Database) => Promise<T>,
+  callback: (db: Database, connection: PoolConnection) => Promise<T>,
   clientId?: number | null,
 ) {
   const connection = await getPool().getConnection();
@@ -506,7 +546,7 @@ export async function withCustomerDuplicateLock<T>(
         }
       },
       callback: () => {
-        const run = () => callback(drizzle(connection, { schema, mode: 'default' }));
+        const run = () => callback(drizzle(connection, { schema, mode: 'default' }), connection);
         return clientId == null ? run() : lockClientBilling(connection, organizationId, clientId, run);
       },
     });

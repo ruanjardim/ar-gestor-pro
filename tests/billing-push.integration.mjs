@@ -314,7 +314,8 @@ async function checkNotificationDevicePreferences(page, browser) {
 }
 
 async function checkPendingWhatsApp(page) {
-  await pendingRow(page).getByRole('button', { name: 'WhatsApp', exact: true }).tap();
+  await pendingRow(page).getByRole('button', { name: /^Abrir cadastro de/ }).tap();
+  await page.getByRole('dialog').getByRole('button', { name: 'WhatsApp', exact: true }).tap();
   const editor = page.getByRole('dialog', { name: 'Preparar cobrança pelo WhatsApp' });
   await editor.getByRole('textbox', { name: 'Mensagem' }).fill('Mensagem de QA & edição');
   const url = new URL(await editor.getByRole('link', { name: 'Abrir WhatsApp' }).getAttribute('href'));
@@ -378,7 +379,7 @@ async function checkEnterpriseDesktop(chromium, executablePath, origin, password
     await page.getByRole('button', { name: 'Recolher navegação' }).click();
     await page.getByRole('button', { name: 'Abrir navegação' }).click();
     await page.getByRole('button', { name: 'Meus Clientes', exact: true }).click();
-    await page.getByLabel('Buscar cliente por nome ou telefone').fill('QA 101');
+    await page.getByRole('searchbox', { name: 'Pesquisar por ID, nome ou telefone' }).fill('QA 101');
     await page.getByRole('row').filter({ hasText: pendingClientName }).waitFor();
     assert.equal(await page.getByText('Cliente QA 102', { exact: true }).count(), 0);
     await page.getByLabel('Ordenar por').selectOption('due');

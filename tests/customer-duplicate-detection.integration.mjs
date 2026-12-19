@@ -143,6 +143,9 @@ void test('migração, relatório, concorrência e auditoria nas rotas com Maria
     assert.equal(legacyListB.status, 200, JSON.stringify(legacyListB.body));
     assert.deepEqual(legacyListA.body.clients.map((client) => client.id).sort(), [101, 102]);
     assert.deepEqual(legacyListB.body.clients.map((client) => client.id), [201]);
+    const codesFrom = response => Object.fromEntries(response.body.clients.map(client => [client.id, client.registryCode]));
+    assert.deepEqual(codesFrom(legacyListA), { 101: 1, 102: 2 });
+    assert.deepEqual(codesFrom(legacyListB), { 201: 1 });
     assert.ok(legacyListA.body.clients.every((client) => client.whatsapp === ''));
     t.diagnostic('Next.js iniciado sem npm start e listagem autenticada preservada no banco sem a coluna WhatsApp.');
 
@@ -158,7 +161,7 @@ void test('migração, relatório, concorrência e auditoria nas rotas com Maria
     t.diagnostic('Relatório encontrou um par na empresa A e nenhum na empresa B, sem alterar os dados.');
 
     const [preMigrationColumns] = await conn.query("SHOW COLUMNS FROM clients LIKE 'whatsapp'");
-    assert.equal(preMigrationColumns.length, 0, 'As rotas de leitura não devem executar DDL.');
+    assert.equal(preMigrationColumns.length, 0, 'A leitura de clientes legados não deve exigir a coluna WhatsApp.');
     const readyWithMigration = await request('/api/health');
     assert.equal(readyWithMigration.status, 200, JSON.stringify(readyWithMigration.body));
     assert.equal(readyWithMigration.body.checks.customerDuplicates, true);
@@ -225,6 +228,28 @@ void test('migração, relatório, concorrência e auditoria nas rotas com Maria
     assert.equal(updatedClients[0].whatsapp, primaryDraft.whatsapp);
     const incomplete = await create(orgB, { name: 'Zuleica Fontenele', amount: 0 });
     assert.equal(incomplete.status, 200, JSON.stringify(incomplete.body));
+
+    await t.test('códigos são estáveis por empresa e o contador não recua após edição ou exclusão', async () => {
+      const listCodes = async cookie => {
+        const result = await request('/api/data', { cookie });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        return codesFrom(result);
+      };
+      assert.deepEqual(await listCodes(orgA), { 101: 1, 102: 2, [newId]: 3, [accepted.body.id]: 4 });
+      assert.deepEqual(await listCodes(orgB), { 201: 1, [otherTenant.body.id]: 2, [incomplete.body.id]: 3 });
+
+      const concurrent = await Promise.all(['Estúdio Carmim', 'Oficina Pedra Verde', 'Instituto Nuvem Clara']
+        .map(name => create(orgA, { name, amount: 0 })));
+      assert.ok(concurrent.every(result => result.status === 200), JSON.stringify(concurrent.map(result => result.body)));
+      const assignedA = await listCodes(orgA);
+      assert.deepEqual(concurrent.map(result => assignedA[result.body.id]).sort((a, b) => a - b), [5, 6, 7]);
+
+      assert.equal((await request('/api/data', { cookie: orgB, body: { action: 'deleteClient', id: incomplete.body.id } })).status, 200);
+      const replacement = await create(orgB, { name: 'Laboratório Pinhais', amount: 0 });
+      assert.equal(replacement.status, 200, JSON.stringify(replacement.body));
+      assert.deepEqual(await listCodes(orgB), { 201: 1, [otherTenant.body.id]: 2, [replacement.body.id]: 4 });
+      assert.deepEqual(await listCodes(orgA), assignedA);
+    });
   } finally {
     if (app && app.exitCode === null && app.signalCode === null && app.pid) {
       const exited = once(app, 'exit');
