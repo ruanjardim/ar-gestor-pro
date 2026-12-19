@@ -210,6 +210,114 @@ body { padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right,
 .content-card [data-slot='table-cell'] { padding:8px; }
 .content-card [data-slot='table-head'], .content-card [data-slot='table-cell'] { padding-inline:10px; }
 .content-card table td[data-label='Valor'], .content-card table td[data-label='Valor do ciclo'], .content-card table td[data-label='Valor pendente'] { white-space:nowrap; }
+.client-registry-panel { min-width:0; overflow:hidden; }
+.client-registry-panel > [data-slot='card-content'] { min-width:0; padding:0; }
+.client-registry-panel .table-tools {
+  margin:0;
+  padding:var(--space-3) var(--space-4);
+  border-bottom:1px solid var(--border);
+}
+.client-registry-panel .table-search { max-width:36rem; }
+.client-registry-panel [data-slot='table-container'] {
+  max-width:100%;
+  border-bottom:1px solid var(--border);
+  overscroll-behavior-inline:contain;
+}
+.client-registry-table {
+  width:100%;
+  min-width:66.5rem;
+  table-layout:fixed;
+  font-size:.8125rem;
+}
+.client-registry-table .client-registry-col-id { width:4.75rem; }
+.client-registry-table .client-registry-col-name { width:14.5rem; }
+.client-registry-table .client-registry-col-tax { width:11.5rem; }
+.client-registry-table .client-registry-col-phone { width:11.25rem; }
+.client-registry-table .client-registry-col-email { width:16rem; }
+.client-registry-table .client-registry-col-due { width:8.5rem; }
+.client-registry-table [data-slot='table-head'] {
+  height:36px;
+  padding-block:0;
+  border-bottom:1px solid var(--border);
+  background:var(--background);
+  color:var(--muted-foreground);
+  font-size:.75rem;
+  font-weight:600;
+  letter-spacing:.015em;
+}
+.client-registry-table .client-registry-row {
+  --client-registry-row-background:var(--card);
+  height:40px;
+  border-color:var(--border);
+  background:var(--client-registry-row-background);
+  cursor:pointer;
+}
+.client-registry-table .client-registry-row:hover { --client-registry-row-background:var(--selected); }
+.client-registry-table .client-registry-row:has(.client-registry-name:focus-visible) {
+  --client-registry-row-background:var(--selected);
+  outline:2px solid var(--ring);
+  outline-offset:-2px;
+}
+.client-registry-table [data-slot='table-cell'] {
+  height:40px;
+  padding-block:0;
+  overflow:hidden;
+  background:var(--client-registry-row-background,var(--card));
+  color:var(--foreground);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.client-registry-table :is([data-slot='table-head'],[data-slot='table-cell']):first-child {
+  position:sticky;
+  inset-inline-start:0;
+  z-index:2;
+}
+.client-registry-table :is([data-slot='table-head'],[data-slot='table-cell']):nth-child(2) {
+  position:sticky;
+  inset-inline-start:4.75rem;
+  z-index:2;
+  box-shadow:1px 0 var(--border);
+}
+.client-registry-table [data-slot='table-head']:is(:first-child,:nth-child(2)) { z-index:3; background:var(--background); }
+.client-registry-id,.client-registry-table time { font-variant-numeric:tabular-nums; }
+.client-registry-id { color:var(--muted-foreground); font-weight:600; }
+.client-registry-name {
+  display:block;
+  width:100%;
+  height:40px;
+  overflow:hidden;
+  color:var(--foreground);
+  font-weight:600;
+  text-align:start;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  cursor:pointer;
+}
+.client-registry-name:hover { color:var(--link); text-decoration:underline; text-underline-offset:3px; }
+.client-registry-empty { color:var(--muted-foreground); }
+.client-registry-empty-state {
+  display:block;
+  padding:var(--space-4);
+  color:var(--muted-foreground);
+  font-size:.8125rem;
+  text-align:center;
+}
+.client-registry-panel .table-pagination { padding:var(--space-2) var(--space-4) var(--space-3); border-top:0; }
+.customer-profile-toolbar {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:var(--space-2) var(--space-4);
+  padding:var(--space-2) var(--space-3);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  background:var(--background);
+}
+.customer-profile-toolbar > div:first-child { display:grid; gap:1px; }
+.customer-profile-toolbar > div:first-child span { color:var(--muted-foreground); font-size:.6875rem; font-weight:600; letter-spacing:.055em; text-transform:uppercase; }
+.customer-profile-toolbar > div:first-child strong { font-size:.875rem; font-variant-numeric:tabular-nums; }
+.customer-profile-toolbar .client-name-actions { margin:0; }
 :where(.content-card,.auth-form,.table-tools) [data-slot='input'], [data-slot='dialog-content'] :where([data-slot='input'],[data-slot='textarea']) {
   min-height:var(--control-height);
   background:var(--field-surface);
@@ -579,6 +687,17 @@ body { padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right,
   .table-tools { align-items:stretch; }
   .table-search,.table-sort { flex-basis:100%; max-width:none; }
   .table-pagination button,.nav-menu button,.client-name-actions>button,.client-more-trigger { min-height:var(--touch-height); }
+  .client-registry-panel .table-tools { padding:var(--space-3); }
+  .client-registry-panel .table-pagination { padding:var(--space-2) var(--space-3) var(--space-3); }
+  .client-registry-table .client-registry-row,
+  .client-registry-table [data-slot='table-cell'],
+  .client-registry-name { height:41px; }
+  .client-registry-table :is([data-slot='table-head'],[data-slot='table-cell']):nth-child(2) {
+    position:static;
+    box-shadow:none;
+  }
+  .customer-profile-toolbar { align-items:stretch; }
+  .customer-profile-toolbar .client-name-actions { justify-content:flex-end; }
   .about-system { padding:var(--space-4); }
   .responsive-table.client-table td[data-label='Telefone'], .responsive-table.client-table td[data-label='Vencimento'] { white-space:normal; }
 }

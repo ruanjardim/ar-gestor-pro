@@ -33,6 +33,7 @@ import { NotificationPreferences } from '@/components/dashboard/notification-pre
 import { PortfolioChart } from '@/components/finance/finance-charts';
 import { BillingWhatsAppDialog, type BillingWhatsAppDraft } from '@/app/billing-whatsapp-dialog';
 import { BrandLockup } from '@/components/brand-mark';
+import { ClientRegistryTable } from '@/components/clients/client-registry-table';
 import { AboutSystem, VersionLabel } from '@/components/release-info';
 import { OperationalTable, compareTableText, type TableOrdering } from '@/components/operational-table';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
@@ -61,6 +62,7 @@ type TeamData = { users:TeamUser[]; audit:AuditEntry[] };
 type ActivityFilter = 'all'|'clients'|'team';
 type Category = { id:number; name:string };
 type Client = BillingClient & {
+  taxId?:string|null; cpfCnpj?:string|null; email?:string|null;
   blockStatus:ClientBlockStatus; blockedAt:string|null; lastPaidAt:string|null;
   billingStatus:ClientBillingStatus; billingReason:string; billingStartedAt:string|null; billingEndsAt:string|null;
   phones:Array<ClientPhoneInput&{id:number}>;
@@ -709,23 +711,33 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     onOpenWhatsApp={()=>setView('whatsapp')}
   />;
 
-  const clientActions=(client:Client,hasBillingRelief:boolean,status:ReturnType<typeof clientDisplayStatus>,showBillingActions:boolean)=><div className="client-name-actions">
-    <Button size="sm" variant="outline" onClick={()=>openEditClient(client)}><Pencil/>Editar</Button>
+  const clientActions=(client:Client,hasBillingRelief:boolean,status:ReturnType<typeof clientDisplayStatus>,showBillingActions:boolean,inProfile=false)=>{
+    const closeProfile=()=>{if(inProfile)setCustomerOpen(false)};
+    return <div className="client-name-actions">
+    {!inProfile&&<Button size="sm" variant="outline" onClick={()=>openEditClient(client)}><Pencil/>Editar</Button>}
     {showBillingActions && <Button size="sm" variant="outline" disabled={!client.whatsapp&&!client.phone} onClick={()=>void openAssistedWhatsapp(client)}><MessageCircle/>WhatsApp</Button>}
     {showBillingActions && manageSubscriptions && <Button size="sm" variant="outline" onClick={()=>setSubscription({client,view:'renew'})}><CreditCard/>Receber e renovar</Button>}
     <DropdownMenu><DropdownMenuTrigger className="client-more-trigger" aria-label={`Mais ações para ${client.name}`}><MoreHorizontal/>Mais</DropdownMenuTrigger><DropdownMenuContent className="client-actions-dropdown" align="start">
       {manageSubscriptions&&<>
-        <DropdownMenuItem onClick={()=>setSubscription({client,view:'overview'})}><CreditCard/>Gerenciar assinatura</DropdownMenuItem>
-        <DropdownMenuItem onClick={()=>setSubscription({client,view:'advance'})}><WalletCards/>Registrar pagamento antecipado</DropdownMenuItem>
-        <DropdownMenuItem disabled={isBillingReliefActive(client)} onClick={()=>setSubscription({client,view:'renew'})}><RefreshCw/>Receber e renovar</DropdownMenuItem>
-        <DropdownMenuItem onClick={()=>openBillingRelief(client)}><Gift/>Gerenciar isenção</DropdownMenuItem>
+        <DropdownMenuItem onClick={()=>{closeProfile();setSubscription({client,view:'overview'})}}><CreditCard/>Gerenciar assinatura</DropdownMenuItem>
+        <DropdownMenuItem onClick={()=>{closeProfile();setSubscription({client,view:'advance'})}}><WalletCards/>Registrar pagamento antecipado</DropdownMenuItem>
+        <DropdownMenuItem disabled={isBillingReliefActive(client)} onClick={()=>{closeProfile();setSubscription({client,view:'renew'})}}><RefreshCw/>Receber e renovar</DropdownMenuItem>
+        <DropdownMenuItem onClick={()=>{closeProfile();openBillingRelief(client)}}><Gift/>Gerenciar isenção</DropdownMenuItem>
       </>}
-      <DropdownMenuItem disabled={client.canSendCharge===false} onClick={()=>void openAssistedWhatsapp(client)}><MessageCircle/>Preparar cobrança</DropdownMenuItem>
-      <DropdownMenuItem disabled={hasBillingRelief||status.key==='covered'} onClick={()=>setBlockingClient(client)}><Lock/>{client.blockStatus==='active'&&!status.isAutomaticBlock?'Bloqueio':'Gerenciar bloqueio'}</DropdownMenuItem>
+      <DropdownMenuItem disabled={client.canSendCharge===false} onClick={()=>{closeProfile();void openAssistedWhatsapp(client)}}><MessageCircle/>Preparar cobrança</DropdownMenuItem>
+      <DropdownMenuItem disabled={hasBillingRelief||status.key==='covered'} onClick={()=>{closeProfile();setBlockingClient(client)}}><Lock/>{client.blockStatus==='active'&&!status.isAutomaticBlock?'Bloqueio':'Gerenciar bloqueio'}</DropdownMenuItem>
       <DropdownMenuSeparator/>
-      <DropdownMenuItem variant="destructive" onClick={()=>{if(confirm(`Excluir ${client.name}?`))void mutate('deleteClient',{id:client.id})}}><Trash2/>Excluir cliente</DropdownMenuItem>
+      <DropdownMenuItem variant="destructive" onClick={()=>{if(confirm(`Excluir ${client.name}?`)){closeProfile();void mutate('deleteClient',{id:client.id})}}}><Trash2/>Excluir cliente</DropdownMenuItem>
     </DropdownMenuContent></DropdownMenu>
-  </div>;
+  </div>};
+  const clientProfileActions=(client:Client)=>{
+    const status=clientDisplayStatus(client);
+    const hasBillingRelief=status.key==='courtesy'||status.key==='exempt';
+    return <div className="customer-profile-toolbar">
+      <div><span>Cadastro individual</span><strong>Cliente #{client.id}</strong></div>
+      {clientActions(client,hasBillingRelief,status,false,true)}
+    </div>;
+  };
   const clientTable=(rows:Client[], emptyMessage = 'Nenhum cliente cadastrado ainda.', showBillingActions = false, integratedSearch = true)=><Panel>
     <OperationalTable rows={rows} ordering={clientOrdering} searchLabel="Buscar cliente por nome ou telefone"
       searchText={integratedSearch ? c=>[c.name,c.phone,c.whatsapp,...c.phones.map(phone=>phone.phone)].join(' ') : undefined}
@@ -750,7 +762,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
 
   const visibleClients = clientFilter === 'all' ? data.clients : counts[clientFilter];
   const clients = <>
-    <Heading icon={Users} id="client-list-title" title="Meus Clientes" subtitle="Clientes cadastrados nesta base privada" />
+    <Heading icon={Users} id="client-list-title" title="Meus Clientes" subtitle="Cadastro central de clientes desta empresa" />
     <div className="section-toolbar clients-toolbar">
       <div className="client-list-filter">
         <Field label="Filtrar por situação">
@@ -765,7 +777,14 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
         <Button onClick={openNewClient}><Plus/>Cadastrar Cliente</Button>
       </div>
     </div>
-    {clientTable(visibleClients, clientFilter === 'all' ? undefined : 'Nenhum cliente nesta situação.')}
+    <Panel className="client-registry-panel">
+      <ClientRegistryTable
+        rows={visibleClients}
+        ordering={clientOrdering}
+        emptyMessage={clientFilter === 'all' ? 'Nenhum cliente cadastrado ainda.' : 'Nenhum cliente nesta situação.'}
+        onOpen={openEditClient}
+      />
+    </Panel>
   </>;
   const categories=<><Heading icon={Tags} title="Categorias" subtitle="Organize seus clientes por serviço ou grupo"/><Panel><form className="inline-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createCategory',{name:f.get('name')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="name" placeholder="Nome da categoria" required/><Button type="submit"><Plus/>Criar categoria</Button></form><div className="chip-list">{data.categories.length?data.categories.map(c=><span className="category-chip" key={c.id}>{c.name}<button aria-label={'Excluir '+c.name} onClick={()=>void mutate('deleteCategory',{id:c.id})}><X/></button></span>):<p className="empty-copy">Nenhuma categoria criada ainda.</p>}</div></Panel></>;
   const search=<><Heading icon={Search} title="Busca Avançada" subtitle="Encontre clientes rapidamente com filtros"/><Panel><div className="filter-grid"><Field label="Nome, telefone, TV, app, MAC, chave ou observação"><Input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Digite para buscar"/></Field><Field label="Status"><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option>Todos</option><option>Cortesia</option><option>Isento</option><option>Pago</option><option>Cobertura paga</option><option>Pago antecipadamente</option><option>Carência 1/5</option><option>Carência 2/5</option><option>Carência 3/5</option><option>Carência 4/5</option><option>Carência 5/5</option><option>Bloqueio temporário</option><option>Bloqueio definitivo</option><option>Hoje</option><option>Próximo</option><option>Em dia</option></select></Field></div></Panel>{clientTable(filtered, 'Nenhum cliente encontrado.', false, false)}</>;
@@ -980,7 +999,16 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       onConfirmed={()=>{setWhatsappDraft(null);setNotice('Envio manual confirmado no histórico de cobranças.')}}/>}
     <Dialog open={customerOpen} onOpenChange={open=>{if(customerSaving||duplicateBusy)return;setCustomerOpen(open);if(!open)resetCustomerForm()}}>
       <DialogContent className="customer-dialog">
-        <DialogHeader><DialogTitle>Editar Cliente</DialogTitle><DialogDescription>Atualize os dados do cliente e salve as alterações.</DialogDescription></DialogHeader>
+        {view === 'clients' && editingClient ? <>
+          <DialogHeader>
+            <DialogTitle>{editingClient.name}</DialogTitle>
+            <DialogDescription>Cadastro #{editingClient.id}. Consulte os dados completos ou faça as alterações permitidas.</DialogDescription>
+          </DialogHeader>
+          {clientProfileActions(editingClient)}
+        </> : <DialogHeader>
+          <DialogTitle>Editar Cliente</DialogTitle>
+          <DialogDescription>Atualize os dados do cliente e salve as alterações.</DialogDescription>
+        </DialogHeader>}
         {editingClient && <form key={editingClient.id} className="stack-form" onSubmit={submitCustomer}>
           {customerContacts}
           {manageSubscriptions && <ClientCollectionSettings key={editingClient.id} id={editingClient.id} draftPhone={clientWhatsapp} />}

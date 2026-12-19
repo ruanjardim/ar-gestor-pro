@@ -1,5 +1,13 @@
 # Histórico de atualizações
 
+## [0.10.0] - 2026-12-19
+
+### Alterado
+
+- Meus Clientes usa uma tabela cadastral compacta com ID, nome, CPF/CNPJ, telefone principal, e-mail e vencimento. A ausência de um dado é indicada por um traço.
+- O nome e a linha abrem o cadastro individual, onde ficam a edição, os dados completos e as ações disponíveis para cada perfil.
+- A busca da carteira aceita nome, ID, telefone e, quando disponíveis, CPF/CNPJ e e-mail. Os filtros e a ordenação existentes continuam disponíveis.
+
 ## [0.9.0] - 2026-12-13
 
 ### Adicionado
