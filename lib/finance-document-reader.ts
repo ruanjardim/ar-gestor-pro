@@ -140,6 +140,81 @@ function accessKeyGroup(canvas: HTMLCanvasElement, word: OcrWord, threshold: num
   return tile;
 }
 
+function itemCells(canvas: HTMLCanvasElement, description: OcrWord, quantity: OcrWord) {
+  const left = Math.max(0, Math.round(description.x - canvas.width * .045));
+  const right = Math.min(canvas.width, Math.round(quantity.x + quantity.w));
+  const top = Math.max(0, Math.round(description.y - canvas.height * .035));
+  const width = right - left;
+  const height = Math.min(canvas.height - top, Math.round(canvas.height * .1));
+  if (width < 100 || height < 60) return null;
+  const pixels = canvas.getContext('2d', { willReadFrequently: true })!.getImageData(left, top, width, height).data;
+  const dark = (x: number, y: number) => pixels[(y * width + x) * 4] < 105;
+  const headerX = description.x + description.w / 2 - left;
+  const headerY = description.y + Math.min(description.h, canvas.height * .01) / 2 - top;
+  const lineScore = (y: number, slope: number) => {
+    let count = 0;
+    for (let x = 3; x < width; x += 4) if (dark(x, Math.round(y + slope * (x - headerX)))) count++;
+    return count / Math.ceil(width / 4);
+  };
+  let divider = 0, slope = 0, strength = .48;
+  for (let angle = -30; angle <= 30; angle++) {
+    const candidateSlope = angle / 250;
+    for (let y = Math.round(headerY + 4); y < headerY + canvas.height * .025; y++) {
+      const score = lineScore(y, candidateSlope);
+      if (score > strength) { divider = y; slope = candidateSlope; strength = score; }
+    }
+  }
+  if (!divider) return null;
+  const minimum = Math.round(canvas.height * .014);
+  const limit = Math.min(height - 1, divider + Math.round(canvas.height * .05));
+  let bottom = 0;
+  for (let y = divider + minimum; y < limit; y++) {
+    if (lineScore(y, slope) < .52) continue;
+    bottom = y;
+    for (let row = y + 1; row < Math.min(y + 4, limit); row++) {
+      if (lineScore(row, slope) > lineScore(bottom, slope)) bottom = row;
+    }
+    break;
+  }
+  if (!bottom) return null;
+  const bars: number[] = [];
+  for (let x = 0; x < width; x++) {
+    let black = 0;
+    for (let y = divider - minimum; y < bottom; y++) if (dark(x, Math.round(y + slope * (x - headerX)))) black++;
+    if (black < (bottom - divider + minimum) * .62) continue;
+    if ((bars.at(-1) ?? -20) < x - Math.max(6, Math.round(canvas.width * .007))) bars.push(x);
+  }
+  const afterHeader = bars.findIndex(x => x > headerX);
+  if (afterHeader < 1 || bars.length < afterHeader + 5) return null;
+  const bounds = bars.slice(afterHeader - 1, afterHeader + 5);
+  if (bounds.at(-1)! > quantity.x - left || bounds[1] - bounds[0] < (bounds[2] - bounds[1]) * 1.6) return null;
+
+  const cell = (index: number, threshold = index ? 0 : 135) => {
+    const x = bounds[index] + 5;
+    const w = bounds[index + 1] - x - 3;
+    const inset = index ? Math.round((bottom - divider) * .19) : 0;
+    const h = bottom - divider - 4 - inset * 2;
+    const tile = newDocumentCanvas((w + 16) * 2, (h + 14) * 2);
+    const ctx = tile.getContext('2d')!;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, tile.width, tile.height);
+    ctx.scale(2, 2);
+    for (let col = 0; col < w; col++) {
+      const y = Math.round(top + divider + 2 + inset + slope * (x + col - headerX));
+      ctx.drawImage(canvas, left + x + col, y, 1, h, 8 + col, 7, 1, h);
+    }
+    if (threshold) {
+      const raster = ctx.getImageData(0, 0, tile.width, tile.height);
+      for (let at = 0; at < raster.data.length; at += 4) {
+        raster.data.fill(raster.data[at] < threshold ? 0 : 255, at, at + 3);
+      }
+      ctx.putImageData(raster, 0, 0);
+    }
+    return tile;
+  };
+  return { cell };
+}
+
 function itemBand(canvas: HTMLCanvasElement, words: OcrWord[]) {
   const caption = danfeRegions(words, canvas.width, canvas.height).item;
   if (!caption) return null;
@@ -179,7 +254,7 @@ function itemBand(canvas: HTMLCanvasElement, words: OcrWord[]) {
     width: Math.round(quantity.x - canvas.width * .21 - Math.min(...names[0].words.map(word => word.x))),
     height: Math.round(canvas.height * .028),
   } : null;
-  return { board, fields, lineHeight, product, continuation };
+  return { board, fields, lineHeight, product, continuation, cells: itemCells(canvas, description, quantity) };
 }
 
 function documentLines(runs: TextRun[]) {
@@ -491,27 +566,64 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
                   } finally { tile.width = 0; tile.height = 0; }
                 }
               }
-              if (band.continuation && band.continuation.width > 40) {
-                const area = band.continuation;
-                const tile = cropped(image, area.x, area.y, area.width, area.height);
+              const area = band.continuation;
+              if (band.cells || (area && area.width > 40)) {
+                const tile = band.cells?.cell(0) ?? cropped(image, area!.x, area!.y, area!.width, area!.height);
                 try {
                   const details = await scan(tile, 'Lendo a descrição complementar', 88, 5, '6');
                   const rows = details.text.split(/\r?\n/).map(value => value.replace(/[|[\]]/g, ' ').trim()).filter(Boolean);
                   const [main, ...additional] = rows;
-                  const description = main && /^[\p{L}\d]/u.test(main) && /\p{L}{3}/u.test(main) ? main : '';
+                  let description = main && /^[\p{L}\d]/u.test(main) && /\p{L}{3}/u.test(main) ? main : '';
+                  if (band.cells && description) {
+                    const raw = band.cells.cell(0, 0);
+                    try {
+                      const model = spatialRows(details.words)[0]?.words.find(word => /^[\dOIS]{3,6}$/.test(word.text)
+                        && /\d/.test(word.text) && /[OIS]/.test(word.text));
+                      if (model) {
+                        const glyphs = cropped(raw, model.x - 2, model.y - 2, model.w + 4, model.h + 4);
+                        try {
+                          const read = await scan(glyphs, 'Conferindo a referência do produto', 90, 2, '7', '0123456789');
+                          const candidate = model.text.replace(/O/g, '0').replace(/I/g, '1').replace(/S/g, '5');
+                          if (read.text.trim() === candidate && read.confidence >= 50) description = description.replace(model.text, candidate);
+                        } finally { glyphs.width = 0; glyphs.height = 0; }
+                      }
+                      const notes = await scan(raw, 'Conferindo o complemento do item', 91, 2, '6');
+                      const continuation = notes.text.split(/\r?\n/).slice(1).map(value => value.trim()).filter(Boolean);
+                      if (continuation.length && /[\p{L}\d]{3}/u.test(continuation[0])) additional.splice(0, additional.length, ...continuation);
+                    } finally { raw.width = 0; raw.height = 0; }
+                  }
                   if (description && additional.some(value => /[\p{L}\d]{3}/u.test(value))) {
                     const firstWords = normalizeWord(line.description ?? '').split(/\s+/).slice(0, 2);
                     if (firstWords.every(word => word && normalizeWord(description).includes(word))) {
                       line.description = description.slice(0, 300);
-                      marks['items.0.description'] = details.confidence;
+                      marks['items.0.description'] = Math.min(details.confidence, 74);
                     }
-                    line.notes = additional.join(' ').slice(0, 400);
-                    marks['items.0.notes'] = Math.min(details.confidence, 74);
+                    line.notes = additional.join(' ').replace(/\s+/g, ' ').slice(0, 400);
+                    marks['items.0.notes'] = Math.min(details.confidence, 65);
                   }
                 } finally { tile.width = 0; tile.height = 0; }
               }
+              if (band.cells) {
+                const columns = [
+                  ['ncm', /^\d{8}$/, 0], ['cst', /^\d{2,3}$/, 0], ['cfop', /^[123567]\d{3}$/, 85], ['unit', /^[\p{L}]{1,6}$/u, 105],
+                ] as const;
+                for (const [index, [name, pattern, contrast]] of columns.entries()) {
+                  const tile = band.cells.cell(index + 1, contrast);
+                  try {
+                    const value = await scan(tile, 'Conferindo os campos fiscais do item', 93, 2, '7', name === 'unit' ? '' : '0123456789');
+                    const text = value.text.trim().replace(/[’']$/, '');
+                    if (pattern.test(text) && value.confidence >= 35) {
+                      line[name] = text;
+                      marks['items.0.' + name] = value.confidence;
+                    }
+                  } finally { tile.width = 0; tile.height = 0; }
+                }
+              }
               fields.fiscal.items = [line];
-              fields.description ||= line.description;
+              if (!fields.description || (fields.description.trim().split(/\s+/).length === 1 && line.description.includes(' '))) {
+                fields.description = line.description;
+                marks.description = marks['items.0.description'] ?? Math.min(first.confidence, 74);
+              }
               fields.confidence = { ...fields.confidence, ...marks };
             }
           } finally { band.board.width = 0; band.board.height = 0; }
