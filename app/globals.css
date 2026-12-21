@@ -705,9 +705,17 @@ select { width:100%; min-height:var(--control-height); padding:0 12px; border:1p
 .fiscal-item-table td { min-width:88px; vertical-align:top; }
 .fiscal-item-table td:nth-child(2) { min-width:215px; }
 .fiscal-item-edit { display:flex; gap:8px; flex-wrap:wrap; }
+.finance-print-report { display:none; }
 @media print {
   body:has(.fiscal-catalog) aside, body:has(.fiscal-catalog) nav, body:has(.fiscal-catalog) header,
   .fiscal-catalog > form, .fiscal-catalog > .enterprise-finance-actions, .fiscal-catalog > button { display:none !important; }
   .fiscal-catalog button { color:#161616; padding-inline:0; }
   .fiscal-table-scroll { overflow:visible; }
+  .enterprise-finance:has(.finance-print-report) > :not(.finance-print-report) { display:none!important; }
+  .finance-print-report { display:block; color:#111; background:#fff; }
+  .finance-print-report h2 { margin:1rem 0 .5rem; }
+  .finance-print-report table { width:100%; border-collapse:collapse; }
+  .finance-print-report th,.finance-print-report td { text-align:left; border-bottom:1px solid #ccc; padding:.35rem; }
+  .finance-print-report tr { break-inside:avoid; }
+  .finance-print-report thead { display:table-header-group; }
 }

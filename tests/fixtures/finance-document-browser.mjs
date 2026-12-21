@@ -57,7 +57,7 @@ const danfe = header('DANFE · NOTA FISCAL ELETRÔNICA', '<p>Documento auxiliar 
 
 export async function checkFinanceDocumentBrowser(browser, browserOrigin, ownerCookie) {
   const generator = await browser.newPage({ viewport: { width: 975, height: 780 } });
-  let digital, scanned, picture;
+  let digital, scanned, picture, thermal;
   try {
     await generator.setContent(boleto(true));
     digital = await generator.pdf({ format: 'A4' });
@@ -68,6 +68,12 @@ export async function checkFinanceDocumentBrowser(browser, browserOrigin, ownerC
     scanned = await generator.pdf({ format: 'A4' });
     await generator.setContent(danfe);
     picture = await generator.screenshot({ type: 'jpeg', quality: 84 });
+    await generator.setContent('<!doctype html><meta charset="utf-8"><style>body{margin:0}pre{width:580px;margin:0;padding:16px;background:#fff;color:#111;font:18px/1.5 monospace}</style><pre>' +
+      'CUPOM FISCAL · DANFE NFC-e\nLOJA FICTÍCIA DE TESTE\n' +
+      '001 Café moído\nQtde: 2 UN: PC Vl Unit: 17,50 Vl Total: 35,00\n' +
+      '002 Filtro de papel\nQtde: 3 UN: CX Vl Unit: 4,25 Vl Total: 12,75\n' +
+      'Valor total: R$ 47,75\nAMOSTRA SEM VALIDADE FISCAL</pre>');
+    thermal = await generator.locator('pre').screenshot({ type: 'png' });
   } finally { await generator.close(); }
   if (process.env.AR_GESTOR_DOCUMENT_SAMPLES) {
     const folder = process.env.AR_GESTOR_DOCUMENT_SAMPLES;
@@ -140,6 +146,22 @@ export async function checkFinanceDocumentBrowser(browser, browserOrigin, ownerC
     [scannedPdf, photo, { ...photo, action: 'Galeria de imagens' }, invoiceXml]);
   assert.ok(desktop.some(path => path.includes('/pdf/')));
   assert.ok(mobile.some(path => path.includes('/ocr/')));
+  const thermalContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, ignoreHTTPSErrors: true });
+  try {
+    await thermalContext.addCookies([{ name: 'ar_session', value: ownerCookie.slice('ar_session='.length), url: browserOrigin, httpOnly: true, secure: true }]);
+    const page = await thermalContext.newPage();
+    await page.goto(browserOrigin + '/dashboard?financeiro=documents');
+    await page.getByRole('button', { name: 'Digitalizar documento', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Digitalizar documento' });
+    const chooser = page.waitForEvent('filechooser');
+    await dialog.getByRole('button', { name: 'Galeria de imagens' }).click();
+    await (await chooser).setFiles({ name: 'cupom-termico-qa.png', mimeType: 'image/png', buffer: thermal });
+    assert.equal(await dialog.getByLabel('Tipo de documento', { exact: true }).inputValue({ timeout: 60_000 }), 'coupon');
+    const total = label => dialog.getByLabel(label, { exact: true }).inputValue();
+    assert.equal(await total('Valor total do item 1'), '35,00');
+    assert.equal(await total('Valor total do item 2'), '12,75');
+  } finally { await thermalContext.close(); }
+  await checkFinanceReports(browser, browserOrigin, ownerCookie);
   const realPhoto = process.env.AR_GESTOR_TELMAX_PHOTO;
   if (realPhoto) {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
@@ -167,18 +189,82 @@ export async function checkFinanceDocumentBrowser(browser, browserOrigin, ownerC
         key: await read('Chave de acesso da nota fiscal'), protocol: await read('Protocolo de autorização'),
         code: await valueIfPresent('Código do item 1'), product: await valueIfPresent('Produto ou serviço do item 1'),
         quantity: await valueIfPresent('Quantidade do item 1'), unit: await valueIfPresent('Valor unitário do item 1'),
+        itemTotal: await valueIfPresent('Valor total do item 1'),
       };
       const expected = {
         supplier: 'TELMAX SECURITY E TELEFONIA LTDA', taxId: '13223031000587', number: '57019', series: '1',
         issueDate: '2026-09-24', total: '89,25', freight: '0,00', icms: '17,85',
         key: '33260913223031000587550010000570191239958290', protocol: '233260456239029',
-        code: '3209', product: 'SENSOR ATIVO', quantity: '1', unit: '89,25',
+        code: '3209', product: 'SENSOR ATIVO', quantity: '1', unit: '89,25', itemTotal: '89,25',
       };
       const passing = Object.keys(expected).filter(key => key === 'product'
         ? actual.product.toUpperCase().includes(expected.product) : actual[key] === expected[key]);
+      const complementaryText = await valueIfPresent('Dados adicionais do item 1');
       if (process.env.AR_GESTOR_DOCUMENT_SAMPLES) await writeFile(join(process.env.AR_GESTOR_DOCUMENT_SAMPLES, 'telmax-validacao.json'),
-        JSON.stringify({ elapsedMs, expected, actual, matchedFields: passing, totalFields: Object.keys(expected).length, savedToFinance: false }, null, 2) + '\n');
+        JSON.stringify({ elapsedMs, expected, actual, matchedFields: passing, totalFields: Object.keys(expected).length,
+          complementaryText, complementaryTextFullyVerified: false, savedToFinance: false }, null, 2) + '\n');
       assert.equal(passing.length, Object.keys(expected).length, 'Telmax: campos não confirmados ' + Object.keys(expected).filter(key => !passing.includes(key)).join(', '));
     } finally { await context.close(); }
   }
+}
+
+async function checkFinanceReports(browser, origin, cookie) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true, ignoreHTTPSErrors: true });
+  try {
+    await context.addCookies([{ name: 'ar_session', value: cookie.slice('ar_session='.length), url: origin, httpOnly: true, secure: true }]);
+    const page = await context.newPage();
+    await page.goto(origin + '/dashboard?financeiro=documents');
+    await page.getByRole('heading', { name: 'Documentos Fiscais' }).waitFor();
+    await page.getByRole('button', { name: 'QA0014', exact: true }).waitFor();
+    const fiscalPdf = await printFinanceReport(page, 'Imprimir relatório');
+    assert.match(fiscalPdf.parsed, /QA0014.*11,25/s);
+    await page.getByRole('button', { name: 'Inteligência de Negócios', exact: true }).click();
+    await page.getByRole('heading', { name: 'Evolução mensal das despesas' }).waitFor();
+    await page.getByRole('heading', { name: 'Previsão de recebimentos' }).waitFor();
+    const reports = page.getByRole('button', { name: 'Relatórios financeiros', exact: true });
+    if (!(await reports.isVisible())) await page.getByRole('button', { name: 'Financeiro', exact: true }).click();
+    await reports.click();
+    await page.getByRole('button', { name: 'Imprimir relatório financeiro' }).waitFor();
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Fluxo de caixa', exact: true }).last().click();
+    assert.match((await download).suggestedFilename(), /fluxo-de-caixa\.csv$/);
+    const { pdf, parsed } = await printFinanceReport(page, 'Imprimir relatório financeiro');
+    assert.match(parsed, /Relatório\s+fi\s*nanceiro\b/);
+    assert.match(parsed, /Resultado operacional gerencial/);
+    assert.match(parsed, /Contas a pagar e receber no período/);
+    assert.match(parsed, /Pagamentos previstos/);
+    await page.getByRole('button', { name: 'DRE Gerencial', exact: true }).click();
+    await page.getByLabel('Regime da DRE').selectOption('cash');
+    const drePdf = await printFinanceReport(page, 'Imprimir DRE');
+    assert.match(drePdf.parsed, /DRE Gerencial/);
+    assert.match(drePdf.parsed, /Regime de caixa/);
+    if (process.env.AR_GESTOR_DOCUMENT_SAMPLES) {
+      const folder = process.env.AR_GESTOR_DOCUMENT_SAMPLES;
+      await Promise.all([writeFile(join(folder, 'relatorio-financeiro-qa.pdf'), pdf),
+        writeFile(join(folder, 'relatorio-fiscal-qa.pdf'), fiscalPdf.pdf), writeFile(join(folder, 'dre-qa.pdf'), drePdf.pdf)]);
+    }
+  } finally { await context.close(); }
+}
+
+async function printFinanceReport(page, button) {
+  await page.evaluate(() => { window.print = () => { document.body.dataset.qaPrinted = 'yes'; }; });
+  await page.getByRole('button', { name: button, exact: true }).click();
+  await page.waitForFunction(() => document.body.dataset.qaPrinted === 'yes');
+  await page.evaluate(() => { delete document.body.dataset.qaPrinted; });
+  const pdf = await page.pdf({ format: 'A4' });
+  const parsed = await page.evaluate(async bytes => {
+    const lib = await import('/document-tools/v2/pdf/pdf.module.js');
+    lib.GlobalWorkerOptions.workerSrc = '/document-tools/v2/pdf/pdf.worker.module.js';
+    const task = lib.getDocument({ data: new Uint8Array(bytes) });
+    try {
+      const file = await task.promise;
+      const pages = [];
+      for (let i = 1; i <= file.numPages; i++) {
+        const content = await (await file.getPage(i)).getTextContent();
+        pages.push(content.items.map(item => item.str ?? '').join(' '));
+      }
+      return pages.join(' ');
+    } finally { await task.destroy(); }
+  }, Array.from(pdf));
+  return { pdf, parsed };
 }

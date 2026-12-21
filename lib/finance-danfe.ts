@@ -28,6 +28,42 @@ export function fiscalKeyFromCodes(codes: string[]) {
   return '';
 }
 
+export function readThermalItems(text: string): FiscalItem[] {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const items: FiscalItem[] = [];
+  let pending: { code: string; description: string } | null = null;
+  let columnHeader = false;
+  for (const line of lines) {
+    const label = clean(line);
+    if (/^(?:QTD\.? TOTAL DE ITENS|VALOR TOTAL|VALOR A PAGAR|FORMA DE PAGAMENTO|INFORMACAO DOS TRIBUTOS)/.test(label)) break;
+    if (/\bCOD(?:IGO)?\b.*\bDESCRICAO\b.*\bQT(?:D|DE)\b.*\bUNIT\b.*\bTOTAL\b/.test(label)) {
+      columnHeader = true;
+      continue;
+    }
+    const compact = columnHeader && /^(\d[\w.-]{0,24})\s+(.+?)\s+(\d+(?:[,.]\d+)?)\s+([\p{L}]{1,7})\s+(\d+[,.]\d{2,10})\s+(\d+[,.]\d{2})$/u.exec(line);
+    if (compact) {
+      const [, code, description, quantity, unit, unitPrice, total] = compact;
+      items.push({ code, description: description.slice(0, 300), unit, quantity: fiscalDecimal(quantity, 10),
+        unitPrice: fiscalDecimal(unitPrice, 10), total: fiscalDecimal(total) });
+      pending = null;
+      if (items.length >= 100) break;
+      continue;
+    }
+    const amounts = /\b(?:QTD|QTDE|QUANTIDADE)\.?\s*:?\s*(\d+(?:[,.]\d+)?)\s+(?:UN(?:IDADE)?\.?\s*:?\s*([\p{L}]{1,7})\s+)?(?:V[L1I]|VLR|VALOR)\.?\s*UNIT(?:ARIO)?\.?\s*:?\s*(?:R\$\s*)?(\d+[,.]\d{2,10})\s+(?:V[L1I]|VLR|VALOR)\.?\s*TOTAL\s*:?\s*(?:R\$\s*)?(\d+[,.]\d{2})\b/iu.exec(label);
+    const prelude = amounts ? line.slice(0, amounts.index).trim() : line;
+    const header = /^(?:COD(?:IGO)?\.?\s*:?\s*)?([A-Z0-9][A-Z0-9.-]{0,24})\s+(.{3,})$/i.exec(prelude);
+    if (header && /\d/.test(header[1]) && /\p{L}{2}/u.test(header[2]) && !/^\d{2}[-/.]\d/.test(header[1])) {
+      pending = { code: header[1], description: header[2].slice(0, 300) };
+    }
+    if (!amounts || !pending) continue;
+    items.push({ ...pending, quantity: fiscalDecimal(amounts[1], 10), unit: amounts[2],
+      unitPrice: fiscalDecimal(amounts[3], 10), total: fiscalDecimal(amounts[4]) });
+    pending = null;
+    if (items.length >= 100) break;
+  }
+  return items;
+}
+
 export function danfeRegions(words: OcrWord[], width: number, height: number) {
   const rows = spatialRows(words);
   const key = rows.find(row => /CHAVE\s+DE\s+ACESSO/i.test(clean(joined(row.words))) && row.y < height / 3);
@@ -203,6 +239,7 @@ export function readDanfeLayout(fields: RecognizedDocumentFields, words: OcrWord
   if (!result.total && total) { result.total = total.value; confidence.total = total.confidence; }
   const productHeader = texts.findIndex(line => /NCM|CSOSN/.test(clean(line)) && /QUANT|CFOP|UNITARIO/.test(clean(line)));
   if (productHeader >= 0) fiscal.items = fiscalTable(rows[productHeader].words, rows.slice(productHeader + 1));
+  if (result.kind === 'coupon' && !fiscal.items.length) fiscal.items = readThermalItems(texts.join('\n'));
   if (taxes >= 0 && keyRegion) {
     const afterTax = rows.slice(taxes + 1, taxes + 11);
     const values = afterTax.flatMap(row => row.words).filter(word => money(word));

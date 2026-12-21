@@ -74,7 +74,7 @@ function possibleKeys(groups: string[][]) {
 }
 
 function printedEight(canvas: HTMLCanvasElement, group: OcrWord, digit: number) {
-  const advance = group.w / 4;
+  const advance = group.w / group.text.length;
   const width = Math.round(advance) + 2, height = group.h + 4;
   const pixels = canvas.getContext('2d', { willReadFrequently: true })!
     .getImageData(Math.round(group.x + digit * advance) - 1, group.y - 2, width, height).data;
@@ -173,7 +173,13 @@ function itemBand(canvas: HTMLCanvasElement, words: OcrWord[]) {
   const names = spatialRows(productWords).slice(0, 3);
   const product = names[0] ? names.slice(0, 2).flatMap(row => row.words).filter(word => /[\p{L}\d]/u.test(word.text))
     .map(word => word.text).join(' ').replace(/[|[\]]/g, '').trim() : '';
-  return { board, fields, lineHeight, product };
+  const continuation = names[0] ? {
+    x: Math.max(0, Math.round(Math.min(...names[0].words.map(word => word.x)) - 4)),
+    y: Math.round(Math.min(...names[0].words.map(word => word.y))),
+    width: Math.round(quantity.x - canvas.width * .21 - Math.min(...names[0].words.map(word => word.x))),
+    height: Math.round(canvas.height * .028),
+  } : null;
+  return { board, fields, lineHeight, product, continuation };
 }
 
 function documentLines(runs: TextRun[]) {
@@ -450,7 +456,13 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
                   ? await scan(band.board, 'Conferindo o código do produto', 73, 3, '6', '0123456789',
                     { left: 30, top: index * band.lineHeight, width: 93, height: band.lineHeight - 13 })
                   : await scan(tile, 'Conferindo valores da tabela', 73 + index * 3, 3, '6', '0123456789,. ');
-                const value = recognized.text.trim();
+                let value = recognized.text.trim();
+                if (name === 'total' && recognized.words.length === 1 && fields.fiscal.totals.products?.length === value.length) {
+                  const printed = fields.fiscal.totals.products;
+                  const differing = value.split('').flatMap((digit, index) => digit !== printed[index] ? [index] : []);
+                  if (differing.length === 1 && printed[differing[0]] === '8' && /^[0-9]+,\d{2}$/.test(value)
+                    && printedEight(tile, recognized.words[0], differing[0])) value = printed;
+                }
                 const accepted = name === 'code' ? /^\d{2,15}$/.test(value)
                   : name === 'quantity' ? /^\d+(?:[,.]\d+)?$/.test(value) : /^\d+[,.]\d{2,10}$/.test(value);
                 if (accepted) {
@@ -460,7 +472,44 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
               } finally { tile.width = 0; tile.height = 0; }
             }
             if (line.description && (line.code || line.quantity || line.unitPrice)) {
-              if (line.total && fields.fiscal.totals.products && line.total !== fields.fiscal.totals.products) delete line.total;
+              const productTotal = fields.fiscal.totals.products;
+              if (productTotal && line.total !== productTotal) {
+                delete line.total;
+                delete marks['items.0.total'];
+                const at = band.fields.findIndex(field => field.name === 'total');
+                for (const threshold of [0, 85, 115]) {
+                  const tile = threshold ? isolatedNumber(band.board, 29, at * band.lineHeight, 102, band.lineHeight, threshold)
+                    : cropped(band.board, 38, at * band.lineHeight + 21, 91, band.lineHeight - 25);
+                  try {
+                    const localized = await scan(tile, 'Conferindo o total impresso da linha', 85, 3, '6', '0123456789,. ');
+                    const printed = localized.text.trim();
+                    if (/^\d+[,.]\d{2}$/.test(printed) && fiscalDecimal(printed) === productTotal) {
+                      line.total = fiscalDecimal(printed);
+                      marks['items.0.total'] = localized.confidence;
+                      break;
+                    }
+                  } finally { tile.width = 0; tile.height = 0; }
+                }
+              }
+              if (band.continuation && band.continuation.width > 40) {
+                const area = band.continuation;
+                const tile = cropped(image, area.x, area.y, area.width, area.height);
+                try {
+                  const details = await scan(tile, 'Lendo a descrição complementar', 88, 5, '6');
+                  const rows = details.text.split(/\r?\n/).map(value => value.replace(/[|[\]]/g, ' ').trim()).filter(Boolean);
+                  const [main, ...additional] = rows;
+                  const description = main && /^[\p{L}\d]/u.test(main) && /\p{L}{3}/u.test(main) ? main : '';
+                  if (description && additional.some(value => /[\p{L}\d]{3}/u.test(value))) {
+                    const firstWords = normalizeWord(line.description ?? '').split(/\s+/).slice(0, 2);
+                    if (firstWords.every(word => word && normalizeWord(description).includes(word))) {
+                      line.description = description.slice(0, 300);
+                      marks['items.0.description'] = details.confidence;
+                    }
+                    line.notes = additional.join(' ').slice(0, 400);
+                    marks['items.0.notes'] = Math.min(details.confidence, 74);
+                  }
+                } finally { tile.width = 0; tile.height = 0; }
+              }
               fields.fiscal.items = [line];
               fields.description ||= line.description;
               fields.confidence = { ...fields.confidence, ...marks };

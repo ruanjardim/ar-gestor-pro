@@ -3,6 +3,7 @@ import test from 'node:test';
 import { interpretDocumentText, parseNFeXml, documentTaxId, isDocumentCashOperation, needsDocumentPaymentProof } from '../lib/finance-document-fields.ts';
 import { parseBoletoCode } from '../lib/finance-document-boleto.ts';
 import { validFiscalAccessKey, validFiscalTaxId } from '../lib/finance-fiscal-fields.ts';
+import { readThermalItems } from '../lib/finance-danfe.ts';
 
 const key = '35261212345678000190550010000000421000000001';
 const xml = '<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe Id="NFe' + key + '">' +
@@ -144,4 +145,23 @@ void test('validação fiscal distingue comprimentos, repetição e dígitos ver
   const candidates = Array.from({ length: 10 }, (_, digit) => key.slice(0, -1) + digit);
   assert.equal(candidates.filter(validFiscalAccessKey).length, 1);
   assert.equal(validFiscalAccessKey('0'.repeat(44)), false);
+});
+
+void test('leitura térmica associa valores impressos a dois produtos e ignora o resumo do pagamento', () => {
+  const items = readThermalItems('DANFE NFC-e\n001 Café moído\nQtde: 2 UN: PC Vl Unit: 17,50 Vl Total: 35,00\n' +
+    '002 Filtro de papel Qtde: 3 UN: CX Vl Unit: 4,25 Vl Total: 12,75\nValor total 47,75\n');
+  assert.deepEqual(items.map(item => [item.code, item.description, item.quantity, item.unitPrice, item.total]),
+    [['001', 'Café moído', '2', '17,50', '35,00'], ['002', 'Filtro de papel', '3', '4,25', '12,75']]);
+  assert.deepEqual(readThermalItems('001 Produto\nQtde: 2 UN: PC Vl Unit: 17,50'), []);
+  assert.deepEqual(readThermalItems('Código Descrição Qtde UN Vl Unit Vl Total\n031 Café moído 2 UN 17,50 35,00').map(item => item.total), ['35,00']);
+});
+
+void test('NFC-e modelo 65 preserva dois itens, totais de linha e descrição complementar no XML', () => {
+  const sample = xml.replace('<mod>55</mod>', '<mod>65</mod>').replace('<det><prod><vProd>900.00</vProd></prod></det>',
+    '<det><prod><cProd>01</cProd><vProd>75.00</vProd></prod><infAdProd>Lote de teste</infAdProd></det>' +
+    '<det><prod><cProd>02</cProd><vProd>55.00</vProd></prod></det>');
+  const fields = parseNFeXml(sample);
+  assert.equal(fields.kind, 'coupon');
+  assert.deepEqual(fields.fiscal?.items.map(item => [item.code, item.total, item.notes ?? '']),
+    [['01', '75,00', 'Lote de teste'], ['02', '55,00', '']]);
 });

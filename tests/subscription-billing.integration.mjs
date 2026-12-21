@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 import { addDaysToDateKey, addMonthsToDateKey, saoPauloDateKey } from '../lib/business-date.ts';
-import { accountsBalances, preparedFinance } from '../lib/finance-analytics.ts';
+import { accountsBalances, businessIntelligence, cashProjection, executiveFinance, financePeriod, preparedFinance } from '../lib/finance-analytics.ts';
 import { financialResult } from '../lib/enterprise-finance.ts';
 import { appRecovery, licenseEnd } from '../lib/app-license.ts';
 import { collectionLocalTime, collectionMoney } from '../lib/whatsapp-collection-rules.ts';
@@ -1237,6 +1237,8 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       const ledgerCount = async () => (await conn.execute('SELECT COUNT(*) AS total FROM financial_transactions WHERE organization_id=11'))[0][0].total;
       const baseline = await balance();
       const count = await ledgerCount();
+      const getSnapshot = async () => (await withOwner('/api/finance/enterprise')).body;
+      const beforeSnapshot = await getSnapshot();
       const fiscal = { identity: { series: '7' }, issuer: { name: 'Comércio QA Central Fiscal' },
         recipient: { name: 'Empresa 11' }, totals: { products: '100,00' },
         items: [{ code: 'AR-L012', description: 'Material de expediente', quantity: '2', total: '100,00' }] };
@@ -1297,9 +1299,36 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       good(await save({ mode: 'postMovement', fields: paidFields, cashConfirmed: true, proofType: 'transfer', proofConfirmed: true,
         accountId: cashier?.id }, paid, owner, proof));
       assert.equal(await balance(), baseline - 11.25);
+      const snapshot = await getSnapshot();
+      const model = preparedFinance(snapshot);
+      const beforeModel = preparedFinance(beforeSnapshot);
+      const bounds = financePeriod('month', today.slice(0, 7), today);
+      const beforeBi = businessIntelligence(beforeSnapshot, beforeModel, bounds.start, bounds.next, '', '').periods[0];
+      const bi = businessIntelligence(snapshot, model, bounds.start, bounds.next, '', '').periods[0];
+      const beforeExecutive = executiveFinance(beforeModel, bounds, today);
+      const executive = executiveFinance(model, bounds, today);
+      assert.equal(bi.expense - (beforeBi.expense ?? 0), 1125);
+      assert.equal(bi.result - (beforeBi.result ?? 0), -1125);
+      assert.equal(bi.balance - (beforeBi.balance ?? 0), -1125);
+      assert.equal(executive.balance - beforeExecutive.balance, -1125);
+      const account = cashier?.id ?? 0;
+      assert.equal((accountsBalances(model.cash, today).get(account) ?? 0) - (accountsBalances(beforeModel.cash, today).get(account) ?? 0), -1125);
+      const dre = financialResult(executive.selected);
+      assert.equal(dre.expense - beforeExecutive.result.expense, 1125);
+      assert.ok(linked.transactions.every(item => executive.payables.some(title => title.entry?.id === item.id)));
+      assert.ok(executive.receivables.some(title => title.description === 'Recebível QA Central Fiscal' && title.openCents === 10000));
+      const forecast = view => cashProjection(view.cash, view.titles, bounds.start, addMonthsToDateKey(bounds.next, 1), today)
+        .reduce((sums, month) => [sums[0] + month.expectedReceipts, sums[1] + month.expectedPayments], [0, 0]);
+      const [receiptsBefore, paymentsBefore] = forecast(beforeModel);
+      const [receiptsAfter, paymentsAfter] = forecast(model);
+      assert.deepEqual([receiptsAfter - receiptsBefore, paymentsAfter - paymentsBefore], [10000, 10000]);
       const [expense] = await listed('q=QA0014&financial=realized');
       const expenseDetails = (await withOwner(api + '?fiscal=' + expense.id)).body;
       const payment = expenseDetails.transactions[0].id;
+      good(await withOwner('/api/finance/enterprise', { action: 'reconcile', id: payment, requestId: randomUUID(),
+        transactionDate: today, reference: 'Extrato fiscal QA' }));
+      assert.equal((await getSnapshot()).entries.find(entry => entry.id === payment).details.reconciliationReference, 'Extrato fiscal QA');
+      assert.equal(await balance(), baseline - 11.25);
       const attachment = makePdf('documento fiscal adicional da despesa QA');
       good(await save({ mode: 'linkPayment', targetId: payment, fields: { ...fields, number: 'QA0015', total: '11,25' } }, attachment));
       assert.equal(await balance(), baseline - 11.25);

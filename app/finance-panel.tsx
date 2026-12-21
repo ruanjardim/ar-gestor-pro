@@ -333,6 +333,8 @@ function Reports({ data, model, accounts, bounds, isDre }: ModelProps & { bounds
   const exportDre = () => downloadFinanceCsv('dre-gerencial', ['Indicador', 'Valor (R$)'], reportLines.map(([label, cents]) => [label, cents / 100]));
   const titles = model.titles.filter(title => inWindow(title.dueDate, bounds.start, bounds.next) && match(title.entry));
   const cash = model.cash.filter(line => inWindow(line.date, bounds.start, bounds.next) && match(line.entry));
+  const projected = cashProjection(model.cash.filter(line => match(line.entry)), model.titles.filter(title => match(title.entry)),
+    bounds.start, bounds.next, data.today);
   return <>
     <div className="enterprise-finance-filters">
       <FinanceField label="Regime da DRE"><select value={regime} onChange={event => setRegime(event.target.value === 'cash' ? 'cash' : 'accrual')}>
@@ -347,17 +349,38 @@ function Reports({ data, model, accounts, bounds, isDre }: ModelProps & { bounds
         <div><dt>Margem operacional</dt><dd>{result.margin === null ? '—' : percentLabel(result.margin)}</dd></div>
       </dl> : <EmptyFinance>Sem receitas, custos ou despesas para apurar neste período.</EmptyFinance>)}
       <div className="enterprise-finance-actions">
+        <Button variant="outline" onClick={() => window.print()}>{isDre ? 'Imprimir DRE' : 'Imprimir relatório financeiro'}</Button>
         <Button variant="outline" onClick={exportDre} disabled={!selected.some(line => ['income', 'expense', 'cost'].includes(line.type))}><Download/>DRE em CSV</Button>
         {!isDre && <>
           <Button variant="outline" onClick={() => titleExport('contas-a-receber', titles.filter(isReceivable), model.names)} disabled={!titles.some(isReceivable)}><Download/>Contas a receber</Button>
           <Button variant="outline" onClick={() => titleExport('contas-a-pagar', titles.filter(title => !isReceivable(title)), model.names)} disabled={!titles.some(title => !isReceivable(title))}><Download/>Contas a pagar</Button>
           <Button variant="outline" onClick={() => lineExport('movimentacoes-financeiras', cash, accounts, model.names)} disabled={!cash.length}><Download/>Movimentações</Button>
           <Button variant="outline" onClick={() => downloadFinanceCsv('fluxo-de-caixa', ['Mês', 'Entradas (R$)', 'Saídas (R$)', 'Recebimentos previstos (R$)', 'Pagamentos previstos (R$)', 'Saldo projetado (R$)'],
-            cashProjection(model.cash.filter(line => match(line.entry)), model.titles.filter(title => match(title.entry)), bounds.start, bounds.next, data.today).map(row =>
+            projected.map(row =>
               [row.start, row.receipts / 100, row.payments / 100, row.expectedReceipts / 100, row.expectedPayments / 100, row.expectedBalance === null ? '' : row.expectedBalance / 100]))}><Download/>Fluxo de caixa</Button>
         </>}
       </div>
     </FinanceCard>
+    <section className="finance-print-report" aria-label={isDre ? 'DRE para impressão' : 'Relatório financeiro para impressão'}>
+      <h1>{isDre ? 'DRE Gerencial' : 'Relatório financeiro'}</h1>
+      <p>{data.organizationName} · {dateLabel(bounds.start)} a {dateLabel(addDaysToDateKey(bounds.next, -1))}</p>
+      <h2>{regime === 'cash' ? 'Regime de caixa' : 'Regime de competência'}</h2>
+      <table><thead><tr><th>Indicador</th><th>Valor</th></tr></thead>
+        <tbody>{reportLines.map(([label, value]) => <tr key={label}><td>{label}</td><td>{centsMoney(value)}</td></tr>)}</tbody></table>
+      {!isDre && <>
+        <h2>Contas a pagar e receber no período</h2>
+        <table><thead><tr><th>Vencimento</th><th>Descrição</th><th>Em aberto</th></tr></thead><tbody>
+          {titles.filter(title => title.openCents > 0).map(title => <tr key={title.id}>
+            <td>{dateLabel(title.dueDate)}</td><td>{title.description}</td><td>{centsMoney(title.openCents)}</td>
+          </tr>)}
+        </tbody></table>
+        <h2>Fluxo de caixa</h2>
+        <table><thead><tr><th>Período</th><th>Entradas</th><th>Saídas</th><th>Recebimentos previstos</th><th>Pagamentos previstos</th></tr></thead><tbody>
+          {projected.map(row => <tr key={row.start}><td>{monthLabel(row.start)}</td><td>{centsMoney(row.receipts)}</td>
+            <td>{centsMoney(row.payments)}</td><td>{centsMoney(row.expectedReceipts)}</td><td>{centsMoney(row.expectedPayments)}</td></tr>)}
+        </tbody></table>
+      </>}
+    </section>
   </>;
 }
 
