@@ -695,3 +695,19 @@ select { width:100%; min-height:var(--control-height); padding:0 12px; border:1p
   .dashboard-content { width:100%; padding:20px; }
   .content-card,.summary-strip span { break-inside:avoid; border:1px solid #ddd; background:var(--white)!important; color:#111!important; }
 }
+.fiscal-catalog,.fiscal-details,.fiscal-filter-grid { display:grid; gap:12px; min-width:0; }
+.fiscal-filter-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); align-items:end; }
+.fiscal-filter-grid details,.fiscal-details details { border:1px solid var(--border); border-radius:var(--radius); padding:10px; min-width:0; }
+.fiscal-filter-grid summary,.fiscal-details summary { cursor:pointer; font-weight:650; margin-bottom:8px; }
+.fiscal-table-scroll { max-width:100%; overflow-x:auto; }
+.fiscal-table-scroll td small { display:block; padding-inline:12px; color:var(--muted-foreground); }
+.fiscal-item-table { min-width:1000px; }
+.fiscal-item-table td { min-width:88px; vertical-align:top; }
+.fiscal-item-table td:nth-child(2) { min-width:215px; }
+.fiscal-item-edit { display:flex; gap:8px; flex-wrap:wrap; }
+@media print {
+  body:has(.fiscal-catalog) aside, body:has(.fiscal-catalog) nav, body:has(.fiscal-catalog) header,
+  .fiscal-catalog > form, .fiscal-catalog > .enterprise-finance-actions, .fiscal-catalog > button { display:none !important; }
+  .fiscal-catalog button { color:#161616; padding-inline:0; }
+  .fiscal-table-scroll { overflow:visible; }
+}

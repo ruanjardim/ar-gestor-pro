@@ -5,6 +5,7 @@ import {
   double,
   index,
   int,
+  mediumtext,
   mysqlTable,
   primaryKey,
   text,
@@ -504,6 +505,61 @@ export const financeDocumentDetails = mysqlTable('finance_document_details', {
   index('idx_finance_document_access').on(table.organizationId, table.accessKey),
   index('idx_finance_document_pix').on(table.organizationId, table.pixId),
   index('idx_finance_document_number').on(table.organizationId, table.documentNumber),
+]);
+
+export const financeFiscalDocuments = mysqlTable('finance_fiscal_documents', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  receiptId: int('receipt_id').references(() => financeReceipts.id),
+  status: varchar('status', { length: 16 }).notNull(),
+  kind: varchar('kind', { length: 16 }).notNull(),
+  direction: varchar('direction', { length: 12 }).notNull(),
+  name: varchar('name', { length: 191 }).notNull(),
+  mime: varchar('mime', { length: 64 }).notNull(),
+  sha256: varchar('sha256', { length: 64 }).notNull(),
+  uniqueFiscalKey: varchar('unique_fiscal_key', { length: 128 }),
+  issueDate: varchar('issue_date', { length: 10 }).notNull(),
+  amountCents: bigint('amount_cents', { mode: 'number' }),
+  taxId: varchar('tax_id', { length: 14 }).notNull(),
+  number: varchar('document_number', { length: 40 }).notNull(),
+  party: varchar('party', { length: 150 }).notNull(),
+  accessKey: varchar('access_key', { length: 44 }).notNull(),
+  categoryId: int('category_id'),
+  costCenterId: int('cost_center_id'),
+  clientId: int('client_id'),
+  fields: text('fields').notNull(),
+  items: mediumtext('items').notNull(),
+  bytes: receiptBytes('bytes'),
+  revision: int('revision').notNull(),
+  addedBy: int('added_by').references(() => users.id, { onDelete: 'set null' }),
+  addedAt: varchar('added_at', { length: 35 }).notNull(),
+  updatedAt: varchar('updated_at', { length: 35 }).notNull(),
+}, (table) => [
+  uniqueIndex('idx_fiscal_org_file').on(table.organizationId, table.sha256),
+  uniqueIndex('idx_fiscal_org_identity').on(table.organizationId, table.uniqueFiscalKey),
+  index('idx_fiscal_org_issue').on(table.organizationId, table.issueDate, table.id),
+]);
+
+export const financeFiscalDocumentEvents = mysqlTable('finance_fiscal_document_events', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  documentId: int('document_id').notNull().references(() => financeFiscalDocuments.id),
+  revision: int('revision').notNull(),
+  actorId: int('actor_id').references(() => users.id, { onDelete: 'set null' }),
+  action: varchar('action', { length: 24 }).notNull(),
+  at: varchar('created_at', { length: 35 }).notNull(),
+  snapshot: text('snapshot').notNull(),
+  items: mediumtext('items').notNull(),
+}, (table) => [uniqueIndex('idx_fiscal_event_revision').on(table.organizationId, table.documentId, table.revision)]);
+
+export const financeFiscalDocumentLinks = mysqlTable('finance_fiscal_document_links', {
+  id: int('id').autoincrement().primaryKey(),
+  organizationId: int('organization_id').notNull(),
+  documentId: int('document_id').notNull().references(() => financeFiscalDocuments.id),
+  transactionId: int('transaction_id').notNull().references(() => financialTransactions.id),
+}, (table) => [
+  uniqueIndex('idx_fiscal_document_title').on(table.organizationId, table.documentId, table.transactionId),
+  index('idx_fiscal_link_title').on(table.organizationId, table.transactionId),
 ]);
 
 export const clientSubscriptions = mysqlTable('client_subscriptions', {

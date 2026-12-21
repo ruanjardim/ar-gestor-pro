@@ -19,6 +19,7 @@ export const appLicenseLedgerSources = [financeSources.appLicense, financeSource
 export const financeSections = {
   overview: 'Visão geral financeira', payable: 'Contas a pagar', receivable: 'Contas a receber',
   cash: 'Fluxo de caixa', movements: 'Movimentações financeiras', accounts: 'Contas bancárias e caixas',
+  documents: 'Documentos Fiscais',
   reconciliation: 'Conciliação financeira', suppliers: 'Fornecedores', categories: 'Categorias financeiras',
   centers: 'Centros de custo', dre: 'DRE Gerencial', reports: 'Relatórios financeiros',
 } as const;

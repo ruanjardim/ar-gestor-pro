@@ -1226,6 +1226,89 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       assert.equal(await cash(), originalCash + 2);
     });
 
+    await t.test('central fiscal arquiva, revisa, vincula e agenda parcelas com isolamento', async () => {
+      const api = '/api/finance/documents';
+      const filename = 'danfe-qa-arquivo.pdf';
+      const makePdf = label => new File([`%PDF-1.7\n${label}\nstartxref\n0\n%%EOF\n`], filename, { type: 'application/pdf' });
+      const original = makePdf('arquivo original da central fiscal');
+      const proof = makePdf('comprovante de transferência independente da despesa QA');
+      const cashier = (await withOwner('/api/finance/enterprise')).body.accounts[0];
+      const balance = async () => (await withOwner('/api/finance?scope=year&period=' + today.slice(0, 4))).body.summary.currentBalance;
+      const ledgerCount = async () => (await conn.execute('SELECT COUNT(*) AS total FROM financial_transactions WHERE organization_id=11'))[0][0].total;
+      const baseline = await balance();
+      const count = await ledgerCount();
+      const fiscal = { identity: { series: '7' }, issuer: { name: 'Comércio QA Central Fiscal' },
+        recipient: { name: 'Empresa 11' }, totals: { products: '100,00' },
+        items: [{ code: 'AR-L012', description: 'Material de expediente', quantity: '2', total: '100,00' }] };
+      const fields = { kind: 'invoice', direction: 'expense', party: fiscal.issuer.name, number: 'QA0012',
+        total: '100,00', issueDate: today, dueDate: today, movementDate: today, description: 'Documento QA Central Fiscal' };
+      const save = async (input, file = original, cookie = owner, attachment) => {
+        const sha256 = createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex');
+        const form = new FormData();
+        form.append('document', file);
+        if (attachment) form.append('proof', attachment);
+        form.append('review', JSON.stringify({ requestId: randomUUID(), confirmed: true, sha256, catalog: true, fiscal, fields,
+          category: 'Materiais de teste', ...input }));
+        const response = await fetch(origin + api, { method: 'PUT', body: form, headers: { cookie } });
+        return { status: response.status, body: await response.json() };
+      };
+      const listed = async query => (await withOwner(api + '?' + query)).body.rows;
+      const good = result => assert.equal(result.status, 200, JSON.stringify(result.body));
+      good(await save({ mode: 'pending' }));
+      assert.equal(await balance(), baseline);
+      assert.equal(await ledgerCount(), count);
+      const [pending] = await listed('status=pending&product=AR-L012');
+      assert.equal(pending.status, 'pending');
+      assert.equal((await request(api + '?fiscal=' + pending.id, { cookie: other })).status, 404);
+      assert.equal((await request(api + '?fiscal=' + pending.id + '&original=1', { cookie: other })).status, 404);
+      assert.equal((await request(api + '?fiscal=' + pending.id, { cookie: member })).status, 403);
+      const originalReceived = await fetch(origin + api + '?fiscal=' + pending.id + '&original=1', { headers: { cookie: owner } });
+      assert.deepEqual(Buffer.from(await originalReceived.arrayBuffer()), Buffer.from(await original.arrayBuffer()));
+      good(await save({ mode: 'archive', fiscalId: pending.id, revision: 1 }));
+      assert.equal(await balance(), baseline);
+      assert.equal(await ledgerCount(), count);
+      assert.equal((await save({ mode: 'archive', fiscalId: pending.id, revision: 1 })).status, 409);
+      assert.equal((await save({ mode: 'archive' })).status, 409);
+      const archive = (await withOwner(api + '?fiscal=' + pending.id)).body;
+      assert.equal(archive.status, 'archived');
+      assert.equal(archive.history[0].revision, 2);
+      assert.equal(archive.history[0].actor, 'Operador 11');
+      const previous = (await withOwner(api + '?fiscal=' + pending.id + '&revision=1')).body;
+      assert.equal(previous.fiscal.items[0].code, 'AR-L012');
+      const parts = [{ number: '01', dueDate: addDaysToDateKey(today, 5), total: '40,00' },
+        { number: '02', dueDate: addDaysToDateKey(today, 27), total: '60,00' }];
+      good(await save({ mode: 'schedule', fiscalId: pending.id, revision: 2, installments: parts, useInstallments: true }));
+      assert.equal(await balance(), baseline);
+      const linked = (await withOwner(api + '?fiscal=' + pending.id)).body;
+      assert.equal(linked.status, 'linked');
+      assert.deepEqual(linked.transactions.map(item => [item.amount, item.date]).sort((left, right) => left[0] - right[0]),
+        [[40, parts[0].dueDate], [60, parts[1].dueDate]]);
+      const signedLedger = (await withOwner('/api/finance/enterprise')).body;
+      assert.ok(linked.transactions.every(item => signedLedger.receipts.some(receipt => receipt.transactionId === item.id)));
+      good(await save({ mode: 'edit', fiscalId: pending.id, revision: 3 }));
+      assert.equal(await ledgerCount(), count + 2);
+      const outgoing = makePdf('NF de saída QA');
+      const clientId = 101;
+      good(await save({ mode: 'schedule', fields: { ...fields, direction: 'income', number: 'QA0013', dueDate: addDaysToDateKey(today, 7),
+        description: 'Recebível QA Central Fiscal' }, clientId }, outgoing));
+      const paid = makePdf('NF QA compra já paga');
+      const paidFields = { ...fields, number: 'QA0014', total: '11,25', description: 'Pagamento QA Central Fiscal' };
+      assert.equal((await save({ mode: 'postMovement', fields: paidFields, cashConfirmed: true }, paid)).status, 400);
+      good(await save({ mode: 'postMovement', fields: paidFields, cashConfirmed: true, proofType: 'transfer', proofConfirmed: true,
+        accountId: cashier?.id }, paid, owner, proof));
+      assert.equal(await balance(), baseline - 11.25);
+      const [expense] = await listed('q=QA0014&financial=realized');
+      const expenseDetails = (await withOwner(api + '?fiscal=' + expense.id)).body;
+      const payment = expenseDetails.transactions[0].id;
+      const attachment = makePdf('documento fiscal adicional da despesa QA');
+      good(await save({ mode: 'linkPayment', targetId: payment, fields: { ...fields, number: 'QA0015', total: '11,25' } }, attachment));
+      assert.equal(await balance(), baseline - 11.25);
+      const csv = await fetch(origin + api + '?export=items&product=AR-L012', { headers: { cookie: owner } });
+      assert.equal(csv.status, 200);
+      assert.match(await csv.text(), /Material de expediente/);
+      assert.equal((await request(api + '?q=QA0014', { cookie: other })).body.rows.length, 0);
+    });
+
     const { AR_GESTOR_DOCUMENT_BROWSER_MODULES: documentBrowserModules, AR_GESTOR_DOCUMENT_CHROME: documentChrome } = process.env;
     if (documentBrowserModules && documentChrome) {
       await t.test('navegador reconhece boleto digital, PDF digitalizado, foto de DANFE e NF-e parcelada', async () => {

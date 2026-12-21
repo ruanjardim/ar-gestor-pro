@@ -140,4 +140,45 @@ export async function checkFinanceDocumentBrowser(browser, browserOrigin, ownerC
     [scannedPdf, photo, { ...photo, action: 'Galeria de imagens' }, invoiceXml]);
   assert.ok(desktop.some(path => path.includes('/pdf/')));
   assert.ok(mobile.some(path => path.includes('/ocr/')));
+  const realPhoto = process.env.AR_GESTOR_TELMAX_PHOTO;
+  if (realPhoto) {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
+    try {
+      await context.addCookies([{ name: 'ar_session', value: ownerCookie.slice('ar_session='.length), url: browserOrigin, httpOnly: true, secure: true }]);
+      const page = await context.newPage();
+      await page.goto(browserOrigin + '/dashboard?financeiro=documents');
+      await page.getByRole('button', { name: 'Digitalizar documento', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Digitalizar documento' });
+      const open = page.waitForEvent('filechooser');
+      await dialog.getByRole('button', { name: 'Galeria de imagens' }).click();
+      const picker = await open;
+      const started = Date.now();
+      await picker.setFiles(realPhoto);
+      const read = async label => dialog.getByLabel(label, { exact: true }).inputValue({ timeout: 90_000 });
+      await dialog.getByLabel('Fornecedor ou beneficiário', { exact: true }).waitFor({ timeout: 90_000 });
+      const elapsedMs = Date.now() - started;
+      await dialog.getByText('Identificação fiscal', { exact: true }).click();
+      await dialog.getByText('Totais e tributos', { exact: true }).click();
+      const valueIfPresent = async label => await dialog.getByLabel(label, { exact: true }).count() ? read(label) : '';
+      const actual = {
+        supplier: await read('Fornecedor ou beneficiário'), taxId: await read('CPF ou CNPJ'),
+        number: await read('Número do documento'), series: await read('Série'), issueDate: await read('Data de emissão'),
+        total: await read('Valor total (R$)'), freight: await read('Frete'), icms: await read('ICMS'),
+        key: await read('Chave de acesso da nota fiscal'), protocol: await read('Protocolo de autorização'),
+        code: await valueIfPresent('Código do item 1'), product: await valueIfPresent('Produto ou serviço do item 1'),
+        quantity: await valueIfPresent('Quantidade do item 1'), unit: await valueIfPresent('Valor unitário do item 1'),
+      };
+      const expected = {
+        supplier: 'TELMAX SECURITY E TELEFONIA LTDA', taxId: '13223031000587', number: '57019', series: '1',
+        issueDate: '2026-09-24', total: '89,25', freight: '0,00', icms: '17,85',
+        key: '33260913223031000587550010000570191239958290', protocol: '233260456239029',
+        code: '3209', product: 'SENSOR ATIVO', quantity: '1', unit: '89,25',
+      };
+      const passing = Object.keys(expected).filter(key => key === 'product'
+        ? actual.product.toUpperCase().includes(expected.product) : actual[key] === expected[key]);
+      if (process.env.AR_GESTOR_DOCUMENT_SAMPLES) await writeFile(join(process.env.AR_GESTOR_DOCUMENT_SAMPLES, 'telmax-validacao.json'),
+        JSON.stringify({ elapsedMs, expected, actual, matchedFields: passing, totalFields: Object.keys(expected).length, savedToFinance: false }, null, 2) + '\n');
+      assert.equal(passing.length, Object.keys(expected).length, 'Telmax: campos não confirmados ' + Object.keys(expected).filter(key => !passing.includes(key)).join(', '));
+    } finally { await context.close(); }
+  }
 }

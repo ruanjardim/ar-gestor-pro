@@ -33,6 +33,7 @@ type Detail = { entry: FinanceEntry; title?: FinanceTitle };
 type ModelProps = { data: FinanceSnapshot; model: PreparedFinance; accounts: FinanceAccount[] };
 const FinanceDocumentDialog = dynamic(() => import('@/components/finance/finance-document-dialog'), { ssr: false });
 const FinanceReceiptDialog = dynamic(() => import('@/components/finance/finance-receipt-dialog'), { ssr: false });
+const FiscalCatalog = dynamic(() => import('@/components/finance/fiscal-catalog'), { ssr: false });
 const sectionHeading = (section: Section) => section === 'bi' ? 'Inteligência de Negócios' : financeSections[section];
 const initialPeriod = (scope: FinanceScope, today: string) => scope === 'day' ? today : today.slice(0, scope === 'month' ? 7 : 4);
 const actionLabels: Record<string, string> = {
@@ -44,6 +45,8 @@ const actionLabels: Record<string, string> = {
   document_schedule: 'Conta agendada por digitalização', document_postMovement: 'Movimentação registrada por digitalização',
   document_settle: 'Baixa com comprovante digitalizado', document_link: 'Documento digitalizado vinculado',
   document_replace: 'Arquivo do comprovante substituído', document_delete: 'Arquivo do comprovante excluído',
+  document_archive: 'Documento arquivado', document_pending: 'Digitalização pendente de revisão',
+  document_edit: 'Dados fiscais revisados', document_linkPayment: 'Comprovante vinculado a pagamento',
 };
 
 function LedgerDetail({ data, model, detail, onClose, edit, onOpen, onScan, onReceipt }: {
@@ -372,6 +375,7 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
   const [scan, setScan] = useState<FinanceScanSeed | null>(null);
   const [scanInspect, setScanInspect] = useState<Detail | null>(null);
   const [receipt, setReceipt] = useState<number | null>(null);
+  const [documentRevision, setDocumentRevision] = useState(0);
   const currentLoad = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     currentLoad.current?.abort();
@@ -412,13 +416,13 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
     <header className="enterprise-finance-heading">
       <div><h1>{sectionHeading(section)}</h1>{data && <p>{data.organizationName}</p>}</div>
       <div className="enterprise-finance-actions">
-        <Button variant="outline" size="icon" aria-label="Atualizar Financeiro" onClick={() => void load()} disabled={loading}><RefreshCw/></Button>
+        <Button variant="outline" size="icon" aria-label="Atualizar Financeiro" onClick={() => { setDocumentRevision(value => value + 1); void load(); }} disabled={loading}><RefreshCw/></Button>
         {data && <>
           {(section === 'overview' || section === 'movements') && <Button onClick={() => edit({ mode: 'postMovement' })}><Plus/>Nova movimentação</Button>}
           {(section === 'receivable' || section === 'payable') && <Button onClick={() => edit({ mode: 'schedule', type: section === 'payable' ? 'expense' : 'income' })}>
             <Plus/>{section === 'payable' ? 'Nova obrigação' : 'Novo recebível'}
           </Button>}
-          {['overview', 'movements', 'payable', 'receivable'].includes(section) && <Button variant="outline" onClick={() =>
+          {['overview', 'movements', 'payable', 'receivable', 'documents'].includes(section) && <Button variant="outline" onClick={() =>
             setScan(section === 'payable' || section === 'receivable' ? {
               mode: 'schedule', fields: { direction: section === 'payable' ? 'expense' : 'income' },
             } : {})}><Camera/>Digitalizar documento</Button>}
@@ -455,6 +459,8 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
       {section === 'cash' && <CashFlow {...shared} bounds={bounds}/>}
       {section === 'accounts' && <AccountRegister {...shared} edit={edit} onLine={openLine}/>}
       {catalog && <Catalog key={catalog} {...shared} kind={catalog} edit={edit}/>}
+      {section === 'documents' && <FiscalCatalog data={shared.data} revision={documentRevision} onReceipt={setReceipt}
+        onEdit={document => setScan({ fiscalDocument: document })}/>}
       {(section === 'dre' || section === 'reports') && <Reports key={section} {...shared} bounds={bounds} isDre={section === 'dre'}/>}
       {section === 'bi' && <BusinessIntelligence data={shared.data} model={shared.model}/>}
       {activeDetail && !scan && !receipt && <LedgerDetail {...shared} detail={activeDetail} edit={edit} onScan={setScan}
@@ -466,11 +472,13 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
       {scan && <FinanceDocumentDialog seed={scan} data={shared.data} titles={shared.model.titles} open={!scanInspect} onClose={() => setScan(null)} onInspect={id => {
         const entry = shared.data.entries.find(item => item.id === id);
         if (entry) setScanInspect({ entry, title: shared.model.titles.find(item => item.entry?.id === id) });
-      }} onSaved={() => {
+      }} onSaved={mode => {
         setScan(null);
         setEditor(null);
+        setDocumentRevision(value => value + 1);
         if (scan.mode !== 'link') setDetail(null);
-        onNotice(scan.replace ? 'Comprovante atualizado.' : 'Documento registrado no Financeiro.');
+        onNotice(scan.replace ? 'Comprovante atualizado.' : mode === 'pending' ? 'Documento salvo para revisão.'
+          : mode === 'archive' ? 'Documento arquivado.' : mode === 'edit' ? 'Revisão fiscal salva.' : 'Documento registrado no Financeiro.');
         void load();
       }}/>}
       {editor && <FinanceDialog model={editor} data={shared.data} open={!scan} onScan={setScan} onClose={() => setEditor(null)} onSaved={() => {

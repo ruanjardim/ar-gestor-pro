@@ -6,7 +6,7 @@ import { applyBillingPushSchema, billingPushMigrationName } from './billing-push
 import { applyEnterpriseFinanceSchema, enterpriseFinanceMigrationName } from './enterprise-finance-schema.mjs';
 import { applyAppLicenseSchema, appLicenseMigrationName } from './app-license-schema.mjs';
 import { applyNotificationReadSchema, notificationReadMigrationName } from './notification-read-schema.mjs';
-import { applyFinanceDocumentSchema, financeDocumentMigrationName } from './finance-document-schema.mjs';
+import { applyFinanceDocumentSchema, financeDocumentMigrationName, fiscalCatalogMigrationName } from './finance-document-schema.mjs';
 import { applyOperationalNotificationSchema, operationalNotificationMigrationName } from './operational-notification-schema.mjs';
 import { applyWhatsAppCollectionSchema, whatsappCollectionMigrationName } from './whatsapp-collection-schema.mjs';
 
@@ -263,6 +263,8 @@ async function run() {
       [financeDocumentMigrationName, new Date().toISOString()],
     );
     console.log('[migrations] ' + financeDocumentMigrationName + ' disponível.');
+    await connection.query('INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)', [fiscalCatalogMigrationName, new Date().toISOString()]);
+    console.log('[migrations] ' + fiscalCatalogMigrationName + ' disponível.');
     await applyOperationalNotificationSchema(connection);
     await connection.query(
       'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { interpretDocumentText, parseNFeXml, documentTaxId, isDocumentCashOperation, needsDocumentPaymentProof } from '../lib/finance-document-fields.ts';
 import { parseBoletoCode } from '../lib/finance-document-boleto.ts';
+import { validFiscalAccessKey, validFiscalTaxId } from '../lib/finance-fiscal-fields.ts';
 
 const key = '35261212345678000190550010000000421000000001';
 const xml = '<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe Id="NFe' + key + '">' +
@@ -108,4 +109,39 @@ void test('XML de NF-e preserva vencimento e valor individual de cada duplicata'
     { number: '001', dueDate: '2026-12-20', total: '100,00' },
     { number: '002', dueDate: '2027-01-26', total: '30,00' },
   ]);
+});
+
+void test('XML fiscal distingue o emitente, o destinatário e os tributos de cada item', () => {
+  const file = xml.replace('<det><prod><vProd>900.00</vProd></prod></det>',
+    '<det nItem="1"><prod><cProd>F01</cProd><xProd>Produto de teste</xProd><CFOP>5102</CFOP><qCom>2.0000</qCom><vProd>100.00</vProd></prod>' +
+    '<imposto><ICMS><ICMS00><CST>00</CST><vBC>100.00</vBC><vICMS>18.00</vICMS></ICMS00></ICMS><PIS><PISAliq><CST>01</CST><vPIS>1.65</vPIS></PISAliq></PIS></imposto></det>' +
+    '<det nItem="2"><prod><cProd>F02</cProd><xProd>Segundo produto</xProd><vProd>30.00</vProd></prod></det>');
+  const result = parseNFeXml(file);
+  assert.equal(result.fiscal?.issuer.name, 'Loja de Teste');
+  assert.equal(result.fiscal?.recipient.taxId, '23456789000101');
+  assert.deepEqual(result.fiscal?.items.map(item => [item.code, item.total]), [['F01', '100,00'], ['F02', '30,00']]);
+  assert.equal(result.fiscal?.items[0].cst, '00');
+  assert.equal(result.fiscal?.items[0].icms, '18,00');
+  assert.equal(result.fiscal?.items[0].pis, '1,65');
+});
+
+void test('NFS-e ABRASF reconhece dados estruturados de serviço sem tratá-los como comprovante', () => {
+  const result = parseNFeXml('<CompNfse xmlns="http://www.abrasf.org.br/nfse.xsd"><Nfse><InfNfse><Numero>123</Numero>' +
+    '<DataEmissao>2026-12-20T10:23:00</DataEmissao><DeclaracaoPrestacaoServico><InfDeclaracaoPrestacaoServico><Servico>' +
+    '<Valores><ValorServicos>150.00</ValorServicos><ValorIss>7.50</ValorIss></Valores><ItemListaServico>01.01</ItemListaServico><Discriminacao>Consultoria QA</Discriminacao>' +
+    '</Servico></InfDeclaracaoPrestacaoServico></DeclaracaoPrestacaoServico></InfNfse></Nfse></CompNfse>');
+  assert.equal(result.kind, 'service');
+  assert.equal(result.total, '150,00');
+  assert.equal(result.fiscal?.items[0].code, '01.01');
+  assert.equal(result.fiscal?.totals.iss, '7,50');
+  assert.equal(needsDocumentPaymentProof(result.kind), true);
+});
+
+void test('validação fiscal distingue comprimentos, repetição e dígitos verificadores', () => {
+  assert.equal(validFiscalTaxId('11222333000181'), true);
+  assert.equal(validFiscalTaxId('11222333000180'), false);
+  assert.equal(validFiscalTaxId('11111111111'), false);
+  const candidates = Array.from({ length: 10 }, (_, digit) => key.slice(0, -1) + digit);
+  assert.equal(candidates.filter(validFiscalAccessKey).length, 1);
+  assert.equal(validFiscalAccessKey('0'.repeat(44)), false);
 });

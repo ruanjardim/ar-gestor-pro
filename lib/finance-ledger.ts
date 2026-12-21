@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, getTableColumns, isNotNull, ne } from 'drizzle-orm';
-import { getDb, type Database } from '@/db';
+import { ensureFinanceDocumentSchema, getDb, type Database } from '@/db';
 import {
-  auditLogs, clients, financeAccounts, financeClassifications, financeEntryDetails, financeOperations, financeReceipts,
+  auditLogs, clients, financeAccounts, financeClassifications, financeEntryDetails, financeFiscalDocuments, financeFiscalDocumentLinks, financeOperations, financeReceipts,
   financialTransactions, subscriptionEvents, users,
 } from '@/db/schema';
 import type { SessionUser } from '@/lib/auth';
@@ -76,8 +76,9 @@ export async function loadFinanceLedger(organizationId: number, today: string, d
 export async function financeSnapshot(user: SessionUser): Promise<FinanceSnapshot> {
   const today = saoPauloDateKey();
   const organizationId = user.organizationId;
+  const fiscalReady = await ensureFinanceDocumentSchema();
   return getDb().transaction(async tx => {
-    const [ledger, accounts, classifications, receipts, operations, audits] = await Promise.all([
+    const [ledger, accounts, classifications, receipts, operations, audits, fiscalReceipts] = await Promise.all([
       loadFinanceLedger(organizationId, today, tx),
       tx.select({ id: financeAccounts.id, name: financeAccounts.name, kind: financeAccounts.kind }).from(financeAccounts)
         .where(eq(financeAccounts.organizationId, organizationId)).orderBy(asc(financeAccounts.name)),
@@ -94,6 +95,11 @@ export async function financeSnapshot(user: SessionUser): Promise<FinanceSnapsho
       tx.select({ id: auditLogs.entityId, actor: users.name, detail: auditLogs.details }).from(auditLogs)
         .leftJoin(users, and(eq(auditLogs.userId, users.id), eq(users.organizationId, organizationId)))
         .where(and(eq(auditLogs.organizationId, organizationId), eq(auditLogs.entityType, 'finance_operation'))),
+      fiscalReady ? tx.select({ id: financeReceipts.id, transactionId: financeFiscalDocumentLinks.transactionId, name: financeReceipts.name })
+        .from(financeFiscalDocumentLinks).innerJoin(financeFiscalDocuments, and(eq(financeFiscalDocuments.id, financeFiscalDocumentLinks.documentId),
+          eq(financeFiscalDocuments.organizationId, organizationId)))
+        .innerJoin(financeReceipts, and(eq(financeReceipts.id, financeFiscalDocuments.receiptId), eq(financeReceipts.organizationId, organizationId)))
+        .where(and(eq(financeFiscalDocumentLinks.organizationId, organizationId), ne(financeReceipts.transactionId, financeFiscalDocumentLinks.transactionId))) : [],
     ]);
     const auditsByOperation = new Map(audits.map(row => [row.id, row]));
     const history = operations.map(row => {
@@ -106,7 +112,7 @@ export async function financeSnapshot(user: SessionUser): Promise<FinanceSnapsho
         id: client.id, name: client.name,
         enrolledOn: Number.isFinite(Date.parse(client.createdAt)) ? saoPauloDateKey(new Date(client.createdAt)) : null,
       })),
-      accounts, classifications, receipts, history,
+      accounts, classifications, receipts: [...receipts, ...fiscalReceipts], history,
     };
   });
 }

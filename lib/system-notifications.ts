@@ -2,7 +2,7 @@ export type NotificationDestination =
   | { page: 'pending-billing' }
   | { page: 'dashboard' }
   | { page: 'client'; clientId: number }
-  | { page: 'finance'; section: 'payable' | 'receivable' | 'movements'; transactionId?: number };
+  | { page: 'finance'; section: 'payable' | 'receivable' | 'movements' | 'documents'; transactionId?: number };
 
 export const notificationFilters = {
   all: 'Todas', unread: 'Não lidas', receivable: 'Contas a receber', payable: 'Contas a pagar',
@@ -46,7 +46,7 @@ export function parseNotificationPath(path: string): NotificationDestination | n
   const clientId = safeId(query.get('cliente'));
   if (clientId) return { page: 'client', clientId };
   const section = query.get('financeiro');
-  if (section === 'payable' || section === 'receivable' || section === 'movements') {
+  if (section === 'payable' || section === 'receivable' || section === 'movements' || section === 'documents') {
     return { page: 'finance', section, transactionId: safeId(query.get('lancamento')) };
   }
   return query.get('cobrancas') === 'pendentes' ? { page: 'pending-billing' } : null;

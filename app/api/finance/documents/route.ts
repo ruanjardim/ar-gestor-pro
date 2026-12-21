@@ -5,13 +5,16 @@ import { maxDocumentBytes } from '@/lib/finance-document-fields';
 import { verifyDocumentFile } from '@/lib/finance-document-file';
 import { deleteFinanceDocument, documentId, FinanceDocumentDuplicate, inspectFinanceDocument, readStoredFinanceDocument, storeFinanceDocument } from '@/lib/finance-documents';
 import { dispatchOperationalNotifications } from '@/lib/operational-push-after';
+import { getFiscalDocument, getFiscalOriginal, getFiscalRevision, listFiscalDocuments } from '@/lib/finance-fiscal-catalog';
+import { fiscalItemLabels, type FiscalItem } from '@/lib/finance-fiscal-fields';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
 const headers = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers });
-const maxFieldsBytes = 24 * 1024;
+const maxFieldsBytes = 512 * 1024;
+const maxProofBytes = 2 * 1024 * 1024;
 
 async function financeDocumentUser(request: Request) {
   if (request.method !== 'GET') ensureSameOrigin(request, request.method === 'PUT' ? 'multipart/form-data' : 'application/json');
@@ -64,8 +67,46 @@ async function boundedBody(request: Request, max: number) {
 export async function GET(request: Request) {
   try {
     const user = await financeDocumentUser(request);
-    const id = documentId(new URL(request.url).searchParams.get('receipt'))!;
-    return json(await readStoredFinanceDocument(user, id));
+    const params = new URL(request.url).searchParams;
+    if (params.has('receipt')) return json(await readStoredFinanceDocument(user, documentId(params.get('receipt'))!));
+    if (params.has('fiscal')) {
+      const id = documentId(params.get('fiscal'))!;
+      if (params.has('original')) {
+        const original = await getFiscalOriginal(user, id);
+        const inline = params.get('original') === 'inline' && original.mime !== 'application/xml';
+        return new Response(new Uint8Array(original.bytes), { headers: {
+          ...headers, 'Content-Type': original.mime, 'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(original.name).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16))}`,
+          'Content-Security-Policy': "sandbox; default-src 'none'",
+        } });
+      }
+      if (params.has('revision')) return json(await getFiscalRevision(user, id, documentId(params.get('revision'))!));
+      return json(await getFiscalDocument(user, id));
+    }
+    if (params.has('export')) {
+      const items = params.get('export') === 'items';
+      params.set('export', '1');
+      params.delete('legacy');
+      const result = await listFiscalDocuments(user, params);
+      const columns = ['Documento', 'Tipo', 'Emissão', 'Fornecedor ou beneficiário', 'CPF/CNPJ', 'Chave de acesso', 'Valor', 'Situação'];
+      const itemFields = Object.keys(fiscalItemLabels) as (keyof FiscalItem)[];
+      const safeCsv = (value: unknown) => {
+        const text = typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+        return '"' + (/^[\s]*[=+@-]|^[\t\r\n]/.test(text) ? "'" : '') + text.replace(/"/g, '""') + '"';
+      };
+      const rows = result.rows.flatMap(row => {
+        if (!('id' in row)) return [];
+        const data = [row.number, row.kind, row.issueDate, row.party, row.taxId, row.accessKey, row.amountCents == null ? '' : (Number(row.amountCents) / 100).toFixed(2).replace('.', ','), row.status];
+        if (!items) return [data];
+        const products: FiscalItem[] = typeof row.items === 'string' ? JSON.parse(row.items) : [];
+        return products.map(product => [...data, ...itemFields.map(field => product[field])]);
+      });
+      const csv = [items ? [...columns, ...Object.values(fiscalItemLabels)] : columns, ...rows].map(row => row.map(safeCsv).join(';')).join('\r\n');
+      return new Response('\uFEFF' + csv, { headers: { ...headers, 'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${items ? 'itens-fiscais' : 'documentos-fiscais'}.csv"`,
+        ...(result.next ? { 'X-Next-Document': String(result.next) } : {}),
+      } });
+    }
+    return json(await listFiscalDocuments(user, params));
   } catch (error) { return failure(error); }
 }
 
@@ -81,17 +122,22 @@ export async function PUT(request: Request) {
   try {
     const user = await financeDocumentUser(request);
     const contentType = request.headers.get('content-type') ?? '';
-    const raw = await boundedBody(request, maxDocumentBytes + maxFieldsBytes);
+    const raw = await boundedBody(request, maxDocumentBytes + maxFieldsBytes + maxProofBytes + 16_384);
     const form = await new Response(raw, { headers: { 'Content-Type': contentType } }).formData();
     const fields = form.get('review');
     const file = form.get('document');
-    if (typeof fields !== 'string' || fields.length > maxFieldsBytes || !(file instanceof File)) {
+    const proof = form.get('proof');
+    if (typeof fields !== 'string' || Buffer.byteLength(fields) > maxFieldsBytes || !(file instanceof File)) {
       throw new FinanceError('Selecione um comprovante e revise os dados.');
     }
     const review = objectFrom(fields);
     if (review.confirmed !== true) throw new FinanceError('Confirme a inclusão do comprovante.');
-    const result = await storeFinanceDocument(user, review, await verifyDocumentFile(file));
-    if (!result.replayed) dispatchOperationalNotifications(user.organizationId);
+    if (proof != null && (!(proof instanceof File) || proof.size > maxProofBytes)) {
+      throw new FinanceError('O comprovante separado precisa ter até 2 MB.', 413);
+    }
+    const result = await storeFinanceDocument(user, review, await verifyDocumentFile(file),
+      proof instanceof File ? await verifyDocumentFile(proof) : undefined);
+    if (!result.replayed && !['archive', 'pending', 'edit'].includes(String(review.mode))) dispatchOperationalNotifications(user.organizationId);
     return json(result);
   } catch (error) { return failure(error); }
 }

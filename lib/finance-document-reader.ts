@@ -3,15 +3,178 @@ import type { Worker } from 'tesseract.js';
 import { documentAssetPath } from '@/lib/finance-document-assets.mjs';
 import { readItfBoleto } from '@/lib/finance-document-boleto';
 import { interpretDocumentText, parseNFeXml, type RecognizedDocumentFields } from '@/lib/finance-document-fields';
+import { danfeRegions, readDanfeLayout, spatialRows, type OcrWord } from '@/lib/finance-danfe';
+import { newDocumentCanvas, prepareDocumentPhoto, withoutDocumentRules } from '@/lib/finance-document-image';
+import { fiscalDecimal, recognizedConfidence, validFiscalAccessKey, validFiscalTaxId, type FiscalItem } from '@/lib/finance-fiscal-fields';
 
 const assets = documentAssetPath + '/';
 const maxTextPages = 16;
 const maxOcrPages = 4;
-export const documentAccept = '.jpg,.jpeg,.png,.pdf,.xml,image/jpeg,image/png,application/pdf,application/xml';
+export const documentAccept = '.jpg,.jpeg,.png,.webp,.pdf,.xml,image/jpeg,image/png,image/webp,application/pdf,application/xml';
 export type DocumentProgress = (label: string, percent?: number) => void;
 type Reading = { fields: RecognizedDocumentFields; warning: string };
 
 type TextRun = { x: number; y: number; width: number; height: number; text: string };
+const normalizeWord = (text: string) => text.normalize('NFD').replace(/\p{M}/gu, '').toUpperCase();
+
+function cropped(canvas: HTMLCanvasElement, x: number, y: number, width: number, height: number) {
+  const frame = newDocumentCanvas(Math.max(1, Math.ceil(width) + 24), Math.max(1, Math.ceil(height) + 24));
+  const context = frame.getContext('2d')!;
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, frame.width, frame.height);
+  context.drawImage(canvas, x, y, width, height, 12, 12, width, height);
+  return frame;
+}
+
+function isolatedNumber(canvas: HTMLCanvasElement, x: number, y: number, width: number, height: number, threshold = 0) {
+  const patch = cropped(canvas, x, y, width, height);
+  const context = patch.getContext('2d', { willReadFrequently: true })!;
+  const image = context.getImageData(0, 0, patch.width, patch.height);
+  const { data } = image;
+  const { width: w, height: h } = patch;
+  for (let row = 0; row < h; row++) {
+    let black = 0;
+    for (let column = 0; column < w; column++) if (data[(row * w + column) * 4] < 125) black++;
+    if (black > (w - 24) * .7) for (let column = 0; column < w; column++) {
+      const index = (row * w + column) * 4;
+      data.fill(255, index, index + 3);
+    }
+  }
+  for (let column = 0; column < w && !threshold; column++) {
+    let black = 0;
+    for (let row = 0; row < h; row++) if (data[(row * w + column) * 4] < 125) black++;
+    if (black > (h - 24) * .72) for (let row = 0; row < h; row++) {
+      const index = (row * w + column) * 4;
+      data.fill(255, index, index + 3);
+    }
+  }
+  context.putImageData(image, 0, 0);
+  const magnification = threshold ? 3 : 2;
+  const enlarged = newDocumentCanvas(w * magnification, h * magnification);
+  const output = enlarged.getContext('2d', { willReadFrequently: true })!;
+  output.imageSmoothingQuality = 'high';
+  output.drawImage(patch, 0, 0, enlarged.width, enlarged.height);
+  if (threshold) {
+    const raster = output.getImageData(0, 0, enlarged.width, enlarged.height);
+    for (let index = 0; index < raster.data.length; index += 4) raster.data.fill(raster.data[index] < threshold ? 0 : 255, index, index + 3);
+    output.putImageData(raster, 0, 0);
+  }
+  patch.width = 0;
+  return enlarged;
+}
+
+function possibleKeys(groups: string[][]) {
+  if (groups.length !== 11 || groups.some(group => !group.length)) return [];
+  let possibilities = [''];
+  for (const group of groups) {
+    possibilities = possibilities.flatMap(prefix => group.map(block => prefix + block));
+    if (possibilities.length > 128) return [];
+  }
+  return [...new Set(possibilities.filter(validFiscalAccessKey))];
+}
+
+function printedEight(canvas: HTMLCanvasElement, group: OcrWord, digit: number) {
+  const advance = group.w / 4;
+  const width = Math.round(advance) + 2, height = group.h + 4;
+  const pixels = canvas.getContext('2d', { willReadFrequently: true })!
+    .getImageData(Math.round(group.x + digit * advance) - 1, group.y - 2, width, height).data;
+  let votes = 0;
+  for (const threshold of [32, 39, 44, 48, 52, 60, 72, 90, 115, 145, 175]) {
+    const seen = new Uint8Array(width * height);
+    const holes: number[] = [];
+    for (let start = 0; start < seen.length; start++) {
+      if (seen[start] || pixels[start * 4] < threshold) continue;
+      const queue = [start];
+      seen[start] = 1;
+      let border = false;
+      let sum = 0;
+      for (let index = 0; index < queue.length; index++) {
+        const at = queue[index], x = at % width, y = Math.floor(at / width);
+        sum += y;
+        if (x === 0 || x === width - 1 || y === 0 || y === height - 1) border = true;
+        for (const next of [x > 0 ? at - 1 : -1, x < width - 1 ? at + 1 : -1, at - width, at + width]) {
+          if (next < 0 || next >= seen.length || seen[next] || pixels[next * 4] < threshold) continue;
+          seen[next] = 1;
+          queue.push(next);
+        }
+      }
+      if (!border) holes.push(sum / queue.length);
+    }
+    if (holes.length === 2 && Math.abs(holes[1] - holes[0]) > height * .2) votes++;
+  }
+  return votes >= 2;
+}
+
+function accessKeyGroup(canvas: HTMLCanvasElement, word: OcrWord, threshold: number) {
+  const x = word.x - 2, y = word.y - 3, width = word.w + 4, height = word.h + 6;
+  const source = canvas.getContext('2d', { willReadFrequently: true })!.getImageData(x, y, width, height).data;
+  const size = 160, scale = size / width, tall = Math.round(height * scale);
+  const tile = newDocumentCanvas(size + 32, tall + 32);
+  const context = tile.getContext('2d')!;
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, tile.width, tile.height);
+  const output = context.createImageData(size, tall);
+  const kernel = (offset: number) => {
+    const n = Math.abs(offset);
+    if (n < 1e-7) return 1;
+    if (n >= 3) return 0;
+    const angle = Math.PI * n;
+    return Math.sin(angle) * Math.sin(angle / 3) / (angle * angle / 3);
+  };
+  for (let row = 0; row < tall; row++) for (let col = 0; col < size; col++) {
+    const sx = (col + .5) / scale - .5;
+    const sy = (row + .5) * height / tall - .5;
+    let gray = 0, weight = 0;
+    for (let j = Math.floor(sy) - 2; j <= Math.floor(sy) + 3; j++) for (let i = Math.floor(sx) - 2; i <= Math.floor(sx) + 3; i++) {
+      const power = kernel(sx - i) * kernel(sy - j);
+      const px = Math.max(0, Math.min(width - 1, i));
+      const py = Math.max(0, Math.min(height - 1, j));
+      gray += source[(py * width + px) * 4] * power;
+      weight += power;
+    }
+    const at = (row * size + col) * 4;
+    output.data.fill(gray / weight < threshold ? 0 : 255, at, at + 3);
+    output.data[at + 3] = 255;
+  }
+  context.putImageData(output, 16, 16);
+  return tile;
+}
+
+function itemBand(canvas: HTMLCanvasElement, words: OcrWord[]) {
+  const caption = danfeRegions(words, canvas.width, canvas.height).item;
+  if (!caption) return null;
+  const headerWords = words.filter(word => word.y > caption.y + 8 && word.y < caption.y + canvas.height * 0.0375);
+  const description = headerWords.find(word => normalizeWord(word.text).startsWith('DESCRIC'));
+  const quantity = headerWords.find(word => /^QUANT|^QTDE/.test(normalizeWord(word.text)));
+  const unitPrice = headerWords.find(word => /UNITARIO/.test(normalizeWord(word.text)));
+  const totals = headerWords.filter(word => normalizeWord(word.text).startsWith('TOTAL') && word.x > canvas.width / 2);
+  if (!description || !quantity || !unitPrice || !totals.length) return null;
+  const code = headerWords.find(word => /^PROD\b/.test(normalizeWord(word.text)) && word.x < description.x);
+  const firstCell = code ?? { ...description, x: description.x * 0.56, w: 20 };
+  const xCode = (caption.words[0].x + description.x * .82) / 2;
+  const fields = [
+    { name: 'code', anchor: firstCell, x: xCode, extra: canvas.width * .022 },
+    { name: 'quantity', anchor: quantity, x: quantity.x + quantity.w / 2, extra: canvas.width * .019 },
+    { name: 'unitPrice', anchor: unitPrice, x: unitPrice.x + unitPrice.w * .73, extra: canvas.width * .023 },
+    { name: 'total', anchor: totals[0], x: totals[0].x + totals[0].w * .65, extra: canvas.width * .022 },
+  ] as const;
+  const lineHeight = Math.max(36, Math.round(canvas.height * .032));
+  const board = newDocumentCanvas(160, lineHeight * fields.length);
+  const context = board.getContext('2d')!;
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, board.width, board.height);
+  fields.forEach(({ anchor, x, extra }, index) => {
+    const top = anchor.y + anchor.h + 9;
+    const height = lineHeight - 14;
+    context.drawImage(canvas, x - extra, top, extra * 2, height, 80 - extra, index * lineHeight + 6, extra * 2, height);
+  });
+  const productWords = words.filter(word => word.x >= description.x - 55 && word.x < quantity.x - canvas.width * .22
+    && word.y > description.y + description.h * 1.2 && word.y < description.y + canvas.height * .051);
+  const names = spatialRows(productWords).slice(0, 3);
+  const product = names[0] ? names.slice(0, 2).flatMap(row => row.words).filter(word => /[\p{L}\d]/u.test(word.text))
+    .map(word => word.text).join(' ').replace(/[|[\]]/g, '').trim() : '';
+  return { board, fields, lineHeight, product };
+}
 
 function documentLines(runs: TextRun[]) {
   const rows: { y: number; height: number; runs: TextRun[] }[] = [];
@@ -37,7 +200,7 @@ export function documentFileKind(file: Pick<File, 'name' | 'type'>) {
   const ext = file.name.split('.').at(-1)?.toLowerCase();
   if (ext === 'pdf') return 'pdf';
   if (ext === 'xml') return 'xml';
-  return ext === 'png' || ext === 'jpg' || ext === 'jpeg' ? 'image' : null;
+  return ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' ? 'image' : null;
 }
 
 export async function fingerprintDocument(file: File) {
@@ -86,67 +249,26 @@ async function readPdfPage(page: PDFPageProxy, signal: AbortSignal) {
   const cancel = () => void reader.cancel().catch(() => undefined);
   signal.addEventListener('abort', cancel, { once: true });
   const runs: TextRun[] = [];
+  const viewport = page.getViewport({ scale: 1 });
+  const contents = () => ({
+    text: documentLines(runs), width: viewport.width, height: viewport.height,
+    words: runs.map(run => ({ x: run.x, y: run.y + viewport.height - run.height, w: run.width, h: run.height,
+      text: run.text, confidence: 94 })),
+  });
   let characters = 0;
   try {
     for (;;) {
       signal.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) return documentLines(runs);
+      if (done) return contents();
       for (const item of value.items) {
         if (!('str' in item) || !item.str.trim()) continue;
         runs.push({ x: item.transform[4], y: -item.transform[5], width: item.width, height: item.height, text: item.str.trim() });
         characters += item.str.length;
-        if (characters >= 40_000) { cancel(); return documentLines(runs); }
+        if (characters >= 40_000) { cancel(); return contents(); }
       }
     }
   } finally { signal.removeEventListener('abort', cancel); reader.releaseLock(); }
-}
-
-async function canvasFromPhoto(file: File, signal: AbortSignal) {
-  const url = URL.createObjectURL(file);
-  try {
-    const image = new Image();
-    image.src = url;
-    await image.decode();
-    signal.throwIfAborted();
-    if (!image.naturalWidth || !image.naturalHeight || image.naturalWidth * image.naturalHeight > 25_000_000) {
-      throw new Error('A imagem é grande demais. Use uma foto com até 25 megapixels.');
-    }
-    const canvas = document.createElement('canvas');
-    const scale = Math.min(2, 2000 / Math.max(image.naturalWidth, image.naturalHeight));
-    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Não foi possível preparar a imagem neste navegador.');
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const data = pixels.data;
-    const light = (i: number) => (data[i] * 54 + data[i + 1] * 183 + data[i + 2] * 19) >> 8;
-    const histogram = new Uint32Array(256);
-    for (let i = 0; i < data.length; i += 64) histogram[light(i)] += 1;
-    const samples = Math.ceil(data.length / 64);
-    const percentile = (ratio: number) => {
-      let total = 0;
-      for (let i = 0; i < histogram.length; i += 1) {
-        total += histogram[i];
-        if (total >= samples * ratio) return i;
-      }
-      return 255;
-    };
-    const black = percentile(0.01);
-    const white = Math.max(black + 80, percentile(0.97));
-    const factor = 255 / (white - black);
-    for (let i = 0; i < data.length; i += 4) {
-      const gray = (light(i) - black) * factor;
-      data[i] = gray;
-      data[i + 1] = gray;
-      data[i + 2] = gray;
-    }
-    ctx.putImageData(pixels, 0, 0);
-    return canvas;
-  } finally { URL.revokeObjectURL(url); }
 }
 
 function readPrintedBarcode(canvas: HTMLCanvasElement, signal: AbortSignal) {
@@ -161,21 +283,45 @@ function shouldReadBarcode(fields: RecognizedDocumentFields) {
   return (!fields.kind || fields.kind === 'boleto') && !fields.barcode;
 }
 
-function assembleReading(fields: RecognizedDocumentFields, warning = ''): Reading {
+async function fiscalOpticalCodes(canvas: HTMLCanvasElement, signal: AbortSignal) {
+  const { BinaryBitmap, Code128Reader, DecodeHintType, HybridBinarizer, QRCodeReader, RGBLuminanceSource } = await import('@zxing/library');
+  signal.throwIfAborted();
+  const context = canvas.getContext('2d', { willReadFrequently: true })!;
+  const hints = new Map([[DecodeHintType.TRY_HARDER, true]]);
+  const results: string[] = [];
+  for (const height of [Math.max(1, Math.round(canvas.height * 0.26)), canvas.height]) {
+    signal.throwIfAborted();
+    const pixels = context.getImageData(0, 0, canvas.width, height).data;
+    const gray = new Uint8ClampedArray(canvas.width * height);
+    for (let index = 0; index < gray.length; index++) gray[index] = (pixels[index * 4] + pixels[index * 4 + 1] + pixels[index * 4 + 2]) / 3;
+    const bitmap = new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(gray, canvas.width, height)));
+    for (const decoder of [new Code128Reader(), new QRCodeReader()]) {
+      try { results.push(decoder.decode(bitmap, hints).getText()); }
+      catch { /* An image can legitimately have no readable optical code. */ }
+    }
+    if (results.some(code => validFiscalAccessKey(code))) break;
+  }
+  return results;
+}
+
+function assembleReading(fields: RecognizedDocumentFields, warning = '', score = 94): Reading {
   if (!warning && fields.kind === 'boleto' && (!fields.barcode || !fields.total || !fields.dueDate)) {
     warning = 'Confira a linha digitável, o valor e o vencimento no boleto original. Os dados sem confirmação ficaram em branco.';
   }
-  return { fields, warning };
+  const confidence = { ...recognizedConfidence(fields, fields.fiscal, score), ...fields.confidence };
+  if (fields.accessKey && !validFiscalAccessKey(fields.accessKey)) confidence.accessKey = Math.min(39, score);
+  if (fields.taxId && !validFiscalTaxId(fields.taxId)) confidence.taxId = Math.min(49, score);
+  return { fields: { ...fields, confidence }, warning };
 }
 
 export async function readFinanceDocument(file: File, signal: AbortSignal, progress: DocumentProgress): Promise<Reading> {
   const kind = documentFileKind(file);
-  if (!kind) throw new Error('Selecione JPEG, PNG, PDF ou XML de NF-e.');
+  if (!kind) throw new Error('Selecione JPEG, PNG, WEBP, PDF ou XML fiscal.');
   if (kind === 'xml') {
     progress('Lendo dados da nota fiscal', 40);
     const data = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
     signal.throwIfAborted();
-    return { fields: parseNFeXml(data), warning: '' };
+    return assembleReading(parseNFeXml(data), '', 100);
   }
 
   let worker: Worker | null = null;
@@ -189,7 +335,8 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
   };
   const abort = () => { stop(); failWorker?.(new DOMException('Leitura interrompida', 'AbortError')); };
   signal.addEventListener('abort', abort, { once: true });
-  const scan = async (canvas: HTMLCanvasElement, label: string, start: number, range: number) => {
+  const scan = async (canvas: HTMLCanvasElement, label: string, start: number, range: number, segmentation?: string, whitelist = '',
+    rectangle?: { left: number; top: number; width: number; height: number }) => {
     if (!worker) {
       const { createWorker, OEM, PSM } = await import('tesseract.js');
       signal.throwIfAborted();
@@ -207,30 +354,142 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
       }).catch(() => undefined);
       worker = await Promise.race([creating, interrupted]);
       if (signal.aborted) { stop(); signal.throwIfAborted(); }
-      await Promise.race([worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT, preserve_interword_spaces: '0', user_defined_dpi: '200' }), interrupted]);
+      segmentation ??= PSM.SPARSE_TEXT;
     }
+    await Promise.race([worker.setParameters({ tessedit_pageseg_mode: (segmentation ?? '11') as import('tesseract.js').PSM,
+      preserve_interword_spaces: '0', user_defined_dpi: '200', tessedit_char_whitelist: whitelist }), interrupted]);
     progress(label, start + range / 3);
     signal.throwIfAborted();
-    const result = await Promise.race([worker.recognize(canvas, { rotateAuto: true }, { text: true, blocks: true }), interrupted]);
+    const result = await Promise.race([worker.recognize(canvas, { rectangle, rotateAuto: !segmentation || segmentation === '11' }, { text: true, blocks: true }), interrupted]);
     signal.throwIfAborted();
     progress(label, start + range);
-    const runs = result.data.blocks?.flatMap(block => block.paragraphs.flatMap(paragraph => paragraph.lines.flatMap(line =>
+    const words: OcrWord[] = result.data.blocks?.flatMap(block => block.paragraphs.flatMap(paragraph => paragraph.lines.flatMap(line =>
       line.words.filter(word => word.text.trim()).map(word => ({
-        x: word.bbox.x0, y: word.bbox.y1, width: word.bbox.x1 - word.bbox.x0, height: word.bbox.y1 - word.bbox.y0, text: word.text,
+        x: word.bbox.x0, y: word.bbox.y0, w: word.bbox.x1 - word.bbox.x0, h: word.bbox.y1 - word.bbox.y0,
+        text: word.text, confidence: Math.round(word.confidence),
       }))))) ?? [];
-    return { text: runs.length ? documentLines(runs) : result.data.text, confidence: result.data.confidence };
+    const runs = words.map(word => ({ x: word.x, y: word.y + word.h, width: word.w, height: word.h, text: word.text }));
+    return { text: runs.length ? documentLines(runs) : result.data.text, confidence: result.data.confidence, words };
   };
   try {
     if (kind === 'image') {
       progress('Preparando a imagem', 5);
-      const image = await canvasFromPhoto(file, signal);
+      const image = await prepareDocumentPhoto(file, signal);
       try {
-        const result = await scan(image, 'Reconhecendo o texto da imagem', 15, 75);
-        const fields = interpretDocumentText(result.text);
-        const barcode = shouldReadBarcode(fields) ? readPrintedBarcode(image, signal) : '';
-        return assembleReading(barcode ? interpretDocumentText(result.text, [barcode]) : fields,
+        const first = await scan(image, 'Reconhecendo o texto da imagem', 15, 50);
+        const parsed = interpretDocumentText(first.text);
+        const regions = danfeRegions(first.words, image.width, image.height);
+        const codes: string[] = [];
+        if (regions.key) {
+          const key = regions.key;
+          const area = cropped(image, key.x - 12, Math.max(0, key.y - image.height * .06), key.width, image.height * .051);
+          try { codes.push(...await fiscalOpticalCodes(area, signal)); }
+          finally { area.width = 0; area.height = 0; }
+        }
+        if (!codes.some(validFiscalAccessKey) && ['invoice', 'coupon', 'service', ''].includes(parsed.kind)) {
+          codes.push(...await fiscalOpticalCodes(image, signal));
+        }
+        if (regions.key && !codes.some(validFiscalAccessKey)) {
+          const key = regions.key;
+          const cut = cropped(image, key.x, key.y, key.width, key.height);
+          try {
+            const reading = await scan(cut, 'Conferindo a chave de acesso', 65, 8, '7', '0123456789 ');
+            const value = reading.text.replace(/\D/g, '');
+            if (validFiscalAccessKey(value)) parsed.accessKey = value;
+            else {
+              const focused = reading.words.filter(word => /^\d{4}$/.test(word.text)).sort((a, b) => a.x - b.x);
+              if (focused.length === 11) {
+                const whole = first.words.filter(word => /^\d{4}$/.test(word.text) && word.x > key.x - 10 && word.x < key.x + key.width
+                  && word.y >= key.y - 14 && word.y < key.y + key.height).sort((a, b) => a.x - b.x);
+                const aligned = whole.length === focused.length && whole.filter((word, index) => word.text === focused[index].text).length >= 8;
+                const alternatives = focused.map((word, index) => [...new Set(aligned ? [word.text, whole[index].text] : [word.text])]);
+                const clarify = () => {
+                  let candidates = possibleKeys(alternatives);
+                  if (candidates.length > 1) for (let position = 0; position < 44; position++) {
+                    const digits = new Set(candidates.map(candidate => candidate[position]));
+                    if (digits.size === 2 && digits.has('8') && printedEight(cut, focused[Math.floor(position / 4)], position % 4)) {
+                      candidates = candidates.filter(candidate => candidate[position] === '8');
+                    }
+                  }
+                  return candidates.length === 1 ? candidates[0] : '';
+                };
+                let verified = clarify();
+                for (const index of [10, ...focused.map((word, i) => ({ i, confidence: word.confidence }))
+                  .sort((a, b) => a.confidence - b.confidence).slice(0, 2).map(item => item.i)].filter((value, at, all) => all.indexOf(value) === at)) {
+                  if (verified) break;
+                  const word = focused[index];
+                  for (const level of [75, 58, 105]) {
+                    const patch = accessKeyGroup(cut, word, level);
+                    try {
+                      const detail = await scan(patch, 'Conferindo dígitos impressos da chave', 69, 2, '6', '0123456789');
+                      const block = detail.text.replace(/\D/g, '');
+                      if (/^\d{4}$/.test(block)) alternatives[index].push(block);
+                      if (/^\d{5}$/.test(block)) alternatives[index].push(block.slice(0, 4), block.slice(1));
+                      alternatives[index] = [...new Set(alternatives[index])];
+                    } finally { patch.width = 0; patch.height = 0; }
+                  }
+                  verified = clarify();
+                }
+                if (verified) parsed.accessKey = verified;
+              }
+            }
+          } finally { cut.width = 0; cut.height = 0; }
+        }
+        const fields = readDanfeLayout(parsed, first.words, image.width, image.height, codes);
+        let result = first;
+        let reviewed = fields;
+        if (fields.fiscal && !fields.fiscal.items.length && regions.item) {
+          const band = itemBand(image, first.words);
+          if (band) try {
+            const line: FiscalItem = { description: band.product };
+            const marks: Record<string, number> = {};
+            for (const [index, { name }] of band.fields.entries()) {
+              const tile = isolatedNumber(band.board, 29, index * band.lineHeight, 102, band.lineHeight);
+              try {
+                const recognized = name === 'code'
+                  ? await scan(band.board, 'Conferindo o código do produto', 73, 3, '6', '0123456789',
+                    { left: 30, top: index * band.lineHeight, width: 93, height: band.lineHeight - 13 })
+                  : await scan(tile, 'Conferindo valores da tabela', 73 + index * 3, 3, '6', '0123456789,. ');
+                const value = recognized.text.trim();
+                const accepted = name === 'code' ? /^\d{2,15}$/.test(value)
+                  : name === 'quantity' ? /^\d+(?:[,.]\d+)?$/.test(value) : /^\d+[,.]\d{2,10}$/.test(value);
+                if (accepted) {
+                  line[name] = name === 'code' ? value : fiscalDecimal(value, 10);
+                  marks['items.0.' + name] = recognized.confidence;
+                }
+              } finally { tile.width = 0; tile.height = 0; }
+            }
+            if (line.description && (line.code || line.quantity || line.unitPrice)) {
+              if (line.total && fields.fiscal.totals.products && line.total !== fields.fiscal.totals.products) delete line.total;
+              fields.fiscal.items = [line];
+              fields.description ||= line.description;
+              fields.confidence = { ...fields.confidence, ...marks };
+            }
+          } finally { band.board.width = 0; band.board.height = 0; }
+        }
+        if (fields.fiscal && (!fields.total || !fields.party) && !fields.fiscal.identity.protocol) {
+          const flat = withoutDocumentRules(image);
+          try {
+            result = await scan(flat, 'Conferindo a estrutura da nota fiscal', 65, 29);
+            const second = readDanfeLayout(interpretDocumentText(result.text), result.words, image.width, image.height, codes);
+            if (second.fiscal) reviewed = {
+              ...fields, ...Object.fromEntries(Object.entries(second).filter(([key, value]) => value && !['fiscal', 'confidence', 'installments'].includes(key))),
+              installments: second.installments.length ? second.installments : fields.installments,
+              fiscal: {
+                identity: { ...fields.fiscal.identity, ...second.fiscal.identity },
+                issuer: { ...fields.fiscal.issuer, ...second.fiscal.issuer },
+                recipient: { ...fields.fiscal.recipient, ...second.fiscal.recipient },
+                totals: { ...fields.fiscal.totals, ...second.fiscal.totals },
+                items: second.fiscal.items.length >= fields.fiscal.items.length ? second.fiscal.items : fields.fiscal.items,
+              },
+              confidence: { ...fields.confidence, ...second.confidence },
+            };
+          } finally { flat.width = 0; flat.height = 0; }
+        }
+        const barcode = shouldReadBarcode(reviewed) ? readPrintedBarcode(image, signal) : '';
+        return assembleReading(barcode ? interpretDocumentText(first.text, [barcode]) : reviewed,
           result.confidence < 70 || result.text.trim().length < 30
-            ? 'A leitura da imagem tem baixa confiança. Confira os dados com o original.' : '');
+            ? 'A leitura da imagem tem baixa confiança. Confira os dados com o original.' : '', Math.min(87, Math.round(result.confidence)));
       } finally { image.width = 0; image.height = 0; }
     }
     progress('Abrindo PDF', 5);
@@ -239,6 +498,7 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
     const pageLimit = Math.min(pdf.numPages, maxTextPages);
     const pages: string[] = [];
     const barcodes: string[] = [];
+    const fiscalPages: RecognizedDocumentFields[] = [];
     let ocrPages = 0;
     let incomplete = pdf.numPages > pageLimit;
     let uncertain = false;
@@ -249,13 +509,14 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
       const pass = 88 / pageLimit;
       const position = 8 + (index - 1) * pass;
       progress('Lendo ' + name.toLowerCase(), position);
-      let text = await readPdfPage(page, signal);
-      let fields = interpretDocumentText(text);
+      const pageText = await readPdfPage(page, signal);
+      let text = pageText.text;
+      let fields = readDanfeLayout(interpretDocumentText(text), pageText.words, pageText.width, pageText.height, []);
       const needsOcr = text.replace(/\s/g, '').length < 45 || !(fields.total || fields.taxId || fields.accessKey || fields.barcode || fields.dueDate);
       if (needsOcr && ocrPages >= maxOcrPages) incomplete = true;
       const runOcr = needsOcr && ocrPages < maxOcrPages;
       if (runOcr || fields.kind === 'boleto' && shouldReadBarcode(fields)) {
-        const canvas = document.createElement('canvas');
+        const canvas = newDocumentCanvas(1, 1);
         try {
           await renderDocumentPdfPage(page, canvas, 2000, signal);
           if (runOcr) {
@@ -263,7 +524,7 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
             const recognized = await scan(canvas, 'Reconhecendo a ' + name.toLowerCase(), position, pass);
             if (recognized.text.trim().length > text.trim().length || interpretDocumentText(recognized.text).kind) {
               text = recognized.text;
-              fields = interpretDocumentText(text);
+              fields = readDanfeLayout(interpretDocumentText(text), recognized.words, canvas.width, canvas.height, []);
             }
             if (recognized.confidence < 70) uncertain = true;
           }
@@ -273,10 +534,20 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
           }
         } finally { canvas.width = 0; canvas.height = 0; }
       }
+      if (fields.fiscal) fiscalPages.push(fields);
       pages.push(text);
       page.cleanup();
     }
-    return assembleReading(interpretDocumentText(pages.join('\n'), barcodes), incomplete
+    const interpreted = interpretDocumentText(pages.join('\n'), barcodes);
+    const primary = fiscalPages.find(item => item.accessKey) ?? fiscalPages[0];
+    const consistent = fiscalPages.filter(item => !item.accessKey || !primary?.accessKey || item.accessKey === primary.accessKey);
+    const parsed = primary?.fiscal ? {
+      ...interpreted, ...Object.fromEntries(Object.entries(primary).filter(([key, value]) => value && !['fiscal', 'confidence', 'installments'].includes(key))),
+      installments: primary.installments.length ? primary.installments : interpreted.installments,
+      fiscal: { ...primary.fiscal, items: consistent.flatMap(item => item.fiscal?.items ?? []).slice(0, 200) },
+      confidence: primary.confidence,
+    } : interpreted;
+    return assembleReading(parsed, incomplete
       ? 'O reconhecimento cobre até 16 páginas, sendo até 4 digitalizadas. Confira as páginas restantes no original.'
       : uncertain ? 'Uma ou mais páginas tiveram leitura incerta. Confira os dados com o PDF original.' : '');
   } finally {

@@ -1,5 +1,18 @@
 # Histórico de atualizações
 
+## [0.12.0] - 2026-12-20
+
+### Adicionado
+
+- Central de Documentos Fiscais com originais privados, fila para revisão, histórico de alterações, filtros e exportação dos documentos e itens.
+- Revisão de dados fiscais, produtos, tributos e parcelas. A leitura local aceita imagens WEBP e XML fiscal estruturado.
+- Arquivamento sem movimentação, vínculo a pagamentos existentes e lançamento de parcelas confirmadas no livro financeiro.
+
+### Corrigido
+
+- O reconhecimento de DANFE usa posição dos campos, correção de perspectiva, contraste local e leitura de códigos para conferir os dados extraídos.
+- Para registrar pagamento a partir de uma nota fiscal ou boleto, o operador precisa conferir e anexar um comprovante separado.
+
 ## [0.11.0] - 2026-12-19
 
 ### Adicionado

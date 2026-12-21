@@ -4,7 +4,7 @@ import { FinanceError } from '@/lib/finance-actions';
 import { maxDocumentBytes, parseNFeXml, type DocumentMime } from '@/lib/finance-document-fields';
 
 const formats: Record<string, DocumentMime> = {
-  pdf: 'application/pdf', xml: 'application/xml', png: 'image/png', jpeg: 'image/jpeg', jpg: 'image/jpeg',
+  pdf: 'application/pdf', xml: 'application/xml', png: 'image/png', jpeg: 'image/jpeg', jpg: 'image/jpeg', webp: 'image/webp',
 };
 
 export type DocumentUpload = Awaited<ReturnType<typeof verifyDocumentFile>>;
@@ -49,21 +49,50 @@ function validJpeg(buffer: Buffer) {
   return false;
 }
 
+function validWebp(buffer: Buffer) {
+  if (buffer.length < 26 || buffer.toString('ascii', 0, 4) !== 'RIFF'
+    || buffer.toString('ascii', 8, 12) !== 'WEBP' || buffer.readUInt32LE(4) + 8 !== buffer.length) return false;
+  let payload = false;
+  let index = 12;
+  for (; index + 8 <= buffer.length; ) {
+    const kind = buffer.toString('ascii', index, index + 4);
+    const count = buffer.readUInt32LE(index + 4);
+    const start = index + 8;
+    const end = start + count + (count & 1);
+    if (end > buffer.length || kind === 'ANIM' || kind === 'ANMF') return false;
+    if (kind === 'VP8X' && (count !== 10 || (buffer[start] & 2)
+      || !imageSize(1 + buffer.readUIntLE(start + 4, 3), 1 + buffer.readUIntLE(start + 7, 3)))) return false;
+    if (kind === 'VP8 ' || kind === 'VP8L') {
+      if (payload) return false;
+      if (kind === 'VP8 ' && (count < 10 || !buffer.subarray(start + 3, start + 6).equals(Buffer.from([0x9d, 0x01, 0x2a]))
+        || !imageSize(buffer.readUInt16LE(start + 6) & 0x3fff, buffer.readUInt16LE(start + 8) & 0x3fff))) return false;
+      if (kind === 'VP8L') {
+        if (count < 5 || buffer[start] !== 0x2f) return false;
+        const bits = buffer.readUInt32LE(start + 1);
+        if ((bits >>> 29) || !imageSize(1 + (bits & 0x3fff), 1 + ((bits >>> 14) & 0x3fff))) return false;
+      }
+      payload = true;
+    }
+    index = end;
+  }
+  return payload && index === buffer.length;
+}
+
 export async function verifyDocumentFile(file: File) {
   if (file.size < 1 || file.size > maxDocumentBytes) throw new FinanceError('Envie um arquivo de até 6 MB.', 413);
   const name = file.name.split(/[\\/]/).at(-1)?.replace(/\p{Cc}/gu, '').trim() ?? '';
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
   const mime = Object.hasOwn(formats, ext) ? formats[ext] : undefined;
-  if (!mime || name.length > 191) throw new FinanceError('Use PDF, XML de NF-e, JPEG ou PNG com um nome de até 191 caracteres.');
+  if (!mime || name.length > 191) throw new FinanceError('Use PDF, XML fiscal, JPEG, PNG ou WEBP com um nome de até 191 caracteres.');
   const bytes = Buffer.from(await file.arrayBuffer());
   if (mime === 'application/xml') {
     try { parseNFeXml(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
-    catch { throw new FinanceError('Envie um XML válido de NF-e ou NFC-e em UTF-8, sem declarações externas.'); }
+    catch { throw new FinanceError('Envie um XML fiscal válido e compatível em UTF-8, sem declarações externas.'); }
   } else {
     const valid = mime === 'application/pdf'
       ? /^%PDF-\d\.\d(?:\r\n|\n|\r)/.test(bytes.toString('ascii', 0, 12))
         && /startxref\s+\d+\s+%%EOF\s*$/.test(bytes.subarray(-1024).toString('latin1'))
-      : mime === 'image/png' ? validPng(bytes) : validJpeg(bytes);
+      : mime === 'image/png' ? validPng(bytes) : mime === 'image/webp' ? validWebp(bytes) : validJpeg(bytes);
     if (!valid) throw new FinanceError('O conteúdo está inválido ou não corresponde ao formato do arquivo.');
   }
   return { name, mime, bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
