@@ -1,6 +1,8 @@
 import { dateFromText, documentTaxId, moneyFromText, type RecognizedDocumentFields } from './finance-document-fields.ts';
 import { emptyFiscalDocument, fiscalDecimal, validFiscalAccessKey, validFiscalTaxId, type FiscalItem, type ReadingConfidence } from './finance-fiscal-fields.ts';
 
+import { isFiscalColumnHeading } from './finance-document-recovery.ts';
+
 export type OcrWord = { text: string; x: number; y: number; w: number; h: number; confidence: number };
 const clean = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toUpperCase();
 const joined = (words: OcrWord[]) => words.map(word => word.text).join(' ');
@@ -114,6 +116,7 @@ function fiscalTable(header: OcrWord[], rows: ReturnType<typeof spatialRows>): F
     const number = (field: keyof FiscalItem) => moneyFromText(value(field)) || fiscalDecimal(value(field), 10);
     const code = value('code').match(/^[A-Z0-9][A-Z0-9._/-]{0,24}$/i)?.[0];
     const description = value('description').trim();
+    if (isFiscalColumnHeading(description)) continue;
     if (!code || !/[A-Z]{2}/i.test(description)) {
       if (items.length && description && row.words.length < 8 && /[A-Z]{3}/i.test(description)) {
         const item = items.at(-1)!;
@@ -268,6 +271,7 @@ export function readDanfeLayout(fields: RecognizedDocumentFields, words: OcrWord
     if (/^PIX\b/i.test(row)) result.method ||= 'PIX';
     break;
   }
+  if (isFiscalColumnHeading(result.description)) result.description = '';
   if (fiscal.items.length === 1 && !result.description) result.description = fiscal.items[0].description ?? '';
   return result;
 }

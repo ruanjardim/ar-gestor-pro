@@ -4,6 +4,7 @@ import { documentAssetPath } from '@/lib/finance-document-assets.mjs';
 import { readItfBoleto } from '@/lib/finance-document-boleto';
 import { interpretDocumentText, parseNFeXml, type RecognizedDocumentFields } from '@/lib/finance-document-fields';
 import { danfeRegions, readDanfeLayout, spatialRows, type OcrWord } from '@/lib/finance-danfe';
+import { isFiscalColumnHeading, mergeFiscalReadings } from '@/lib/finance-document-recovery';
 import { newDocumentCanvas, prepareDocumentPhoto, withoutDocumentRules } from '@/lib/finance-document-image';
 import { fiscalDecimal, recognizedConfidence, validFiscalAccessKey, validFiscalTaxId, type FiscalItem } from '@/lib/finance-fiscal-fields';
 
@@ -389,7 +390,15 @@ function assembleReading(fields: RecognizedDocumentFields, warning = '', score =
   if (!warning && fields.kind === 'boleto' && (!fields.barcode || !fields.total || !fields.dueDate)) {
     warning = 'Confira a linha digitável, o valor e o vencimento no boleto original. Os dados sem confirmação ficaram em branco.';
   }
-  const confidence = { ...recognizedConfidence(fields, fields.fiscal, score), ...fields.confidence };
+  const baseline = fields.fiscal && score !== 100 ? Math.min(score, 60) : score;
+  const confidence = recognizedConfidence(fields, fields.fiscal, baseline);
+  for (const [path, value] of Object.entries(fields.confidence ?? {})) {
+    if (Object.hasOwn(confidence, path)) confidence[path] = value;
+  }
+  if (!warning && fields.fiscal && (!fields.party || !fields.total || !fields.issueDate ||
+    (fields.kind === 'invoice' && !fields.fiscal.items.length))) {
+    warning = 'A nota fiscal tem campos essenciais ou produtos não identificados. Confira os dados com o original.';
+  }
   if (fields.accessKey && !validFiscalAccessKey(fields.accessKey)) confidence.accessKey = Math.min(39, score);
   if (fields.taxId && !validFiscalTaxId(fields.taxId)) confidence.taxId = Math.min(49, score);
   return { fields: { ...fields, confidence }, warning };
@@ -519,6 +528,7 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
         const fields = readDanfeLayout(parsed, first.words, image.width, image.height, codes);
         let result = first;
         let reviewed = fields;
+        let recoveryWarning = '';
         if (fields.fiscal && !fields.fiscal.items.length && regions.item) {
           const band = itemBand(image, first.words);
           if (band) try {
@@ -546,7 +556,7 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
                 }
               } finally { tile.width = 0; tile.height = 0; }
             }
-            if (line.description && (line.code || line.quantity || line.unitPrice)) {
+            if (line.description && !isFiscalColumnHeading(line.description) && (line.code || line.quantity || line.unitPrice)) {
               const productTotal = fields.fiscal.totals.products;
               if (productTotal && line.total !== productTotal) {
                 delete line.total;
@@ -628,29 +638,22 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
             }
           } finally { band.board.width = 0; band.board.height = 0; }
         }
-        if (fields.fiscal && (!fields.total || !fields.party) && !fields.fiscal.identity.protocol) {
+        if (fields.fiscal && (!fields.total || !fields.party || !fields.issueDate || (fields.kind === 'invoice' && !fields.fiscal.items.length))) {
           const flat = withoutDocumentRules(image);
           try {
             result = await scan(flat, 'Conferindo a estrutura da nota fiscal', 65, 29);
             const second = readDanfeLayout(interpretDocumentText(result.text), result.words, image.width, image.height, codes);
-            if (second.fiscal) reviewed = {
-              ...fields, ...Object.fromEntries(Object.entries(second).filter(([key, value]) => value && !['fiscal', 'confidence', 'installments'].includes(key))),
-              installments: second.installments.length ? second.installments : fields.installments,
-              fiscal: {
-                identity: { ...fields.fiscal.identity, ...second.fiscal.identity },
-                issuer: { ...fields.fiscal.issuer, ...second.fiscal.issuer },
-                recipient: { ...fields.fiscal.recipient, ...second.fiscal.recipient },
-                totals: { ...fields.fiscal.totals, ...second.fiscal.totals },
-                items: second.fiscal.items.length >= fields.fiscal.items.length ? second.fiscal.items : fields.fiscal.items,
-              },
-              confidence: { ...fields.confidence, ...second.confidence },
-            };
+            if (second.fiscal) {
+              const recovered = mergeFiscalReadings(fields, second);
+              reviewed = recovered.fields;
+              if (recovered.needsReview) recoveryWarning = 'As leituras da nota fiscal divergiram. Confira os campos sinalizados com o original.';
+            }
           } finally { flat.width = 0; flat.height = 0; }
         }
         const barcode = shouldReadBarcode(reviewed) ? readPrintedBarcode(image, signal) : '';
         return assembleReading(barcode ? interpretDocumentText(first.text, [barcode]) : reviewed,
-          result.confidence < 70 || result.text.trim().length < 30
-            ? 'A leitura da imagem tem baixa confiança. Confira os dados com o original.' : '', Math.min(87, Math.round(result.confidence)));
+          recoveryWarning || (result.confidence < 70 || result.text.trim().length < 30
+            ? 'A leitura da imagem tem baixa confiança. Confira os dados com o original.' : ''), Math.min(87, Math.round(result.confidence)));
       } finally { image.width = 0; image.height = 0; }
     }
     progress('Abrindo PDF', 5);
