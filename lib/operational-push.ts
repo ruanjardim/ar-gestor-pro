@@ -6,6 +6,7 @@ import {
   operationalNotifications as notifications, operationalPaymentOutbox as payments, operationalPushDeliveries as deliveries, organizations, users,
 } from '@/db/schema';
 import { billingLocalTime } from '@/lib/billing-alerts';
+import { scheduledReminder } from '@/lib/operational-reminder-schedule';
 import { BillingPushError } from '@/lib/billing-push';
 import { billingVapidDetails, pushErrorReason, pushErrorStatus, sendBillingPush } from '@/lib/billing-push-transport';
 import { isDateKey, saoPauloDateKey } from '@/lib/business-date';
@@ -76,6 +77,7 @@ async function outstandingNotices(db: Database, organizationId: number, day: str
         direction, name: license ? license.app : subscription ? row.counterparty || row.description : row.description,
         counterparty, category, method: paymentLabel(license?.method) || (method?.size === 1 ? paymentLabel([...method][0]) : ''),
         cents: row.openCents, due: row.dueDate, clientId: row.clientId, license: Boolean(license) || entry?.source === financeSources.appLicense,
+        registeredAt: subscription ? billingClient?.createdAt : entry?.createdAt,
         destination: subscription ? { page: 'client', clientId: row.clientId! }
           : { page: 'finance', section: direction, transactionId: entry?.id },
       }];
@@ -216,22 +218,28 @@ export async function runOperationalPushJob({ now = new Date(), organizationId }
       if (!dueByOrg.has(org)) dueByOrg.set(org, outstandingNotices(db, org, day));
       return dueByOrg.get(org)!;
     }
-    if (!organizationId && billingLocalTime(now) >= '08:00') {
-      const active = await db.select({ id: organizations.id }).from(organizations).leftJoin(notifications, and(
-        eq(notifications.organizationId, organizations.id), eq(notifications.eventKey, 'summary:' + day),
-      )).where(and(eq(organizations.status, 'active'), isNull(notifications.id))).orderBy(asc(organizations.id)).limit(25);
+    if (!organizationId) {
+      // Daily event keys remain unchanged, including those already emitted by
+      // previous versions. The global job lock and unique key prevent duplicates.
+      const active = await db.select({ id: organizations.id }).from(organizations)
+        .where(eq(organizations.status, 'active')).orderBy(asc(organizations.id));
       for (const org of active) {
         try {
+          const published = await db.select({ key: notifications.eventKey }).from(notifications).where(and(
+            eq(notifications.organizationId, org.id),
+            sql`(${notifications.eventKey} = ${'summary:' + day} OR (${notifications.kind} IN ('receivable','payable') AND ${notifications.eventKey} LIKE ${'%:' + day}))`,
+          ));
+          const sent = new Set(published.map(row => row.key));
           const current = await outstanding(org.id);
-          const due = current.flatMap(item => reminderNotice(item, day) ?? []);
-          const drafts = [operationalSummary(current, day), ...due];
-          totals.created += await db.transaction(tx => publish(tx, org.id, drafts, now, expires(now, dayMs)));
+          const drafts = current.flatMap(item => scheduledReminder(reminderNotice(item, day), item.registeredAt, item.key, now, sent) ?? []);
+          if (billingLocalTime(now) >= '08:00' && !sent.has('summary:' + day)) drafts.unshift(operationalSummary(current, day));
+          if (drafts.length) totals.created += await db.transaction(tx => publish(tx, org.id, drafts, now, expires(now, dayMs)));
           dueByOrg.delete(org.id);
         } catch (error) {
           totals.failed += 1;
           const cause = error && typeof error === 'object' && 'cause' in error ? error.cause : error;
           const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : null;
-          console.warn('[operational-push] Falha ao preparar um resumo.', {
+          console.warn('[operational-push] Falha ao preparar lembretes.', {
             organizationId: org.id, code, error: error instanceof Error ? error.name : 'unknown',
           });
         }

@@ -2,6 +2,10 @@
 
 ## [0.12.1] - 2026-12-26
 
+### Alterado
+
+- Lembretes individuais seguem o horário original de cadastro, sem concentrar o Web Push às 08h; cadastros antigos sem horário são distribuídos ao longo do dia. As réguas de vencimento, o histórico e a prevenção de duplicidade são preservados.
+
 ### Corrigido
 
 - Mensagens temporárias desaparecem automaticamente após quatro segundos ou seis segundos para erros, preservando a central de notificações.

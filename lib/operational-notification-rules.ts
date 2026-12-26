@@ -11,6 +11,7 @@ export type OutstandingNotice = {
   method: string;
   cents: number;
   due: string;
+  registeredAt?: string | null;
   clientId: number | null;
   license: boolean;
   destination: NotificationDestination;

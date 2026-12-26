@@ -245,7 +245,7 @@ export function NotificationPreferences() {
       </CardContent></Card>
       <Card className="content-card notification-preference-card"><CardContent>
         <h2><Clock3 aria-hidden="true"/>Horário dos alertas</h2>
-        <p>Lembretes diários às 08h00, horário de Brasília. Confirmações de pagamento são processadas após o registro.</p>
+        <p>Lembretes individuais no horário de cadastro do cliente ou da conta, no horário de Brasília. Cadastros antigos sem horário registrado recebem alertas distribuídos entre 09h e 18h59. O resumo diário permanece no sininho às 08h; confirmações de pagamento são processadas após o registro.</p>
         <p>Para receber na tela bloqueada e com som, confira as permissões do AR Gestor Pro nas configurações de notificações do aparelho. No Android, a permissão pode aparecer com o nome do navegador.</p>
       </CardContent></Card>
     </div>
