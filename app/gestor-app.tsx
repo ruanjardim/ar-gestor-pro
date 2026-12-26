@@ -301,7 +301,20 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const [billingReliefMode,setBillingReliefMode]=useState<BillingReliefMode>('exempt_until');
   const [subscription,setSubscription]=useState<{client:Client;view:SubscriptionView}|null>(null);
   const manageSubscriptions=currentUser.role==='master'||currentUser.platformAdmin||currentUser.financeAccess;
-  const [notice,setNotice]=useState('');
+  const [notice,setNoticeState]=useState<{ id:number; message:string; kind:'info'|'error'; closing:boolean }|null>(null);
+  const setNotice=useCallback((message:string,kind:'info'|'error'='info')=>{
+    setNoticeState(previous=>({id:(previous?.id??0)+1,message,kind,closing:false}));
+  },[]);
+  const closeNotice=()=>{
+    setNoticeState(previous=>previous&&!previous.closing?{...previous,closing:true}:previous);
+  };
+  useEffect(()=>{
+    if(!notice)return;
+    const timer=window.setTimeout(()=>{
+      setNoticeState(current=>current!==notice?current:notice.closing?null:{...notice,closing:true});
+    },notice.closing?300:notice.kind==='error'?6000:4000);
+    return ()=>window.clearTimeout(timer);
+  },[notice]);
   const [query,setQuery]=useState('');
   const [filterStatus,setFilterStatus]=useState('Todos');
   const [team,setTeam]=useState<TeamData>({users:[],audit:[]});
@@ -356,13 +369,13 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const openEditClient=(client:Client)=>{const devices=clientDisplayDevices(client);resetDuplicateState();setEditingClient(client);setClientName(client.name);setClientWhatsapp(client.whatsapp||'');setClientPhones(client.phones?.length?client.phones.map(({label,phone})=>({label,phone})):[{label:'Principal',phone:client.phone}]);setClientDevices(devices.length?devices.map(item=>({...item})):[emptyClientDevice()]);setCustomerOpen(true)};
   function openNotificationClient(clientId: number, clientRows: Client[]) {
     const client = clientRows.find(item => item.id === clientId);
-    if (!client) { setNotice('O cadastro vinculado a esta notificação está indisponível.'); return; }
+    if (!client) { setNotice('O cadastro vinculado a esta notificação está indisponível.','error'); return; }
     if (currentUser.role === 'master' || financeAllowed) setSubscription({ client, view: 'overview' });
     else openEditClient(client);
   }
   const showInitialDestination = useEffectEvent((destination: NotificationDestination) => {
     if (destination.page === 'client') openNotificationClient(destination.clientId, data.clients);
-    if (destination.page === 'finance' && !financeAllowed) setNotice('Seu perfil não tem acesso ao lançamento financeiro vinculado.');
+    if (destination.page === 'finance' && !financeAllowed) setNotice('Seu perfil não tem acesso ao lançamento financeiro vinculado.','error');
   });
   const followedInitialLink = useRef(false);
   useEffect(() => {
@@ -385,9 +398,9 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       const nextData=await response.json() as DataState;
       setData(nextData);
       return nextData;
-    } catch { setNotice('Não foi possível carregar os dados agora.'); }
+    } catch { setNotice('Não foi possível carregar os dados agora.','error'); }
     finally { setDataLoading(false); }
-  },[onLogout]);
+  },[onLogout,setNotice]);
   useEffect(()=>{
     const timer=window.setTimeout(()=>void load(),0);
     return ()=>window.clearTimeout(timer);
@@ -532,7 +545,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       const result=await response.json() as {error?:string;generatedAt?:string;conflicts?:CustomerDuplicateReportItem[]};
       if(!response.ok) throw new Error(result.error||'Não foi possível analisar a base.');
       setDuplicateReport(result.conflicts??[]);setDuplicateReportGeneratedAt(result.generatedAt??'');
-    } catch(error) {setNotice(error instanceof Error?error.message:'Não foi possível analisar a base.');setDuplicateReportOpen(false)}
+    } catch(error) {setNotice(error instanceof Error?error.message:'Não foi possível analisar a base.','error');setDuplicateReportOpen(false)}
     finally {setDuplicateReportLoading(false)}
   };
   const duplicateMatch=()=>duplicateDetection?.matches.find(match=>match.id===duplicateSelectedId)??duplicateDetection?.matches.find(match=>match.risk!=='low');
@@ -570,7 +583,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       if(match.crossMatches.whatsappToPhone)fields.push('whatsapp');
       if(!clientWhatsapp&&!clientPhones.some(item=>item.phone))fields.push('phone','whatsapp');
       setDuplicateHighlights(fields);
-      void recordDuplicateDecision('complement_information',match.id).catch(error=>setNotice((error as Error).message));
+      void recordDuplicateDecision('complement_information',match.id).catch(error=>setNotice((error as Error).message,'error'));
     }
     if(duplicateDetection)dismissedDuplicateFingerprint.current=duplicateDetection.fingerprint;
     setDuplicateViewedClient(null);
@@ -585,7 +598,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   };
   const cancelDuplicate=()=>{
     const match=duplicateMatch();
-    if(match)void recordDuplicateDecision('cancelled',match.id).catch(error=>setNotice((error as Error).message));
+    if(match)void recordDuplicateDecision('cancelled',match.id).catch(error=>setNotice((error as Error).message,'error'));
     setDuplicateOpen(false);setCustomerOpen(false);resetCustomerForm();
     if (registeringClient) {
       setView('clients');
@@ -621,9 +634,9 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   useEffect(()=>{
     if(view!=='team'&&view!=='organizations')return;
     const refresh=view==='team'?loadTeam:loadOrganizations;
-    const timer=window.setTimeout(()=>void refresh().catch(error=>setNotice((error as Error).message)),0);
+    const timer=window.setTimeout(()=>void refresh().catch(error=>setNotice((error as Error).message,'error')),0);
     return ()=>window.clearTimeout(timer);
-  },[view,loadTeam,loadOrganizations]);
+  },[view,loadTeam,loadOrganizations,setNotice]);
   useEffect(()=>{
     const modelContext=(document as WebMcpDocument).modelContext;
     if(!modelContext?.registerTool) return;
@@ -696,7 +709,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     return eligible.filter(client => allowed.has(client.id));
   }, [allDueClients, counts, dueFilter, pendingClients, pendingOnly]);
   const filteredAudit=team.audit.filter(entry=>activityFilter==='all'||(activityFilter==='clients'&&entry.entityType==='client')||(activityFilter==='team'&&(entry.entityType==='user'||entry.entityType==='session')));
-  const saveSettings=async(values:Record<string,string|boolean>)=>{try{await mutate('saveSettings',{values});setNotice('Configurações salvas.')}catch(e){setNotice((e as Error).message)}};
+  const saveSettings=async(values:Record<string,string|boolean>)=>{try{await mutate('saveSettings',{values});setNotice('Configurações salvas.')}catch(e){setNotice((e as Error).message,'error')}};
   const openAssistedWhatsapp=async(client:BillingClient)=>{
     try {
       const response=await fetch(`/api/whatsapp?action=prepareClient&clientId=${client.id}`,{cache:'no-store'});
@@ -704,7 +717,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       if(!response.ok||!body.phone||!body.message) throw new Error(body.error||'Não foi possível preparar a cobrança.');
       setWhatsappDraft({clientId:client.id,clientName:client.name,phone:body.phone,message:body.message,confirmationId:crypto.randomUUID()});
     } catch(error) {
-      setNotice((error as Error).message);
+      setNotice((error as Error).message,'error');
     }
   };
   const changeClientBlock=async(client:Client,blockStatus:ClientBlockStatus)=>{
@@ -713,7 +726,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       setBlockingClient(null);
       setNotice(blockStatus==='active'?'Cliente desbloqueado.':blockStatus==='temporary_blocked'?'Bloqueio temporário registrado.':'Bloqueio definitivo registrado.');
     } catch(error) {
-      setNotice((error as Error).message);
+      setNotice((error as Error).message,'error');
     }
   };
   const dashboard=<DashboardOverview
@@ -805,7 +818,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
       />
     </Panel>
   </>;
-  const categories=<><Heading icon={Tags} title="Categorias" subtitle="Organize seus clientes por serviço ou grupo"/><Panel><form className="inline-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createCategory',{name:f.get('name')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="name" placeholder="Nome da categoria" required/><Button type="submit"><Plus/>Criar categoria</Button></form><div className="chip-list">{data.categories.length?data.categories.map(c=><span className="category-chip" key={c.id}>{c.name}<button aria-label={'Excluir '+c.name} onClick={()=>void mutate('deleteCategory',{id:c.id})}><X/></button></span>):<p className="empty-copy">Nenhuma categoria criada ainda.</p>}</div></Panel></>;
+  const categories=<><Heading icon={Tags} title="Categorias" subtitle="Organize seus clientes por serviço ou grupo"/><Panel><form className="inline-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createCategory',{name:f.get('name')});form.reset()}catch(x){setNotice((x as Error).message,'error')}}}><Input name="name" placeholder="Nome da categoria" required/><Button type="submit"><Plus/>Criar categoria</Button></form><div className="chip-list">{data.categories.length?data.categories.map(c=><span className="category-chip" key={c.id}>{c.name}<button aria-label={'Excluir '+c.name} onClick={()=>void mutate('deleteCategory',{id:c.id})}><X/></button></span>):<p className="empty-copy">Nenhuma categoria criada ainda.</p>}</div></Panel></>;
   const search = <>
     <Heading icon={Search} title="Busca Avançada" subtitle="Localize clientes por dados cadastrais ou técnicos" />
     <Panel className="client-registry-panel">
@@ -876,7 +889,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     </Panel>
   </>;
 
-  const notes=<><Heading icon={StickyNote} title="Bloco de Notas" subtitle="Notas particulares da equipe"/><Panel><form className="stack-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createNote',{title:f.get('title'),content:f.get('content')});form.reset()}catch(x){setNotice((x as Error).message)}}}><Input name="title" placeholder="Nome da nota" required/><Textarea name="content" placeholder="Escreva sua nota" required/><Button type="submit"><Plus/>Criar e salvar nota</Button></form></Panel><div className="note-grid">{data.notes.length?data.notes.map(n=><Panel key={n.id}><div className="card-title-row"><h3>{n.title}</h3><Button size="icon-sm" variant="destructive" onClick={()=>void mutate('deleteNote',{id:n.id})}><Trash2/></Button></div><p className="note-content">{n.content}</p></Panel>):<Panel><p className="empty-copy">Nenhuma nota salva ainda.</p></Panel>}</div></>;
+  const notes=<><Heading icon={StickyNote} title="Bloco de Notas" subtitle="Notas particulares da equipe"/><Panel><form className="stack-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await mutate('createNote',{title:f.get('title'),content:f.get('content')});form.reset()}catch(x){setNotice((x as Error).message,'error')}}}><Input name="title" placeholder="Nome da nota" required/><Textarea name="content" placeholder="Escreva sua nota" required/><Button type="submit"><Plus/>Criar e salvar nota</Button></form></Panel><div className="note-grid">{data.notes.length?data.notes.map(n=><Panel key={n.id}><div className="card-title-row"><h3>{n.title}</h3><Button size="icon-sm" variant="destructive" onClick={()=>void mutate('deleteNote',{id:n.id})}><Trash2/></Button></div><p className="note-content">{n.content}</p></Panel>):<Panel><p className="empty-copy">Nenhuma nota salva ainda.</p></Panel>}</div></>;
 
   const reportCards=[
     ['Relatório Mensal','Visão geral completa do mês',['Lista completa de clientes','Estatísticas de vencimentos','Valores totais e médios']],
@@ -889,7 +902,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     onNotice={message=>{setNotice(message);void load();}} onSubscription={clientId=>{
       const client=data.clients.find(item=>item.id===clientId);
       if(client)setSubscription({client,view:'overview'});
-      else setNotice('Atualize a lista de clientes para abrir esta assinatura.');
+      else setNotice('Atualize a lista de clientes para abrir esta assinatura.','error');
     }}/>:null;
   const charts=financeAllowed?financialWorkspace('bi'):<>
     <Heading icon={BarChart3} title="Inteligência de Negócios"/>
@@ -906,7 +919,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const openCollectionClient=(id:number)=>{
     const client=data.clients.find(item=>item.id===id);
     if(client)openEditClient(client);
-    else setNotice('Este cadastro não está mais disponível.');
+    else setNotice('Este cadastro não está mais disponível.','error');
   };
   const reminders=<WhatsAppPanel key="whatsapp-rules" initialTab="settings" allowed={manageSubscriptions}
     isMaster={currentUser.role==='master'} onClient={openCollectionClient} onAssisted={()=>{if(selectView('due'))setPendingOnly(true);}}/>;
@@ -919,11 +932,11 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   const pix=<><Heading icon={Gem} title="Configurar PIX" subtitle="Cadastre o PIX usado nas cobranças desta equipe"/>{settingsForm('pix')}</>;
   const finance=financialWorkspace(financeSection);
   const billing=<><Heading icon={CreditCard} title="Acesso do Gestor" subtitle={`Ambiente de ${currentUser.organizationName}`}/><Panel><div className="ownership-card"><ShieldCheck/><div><h2>Dados separados por empresa</h2><p>Usuários desta empresa compartilham os mesmos clientes. Outras empresas não conseguem acessar estes dados.</p></div></div></Panel></>;
-  const organizationsView=<><Heading icon={Building2} title="Empresas" subtitle="Crie ambientes separados para novos clientes do AR Gestor Pro"/><div className="team-grid"><Panel><h2>Nova empresa</h2><p>Ao criar, o responsável recebe uma conta Master para administrar seus próprios colaboradores.</p><form className="stack-form" onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);void manageOrganization('createOrganization',{name:f.get('name'),masterName:f.get('masterName'),masterEmail:f.get('masterEmail'),password:f.get('password')}).then(()=>{form.reset();setNotice('Empresa e acesso Master criados com sucesso.')}).catch(error=>setNotice((error as Error).message))}}><Field label="Nome da empresa"><Input name="name" required minLength={2}/></Field><Field label="Nome do responsável"><Input name="masterName" required minLength={2}/></Field><Field label="E-mail do Master"><Input name="masterEmail" type="email" required/></Field><Field label="Senha temporária"><Input name="password" type="password" required minLength={10}/></Field><Button type="submit"><Building2/>Criar empresa e acesso</Button></form></Panel><Panel><h2>Como funciona</h2><div className="team-explainer"><ShieldCheck/><p>Cada empresa possui clientes, equipe, PIX, mensagens e WhatsApp separados.</p></div><div className="team-explainer"><Users/><p>O Master da empresa cria colaboradores que enxergam somente o ambiente daquela empresa.</p></div></Panel></div><Panel><div className="section-toolbar"><span>{organizations.length} empresa(s)</span><Button variant="outline" onClick={()=>void loadOrganizations()}><RefreshCw/>Atualizar</Button></div><OperationalTable rows={organizations} ordering={organizationOrdering} searchLabel="Buscar empresa" searchText={org=>[org.name,org.slug].join(' ')}>{visible=><Table className="responsive-table"><TableHeader><TableRow><TableHead>Empresa</TableHead><TableHead>Plano</TableHead><TableHead>Usuários</TableHead><TableHead>Clientes</TableHead><TableHead>Status</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{visible.map(org=><TableRow key={org.id}><TableCell data-label="Empresa"><strong>{org.name}</strong><small>{org.slug}</small></TableCell><TableCell data-label="Plano"><select value={org.plan} onChange={e=>void manageOrganization('setOrganizationPlan',{id:org.id,plan:e.target.value}).catch(error=>setNotice((error as Error).message))}><option value="standard">Padrão</option><option value="pro">Pro</option><option value="internal">Interno</option></select></TableCell><TableCell data-label="Usuários">{org.users}</TableCell><TableCell data-label="Clientes">{org.clients}</TableCell><TableCell data-label="Status"><span className={'status '+(org.status==='active'?'status-em-dia':'status-vencido')}>{org.status==='active'?'Ativa':'Bloqueada'}</span></TableCell><TableCell data-label="Ações"><Button size="sm" variant="outline" disabled={org.id===currentUser.organizationId} onClick={()=>void manageOrganization('setOrganizationStatus',{id:org.id,status:org.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message))}>{org.status==='active'?'Bloquear':'Ativar'}</Button></TableCell></TableRow>)}</TableBody></Table>}</OperationalTable></Panel></>;
+  const organizationsView=<><Heading icon={Building2} title="Empresas" subtitle="Crie ambientes separados para novos clientes do AR Gestor Pro"/><div className="team-grid"><Panel><h2>Nova empresa</h2><p>Ao criar, o responsável recebe uma conta Master para administrar seus próprios colaboradores.</p><form className="stack-form" onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);void manageOrganization('createOrganization',{name:f.get('name'),masterName:f.get('masterName'),masterEmail:f.get('masterEmail'),password:f.get('password')}).then(()=>{form.reset();setNotice('Empresa e acesso Master criados com sucesso.')}).catch(error=>setNotice((error as Error).message,'error'))}}><Field label="Nome da empresa"><Input name="name" required minLength={2}/></Field><Field label="Nome do responsável"><Input name="masterName" required minLength={2}/></Field><Field label="E-mail do Master"><Input name="masterEmail" type="email" required/></Field><Field label="Senha temporária"><Input name="password" type="password" required minLength={10}/></Field><Button type="submit"><Building2/>Criar empresa e acesso</Button></form></Panel><Panel><h2>Como funciona</h2><div className="team-explainer"><ShieldCheck/><p>Cada empresa possui clientes, equipe, PIX, mensagens e WhatsApp separados.</p></div><div className="team-explainer"><Users/><p>O Master da empresa cria colaboradores que enxergam somente o ambiente daquela empresa.</p></div></Panel></div><Panel><div className="section-toolbar"><span>{organizations.length} empresa(s)</span><Button variant="outline" onClick={()=>void loadOrganizations()}><RefreshCw/>Atualizar</Button></div><OperationalTable rows={organizations} ordering={organizationOrdering} searchLabel="Buscar empresa" searchText={org=>[org.name,org.slug].join(' ')}>{visible=><Table className="responsive-table"><TableHeader><TableRow><TableHead>Empresa</TableHead><TableHead>Plano</TableHead><TableHead>Usuários</TableHead><TableHead>Clientes</TableHead><TableHead>Status</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{visible.map(org=><TableRow key={org.id}><TableCell data-label="Empresa"><strong>{org.name}</strong><small>{org.slug}</small></TableCell><TableCell data-label="Plano"><select value={org.plan} onChange={e=>void manageOrganization('setOrganizationPlan',{id:org.id,plan:e.target.value}).catch(error=>setNotice((error as Error).message,'error'))}><option value="standard">Padrão</option><option value="pro">Pro</option><option value="internal">Interno</option></select></TableCell><TableCell data-label="Usuários">{org.users}</TableCell><TableCell data-label="Clientes">{org.clients}</TableCell><TableCell data-label="Status"><span className={'status '+(org.status==='active'?'status-em-dia':'status-vencido')}>{org.status==='active'?'Ativa':'Bloqueada'}</span></TableCell><TableCell data-label="Ações"><Button size="sm" variant="outline" disabled={org.id===currentUser.organizationId} onClick={()=>void manageOrganization('setOrganizationStatus',{id:org.id,status:org.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message,'error'))}>{org.status==='active'?'Bloquear':'Ativar'}</Button></TableCell></TableRow>)}</TableBody></Table>}</OperationalTable></Panel></>;
   const teamView=<><Heading icon={UserPlus} title="Equipe" subtitle="Contas individuais com acesso aos mesmos dados"/>
-    <div className="team-grid"><Panel><h2>Cadastrar pessoa</h2><p>Crie uma senha temporária e envie diretamente ao colega.</p><form className="stack-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await manageUser('createUser',{name:f.get('name'),email:f.get('email'),password:f.get('password'),role:f.get('role')});form.reset();setNotice('Conta criada com sucesso.')}catch(error){setNotice((error as Error).message)}}}><Field label="Nome"><Input name="name" required minLength={2}/></Field><Field label="E-mail"><Input name="email" type="email" required/></Field><Field label="Senha temporária"><Input name="password" type="password" required minLength={10}/></Field><Field label="Permissão"><select name="role" defaultValue="member"><option value="member">Colaborador</option><option value="master">Master</option></select></Field><Button type="submit"><UserPlus/>Criar conta</Button></form></Panel>
+    <div className="team-grid"><Panel><h2>Cadastrar pessoa</h2><p>Crie uma senha temporária e envie diretamente ao colega.</p><form className="stack-form" onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const f=new FormData(form);try{await manageUser('createUser',{name:f.get('name'),email:f.get('email'),password:f.get('password'),role:f.get('role')});form.reset();setNotice('Conta criada com sucesso.')}catch(error){setNotice((error as Error).message,'error')}}}><Field label="Nome"><Input name="name" required minLength={2}/></Field><Field label="E-mail"><Input name="email" type="email" required/></Field><Field label="Senha temporária"><Input name="password" type="password" required minLength={10}/></Field><Field label="Permissão"><select name="role" defaultValue="member"><option value="member">Colaborador</option><option value="master">Master</option></select></Field><Button type="submit"><UserPlus/>Criar conta</Button></form></Panel>
     <Panel><h2>Como funciona</h2><div className="team-explainer"><ShieldCheck/><p><strong>Master</strong> acessa tudo e administra a equipe.</p></div><div className="team-explainer"><Users/><p><strong>Colaborador</strong> acessa clientes, notas, cobranças e configurações compartilhadas.</p></div><p>As ações ficam registradas para você saber quem alterou cada item.</p></Panel></div>
-    <Panel><div className="section-toolbar"><span>{team.users.length} conta(s)</span><Button variant="outline" onClick={()=>void loadTeam()}><RefreshCw/>Atualizar</Button></div><OperationalTable rows={team.users} ordering={teamOrdering} searchLabel="Buscar pessoa na equipe" searchText={person=>[person.name,person.email].join(' ')}>{visible=><Table className="responsive-table"><TableHeader><TableRow><TableHead>Pessoa</TableHead><TableHead>Permissão</TableHead><TableHead>Status</TableHead><TableHead>Financeiro</TableHead><TableHead>Último acesso</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{visible.map(person=><TableRow key={person.id}><TableCell data-label="Pessoa"><strong>{person.name}</strong><small>{person.email}</small></TableCell><TableCell data-label="Permissão"><span className="role-pill">{person.role==='master'?'Master':'Colaborador'}</span></TableCell><TableCell data-label="Status"><span className={'status '+(person.status==='active'?'status-em-dia':'status-vencido')}>{person.status==='active'?'Ativo':'Bloqueado'}</span></TableCell><TableCell data-label="Financeiro"><span className={'status '+((person.financeAccess||person.platformAdmin)?'status-em-dia':'status-vencido')}>{person.financeAccess||person.platformAdmin?'Liberado':'Sem acesso'}</span></TableCell><TableCell data-label="Último acesso">{person.lastLoginAt?new Date(person.lastLoginAt).toLocaleString('pt-BR'):'Nunca entrou'}</TableCell><TableCell data-label="Ações"><div className="team-actions"><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setRole',{id:person.id,role:person.role==='master'?'member':'master'}).catch(error=>setNotice((error as Error).message))}>{person.role==='master'?'Tornar colaborador':'Tornar Master'}</Button><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setStatus',{id:person.id,status:person.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message))}>{person.status==='active'?'Bloquear':'Ativar'}</Button>{currentUser.platformAdmin&&!person.platformAdmin&&<Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setFinanceAccess',{id:person.id,financeAccess:!person.financeAccess}).then(()=>setNotice(person.financeAccess?'Acesso financeiro removido.':'Acesso financeiro liberado.')).catch(error=>setNotice((error as Error).message))}>{person.financeAccess?'Retirar financeiro':'Liberar financeiro'}</Button>}<Button size="sm" variant="outline" onClick={()=>{const password=prompt('Digite a nova senha temporária (mínimo 10 caracteres):');if(password)void manageUser('resetPassword',{id:person.id,password}).then(()=>setNotice('Senha redefinida.')).catch(error=>setNotice((error as Error).message))}}><KeyRound/>Nova senha</Button></div></TableCell></TableRow>)}</TableBody></Table>}</OperationalTable></Panel>
+    <Panel><div className="section-toolbar"><span>{team.users.length} conta(s)</span><Button variant="outline" onClick={()=>void loadTeam()}><RefreshCw/>Atualizar</Button></div><OperationalTable rows={team.users} ordering={teamOrdering} searchLabel="Buscar pessoa na equipe" searchText={person=>[person.name,person.email].join(' ')}>{visible=><Table className="responsive-table"><TableHeader><TableRow><TableHead>Pessoa</TableHead><TableHead>Permissão</TableHead><TableHead>Status</TableHead><TableHead>Financeiro</TableHead><TableHead>Último acesso</TableHead><TableHead>Ações</TableHead></TableRow></TableHeader><TableBody>{visible.map(person=><TableRow key={person.id}><TableCell data-label="Pessoa"><strong>{person.name}</strong><small>{person.email}</small></TableCell><TableCell data-label="Permissão"><span className="role-pill">{person.role==='master'?'Master':'Colaborador'}</span></TableCell><TableCell data-label="Status"><span className={'status '+(person.status==='active'?'status-em-dia':'status-vencido')}>{person.status==='active'?'Ativo':'Bloqueado'}</span></TableCell><TableCell data-label="Financeiro"><span className={'status '+((person.financeAccess||person.platformAdmin)?'status-em-dia':'status-vencido')}>{person.financeAccess||person.platformAdmin?'Liberado':'Sem acesso'}</span></TableCell><TableCell data-label="Último acesso">{person.lastLoginAt?new Date(person.lastLoginAt).toLocaleString('pt-BR'):'Nunca entrou'}</TableCell><TableCell data-label="Ações"><div className="team-actions"><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setRole',{id:person.id,role:person.role==='master'?'member':'master'}).catch(error=>setNotice((error as Error).message,'error'))}>{person.role==='master'?'Tornar colaborador':'Tornar Master'}</Button><Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setStatus',{id:person.id,status:person.status==='active'?'blocked':'active'}).catch(error=>setNotice((error as Error).message,'error'))}>{person.status==='active'?'Bloquear':'Ativar'}</Button>{currentUser.platformAdmin&&!person.platformAdmin&&<Button size="sm" variant="outline" disabled={person.id===currentUser.id} onClick={()=>void manageUser('setFinanceAccess',{id:person.id,financeAccess:!person.financeAccess}).then(()=>setNotice(person.financeAccess?'Acesso financeiro removido.':'Acesso financeiro liberado.')).catch(error=>setNotice((error as Error).message,'error'))}>{person.financeAccess?'Retirar financeiro':'Liberar financeiro'}</Button>}<Button size="sm" variant="outline" onClick={()=>{const password=prompt('Digite a nova senha temporária (mínimo 10 caracteres):');if(password)void manageUser('resetPassword',{id:person.id,password}).then(()=>setNotice('Senha redefinida.')).catch(error=>setNotice((error as Error).message,'error'))}}><KeyRound/>Nova senha</Button></div></TableCell></TableRow>)}</TableBody></Table>}</OperationalTable></Panel>
     <Panel><div className="activity-heading"><div><h2>Atividade recente</h2><p>Acompanhe separadamente as alterações em clientes e colaboradores.</p></div><fieldset className="activity-filters"><legend className="sr-only">Filtrar atividades</legend><Button className={activityFilter==='all'?'activity-filter-active':''} size="sm" variant={activityFilter==='all'?'default':'outline'} onClick={()=>setActivityFilter('all')}>Ver todas <span>{team.audit.length}</span></Button><Button className={activityFilter==='clients'?'activity-filter-active':''} size="sm" variant={activityFilter==='clients'?'default':'outline'} onClick={()=>setActivityFilter('clients')}>Clientes <span>{team.audit.filter(entry=>entry.entityType==='client').length}</span></Button><Button className={activityFilter==='team'?'activity-filter-active':''} size="sm" variant={activityFilter==='team'?'default':'outline'} onClick={()=>setActivityFilter('team')}>Colaboradores <span>{team.audit.filter(entry=>entry.entityType==='user'||entry.entityType==='session').length}</span></Button></fieldset></div><div className="audit-list">{filteredAudit.length?filteredAudit.map(entry=><div key={entry.id}><strong>{entry.userName}</strong><span>{activityLabels[entry.action]??entry.action.replaceAll('_',' ')}{entry.details?' · '+entry.details:''}</span><time>{new Date(entry.createdAt).toLocaleString('pt-BR')}</time></div>):<p className="empty-copy">Nenhuma atividade nesta categoria.</p>}</div></Panel>
   </>;
   const profile = showNotificationPreferences ? <>
@@ -947,7 +960,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
           <Bell aria-hidden="true"/>Notificações<ChevronRight aria-hidden="true"/>
         </Button>
       </Panel>
-      <Panel><h2>Alterar senha</h2><form className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const response=await fetch('/api/auth',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'changePassword',currentPassword:f.get('currentPassword'),newPassword:f.get('newPassword')})});const result=await response.json() as {error?:string};if(!response.ok)throw new Error(result.error||'Não foi possível alterar a senha.');alert('Senha alterada. Entre novamente com a nova senha.');onLogout()}catch(error){setNotice((error as Error).message)}}}><Field label="Senha atual"><Input name="currentPassword" type="password" required/></Field><Field label="Nova senha"><Input name="newPassword" type="password" minLength={10} required/></Field><Button type="submit"><KeyRound/>Alterar senha</Button></form></Panel>
+      <Panel><h2>Alterar senha</h2><form className="stack-form" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const response=await fetch('/api/auth',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'changePassword',currentPassword:f.get('currentPassword'),newPassword:f.get('newPassword')})});const result=await response.json() as {error?:string};if(!response.ok)throw new Error(result.error||'Não foi possível alterar a senha.');alert('Senha alterada. Entre novamente com a nova senha.');onLogout()}catch(error){setNotice((error as Error).message,'error')}}}><Field label="Senha atual"><Input name="currentPassword" type="password" required/></Field><Field label="Nova senha"><Input name="newPassword" type="password" minLength={10} required/></Field><Button type="submit"><KeyRound/>Alterar senha</Button></form></Panel>
     </div>
   </>;
   const about=<><Heading icon={Info} title="Sobre o sistema"/><AboutSystem/></>;
@@ -1034,7 +1047,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
                 return;
               }
               if (destination.page === 'finance') {
-                if (!financeAllowed) { setNotice('Seu perfil não tem acesso ao lançamento financeiro vinculado.'); return; }
+                if (!financeAllowed) { setNotice('Seu perfil não tem acesso ao lançamento financeiro vinculado.','error'); return; }
                 if (selectView('finance')) {
                   setFinanceSection(destination.section);
                   setFinanceTarget(destination.transactionId ?? null);
@@ -1049,7 +1062,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
             <Button variant="outline" size="lg" aria-label="Sair" onClick={onLogout}><LogOut aria-hidden="true"/><span className="logout-text">Sair</span></Button>
           </div>
         </header>
-        {notice&&<div className="notice"><output>{notice}</output><Button variant="ghost" size="icon-sm" aria-label="Fechar mensagem" onClick={()=>setNotice('')}><X aria-hidden="true"/></Button></div>}
+        {notice&&<div key={notice.id} className={notice.closing?'notice is-closing':'notice'}><output role={notice.kind==='error'?'alert':'status'}>{notice.message}</output><Button variant="ghost" size="icon-sm" aria-label="Fechar mensagem" onClick={closeNotice}><X aria-hidden="true"/></Button></div>}
         <main
           id="workspace-content"
           className={'dashboard-content' + (operationalClientsView ? ' client-registry-workspace' : '') +
@@ -1155,7 +1168,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
             await mutate('setClientBillingRelief',{id:billingClient.id,mode,reason:fields.get('reason'),endsAt:fields.get('endsAt')});
             setBillingClient(null);
             setNotice(mode==='normal'?'Cobrança normal retomada.':'Isenção registrada.');
-          }catch(error){setNotice((error as Error).message)}
+          }catch(error){setNotice((error as Error).message,'error')}
         }}>
           <Field label="Tipo de isenção"><select value={billingReliefMode} onChange={event=>setBillingReliefMode(event.target.value as BillingReliefMode)}>
             <option value="exempt_until">Isento até uma data</option><option value="exempt_indefinite">Isento sem prazo</option>

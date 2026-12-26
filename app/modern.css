@@ -414,6 +414,16 @@ body { padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right,
 
 .notice,.theme-light .notice { top:calc(var(--header-height) + var(--safe-top) + 8px); color:var(--foreground); max-width:min(420px,calc(100vw - 32px)); border-inline-start:3px solid var(--primary); }
 .notice > output { overflow-wrap:anywhere; }
+.notice { animation:notice-enter 300ms ease-out both; }
+.notice.is-closing { animation:notice-exit 300ms ease-in both; }
+@keyframes notice-enter {
+  from { transform:translateX(calc(100% + 24px)); opacity:0; }
+  to { transform:translateX(0); opacity:1; }
+}
+@keyframes notice-exit {
+  from { transform:translateX(0); opacity:1; }
+  to { transform:translateX(calc(100% + 24px)); opacity:0; }
+}
 .release-version { font-size:.8125rem; color:var(--muted-foreground); font-variant-numeric:tabular-nums; }
 .about-system { max-width:54rem; padding:var(--space-5); border-radius:var(--radius); }
 .about-system h2 { font-size:1.25rem; }
