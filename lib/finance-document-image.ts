@@ -69,7 +69,7 @@ function projection([a, b, c, d]: readonly Point[]) {
     ay: b.y * (1 + g) - a.y, by: d.y * (1 + h) - a.y, cy: a.y, g, h };
 }
 
-export async function prepareDocumentPhoto(file: File, signal: AbortSignal) {
+export async function prepareDocumentPhoto(file: File, signal: AbortSignal, preserveEdges = false) {
   const url = URL.createObjectURL(file);
   try {
     const image = new Image();
@@ -95,7 +95,7 @@ export async function prepareDocumentPhoto(file: File, signal: AbortSignal) {
     const scale = Math.min(2.5, 2440 / Math.max(width, height));
     const canvas = newDocumentCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
     const context = canvas.getContext('2d', { willReadFrequently: true })!;
-    if (corners) {
+    if (corners && !preserveEdges) {
       const map = projection(corners);
       const base = sourceContext.getImageData(0, 0, source.width, source.height).data;
       const output = context.createImageData(canvas.width, canvas.height);
@@ -120,7 +120,7 @@ export async function prepareDocumentPhoto(file: File, signal: AbortSignal) {
       context.putImageData(output, 0, 0);
     } else context.drawImage(source, 0, 0, canvas.width, canvas.height);
     source.width = 0;
-    enhanceDocumentContrast(canvas);
+    enhanceDocumentContrast(canvas, preserveEdges ? 1.65 : 2.65);
     const aligned = straightenDocument(canvas, signal);
     if (aligned !== canvas) { canvas.width = 0; canvas.height = 0; }
     return aligned;
@@ -180,7 +180,7 @@ export function withoutDocumentRules(canvas: HTMLCanvasElement) {
   return copy;
 }
 
-function enhanceDocumentContrast(canvas: HTMLCanvasElement) {
+function enhanceDocumentContrast(canvas: HTMLCanvasElement, gain = 2.65) {
   const { width, height } = canvas;
   const context = canvas.getContext('2d', { willReadFrequently: true })!;
   const image = context.getImageData(0, 0, width, height);
@@ -208,7 +208,7 @@ function enhanceDocumentContrast(canvas: HTMLCanvasElement) {
     const lower = whites[(top + 1) * columns + left] * (1 - dx) + whites[(top + 1) * columns + left + 1] * dx;
     const white = upper * (1 - dy) + lower * dy;
     const at = (y * width + x) * 4;
-    const light = Math.max(0, Math.min(255, 255 - (white - luminance(data, at)) * 2.65));
+    const light = Math.max(0, Math.min(255, 255 - (white - luminance(data, at)) * gain));
     data[at] = data[at + 1] = data[at + 2] = light;
   }
   context.putImageData(image, 0, 0);

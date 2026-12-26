@@ -547,13 +547,7 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
                   ? await scan(band.board, 'Conferindo o código do produto', 73, 3, '6', 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-',
                     { left: 30, top: index * band.lineHeight, width: 93, height: band.lineHeight - 13 })
                   : await scan(tile, 'Conferindo valores da tabela', 73 + index * 3, 3, '6', '0123456789,. ');
-                let value = recognized.text.trim();
-                if (name === 'total' && recognized.words.length === 1 && fields.fiscal.totals.products?.length === value.length) {
-                  const printed = fields.fiscal.totals.products;
-                  const differing = value.split('').flatMap((digit, index) => digit !== printed[index] ? [index] : []);
-                  if (differing.length === 1 && printed[differing[0]] === '8' && /^[0-9]+,\d{2}$/.test(value)
-                    && printedEight(tile, recognized.words[0], differing[0])) value = printed;
-                }
+                const value = recognized.text.trim();
                 const accepted = name === 'code' ? /^[A-Z0-9][A-Z0-9._/-]{0,24}$/i.test(value)
                   : name === 'quantity' ? /^\d+(?:[,.]\d+)?$/.test(value) : /^\d+[,.]\d{2,10}$/.test(value);
                 if (accepted) {
@@ -563,24 +557,18 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
               } finally { tile.width = 0; tile.height = 0; }
             }
             if (line.description && !isFiscalColumnHeading(line.description) && (line.code || line.quantity || line.unitPrice)) {
-              const productTotal = fields.fiscal.totals.products;
-              if (productTotal && line.total !== productTotal) {
-                delete line.total;
-                delete marks['items.0.total'];
+              // The first recovered line is not necessarily the only product. Never force its total to equal the invoice's product sum.
+              if (!line.total) {
                 const at = band.fields.findIndex(field => field.name === 'total');
-                for (const threshold of [0, 85, 115]) {
-                  const tile = threshold ? isolatedNumber(band.board, 29, at * band.lineHeight, 102, band.lineHeight, threshold)
-                    : cropped(band.board, 38, at * band.lineHeight + 21, 91, band.lineHeight - 25);
-                  try {
-                    const localized = await scan(tile, 'Conferindo o total impresso da linha', 85, 3, '6', '0123456789,. ');
-                    const printed = localized.text.trim();
-                    if (/^\d+[,.]\d{2}$/.test(printed) && fiscalDecimal(printed) === productTotal) {
-                      line.total = fiscalDecimal(printed);
-                      marks['items.0.total'] = localized.confidence;
-                      break;
-                    }
-                  } finally { tile.width = 0; tile.height = 0; }
-                }
+                const tile = isolatedNumber(band.board, 29, at * band.lineHeight, 102, band.lineHeight, 115);
+                try {
+                  const localized = await scan(tile, 'Conferindo o total impresso da linha', 85, 3, '6', '0123456789,. ');
+                  const printed = localized.text.trim();
+                  if (/^\d+[,.]\d{2}$/.test(printed)) {
+                    line.total = fiscalDecimal(printed);
+                    marks['items.0.total'] = localized.confidence;
+                  }
+                } finally { tile.width = 0; tile.height = 0; }
               }
               const area = band.continuation;
               if (band.cells || (area && area.width > 40)) {
@@ -644,12 +632,18 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
             }
           } finally { band.board.width = 0; band.board.height = 0; }
         }
-        if (fields.fiscal && (!fields.total || !fields.party || !fields.issueDate || (fields.kind === 'invoice' && !fields.fiscal.items.length) || fiscalArithmetic(fields).length)) {
-          const flat = withoutDocumentRules(image);
+        if (!fields.kind || (fields.fiscal && (!fields.total || !fields.party || !fields.issueDate ||
+          (fields.kind === 'invoice' && (!fields.fiscal.items.length || !fields.dueDate)) || fiscalArithmetic(fields).length))) {
+          // Recover details potentially lost through the first perspective crop or aggressive contrast.
+          const alternate = await prepareDocumentPhoto(file, signal, true);
+          let flat: HTMLCanvasElement;
+          try { flat = withoutDocumentRules(alternate); }
+          finally { alternate.width = 0; alternate.height = 0; }
           try {
             result = await scan(flat, 'Conferindo a estrutura da nota fiscal', 65, 29);
             const second = readDanfeLayout(interpretDocumentText(result.text), result.words, flat.width, flat.height, codes);
-            if (second.fiscal) {
+            if (second.fiscal && !fields.fiscal && !fields.kind) reviewed = second;
+            else if (second.fiscal && fields.fiscal) {
               const recovered = mergeFiscalReadings(fields, second);
               reviewed = recovered.fields;
               if (recovered.needsReview) recoveryWarning = 'As leituras da nota fiscal divergiram. Confira os campos sinalizados com o original.';

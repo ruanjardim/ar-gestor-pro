@@ -8,13 +8,13 @@ function cents(value?: string): bigint | null {
   const normalized = /^\d{1,3}(?:\.\d{3})+,\d{1,2}$/.test(raw) ? raw.replace(/\./g,'').replace(',','.') : raw.replace(',','.');
   if (!/^\d{1,12}(?:\.\d{1,2})?$/.test(normalized)) return null;
   const [whole,fraction=''] = normalized.split('.');
-  return BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'));
+  return BigInt(whole)*BigInt(100)+BigInt(fraction.padEnd(2,'0'));
 }
 
 function exactDecimal(value?: string) {
   if (!value || !/^\d{1,12}(?:[,.]\d{1,10})?$/.test(value.trim())) return null;
   const [whole,fraction=''] = value.trim().replace(',','.').split('.');
-  return {digits:BigInt(whole+fraction),scale:10n**BigInt(fraction.length)};
+  return {digits:BigInt(whole+fraction),scale:BigInt(10)**BigInt(fraction.length)};
 }
 
 export function fiscalArithmetic(fields: RecognizedDocumentFields): FiscalArithmeticIssue[] {
@@ -22,13 +22,13 @@ export function fiscalArithmetic(fields: RecognizedDocumentFields): FiscalArithm
   if (!fiscal) return [];
   const issues: FiscalArithmeticIssue[]=[];
   const warn=(message:string,paths:string[])=>issues.push({message,paths});
-  const sum=(values:(bigint|null)[])=>values.every(value=>value!==null)?values.reduce<bigint>((a,b)=>a+(b??0n),0n):null;
-  const differs=(a:bigint|null,b:bigint|null)=>a!==null&&b!==null&&(a-b>1n||b-a>1n);
+  const sum=(values:(bigint|null)[])=>values.every(value=>value!==null)?values.reduce<bigint>((a,b)=>a+(b??BigInt(0)),BigInt(0)):null;
+  const differs=(a:bigint|null,b:bigint|null)=>a!==null&&b!==null&&(a-b>BigInt(1)||b-a>BigInt(1));
   fiscal.items.forEach((item,index)=>{
     const q=exactDecimal(item.quantity), u=exactDecimal(item.unitPrice), total=cents(item.total);
     if(q&&u&&total!==null){
       const divisor=q.scale*u.scale;
-      const expected=(q.digits*u.digits*100n+divisor/2n)/divisor;
+      const expected=(q.digits*u.digits*BigInt(100)+divisor/BigInt(2))/divisor;
       if(differs(expected,total)) warn('Quantidade × valor unitário diverge do total bruto do item '+(index+1)+'.',['items.'+index+'.quantity','items.'+index+'.unitPrice','items.'+index+'.total']);
     }
   });

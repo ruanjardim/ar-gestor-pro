@@ -17,6 +17,7 @@ import { cashDate, financeSources, financialTypes, ledgerCents, readCents, sugge
   type FinanceSnapshot, type FinanceTitle } from '@/lib/enterprise-finance';
 import { paymentMethods } from '@/lib/subscription-billing';
 import { emptyFiscalDocument, type ReadingConfidence } from '@/lib/finance-fiscal-fields';
+import { fiscalArithmetic } from '@/lib/finance-fiscal-arithmetic';
 import type { getFiscalDocument } from '@/lib/finance-fiscal-catalog';
 import { FiscalEditor, FieldConfidence } from '@/components/finance/fiscal-editor';
 
@@ -422,6 +423,8 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
               </div>;
             })}
             {fiscalType && <FiscalEditor value={fiscal} confidence={confidence} change={setFiscal}/>}
+            {fiscalType && !fields.description.includes(' · Parcela ') && fiscalArithmetic({ ...fields, fiscal, installments }).map(issue =>
+              <p key={issue.message} className="finance-form-full finance-document-warning" role="status">{issue.message}</p>)}
             {onlyDocument && <>
               <FinanceField label="Categoria financeira"><select value={options.categoryId} onChange={event => configure('categoryId', event.target.value)}>
                 <option value="">Sem categoria</option>{categories.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
