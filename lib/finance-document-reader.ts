@@ -5,6 +5,7 @@ import { readItfBoleto } from '@/lib/finance-document-boleto';
 import { interpretDocumentText, parseNFeXml, type RecognizedDocumentFields } from '@/lib/finance-document-fields';
 import { danfeRegions, readDanfeLayout, spatialRows, type OcrWord } from '@/lib/finance-danfe';
 import { isFiscalColumnHeading, mergeFiscalReadings } from '@/lib/finance-document-recovery';
+import { fiscalArithmetic } from '@/lib/finance-fiscal-arithmetic';
 import { newDocumentCanvas, prepareDocumentPhoto, withoutDocumentRules } from '@/lib/finance-document-image';
 import { fiscalDecimal, recognizedConfidence, validFiscalAccessKey, validFiscalTaxId, type FiscalItem } from '@/lib/finance-fiscal-fields';
 
@@ -399,6 +400,11 @@ function assembleReading(fields: RecognizedDocumentFields, warning = '', score =
     (fields.kind === 'invoice' && !fields.fiscal.items.length))) {
     warning = 'A nota fiscal tem campos essenciais ou produtos não identificados. Confira os dados com o original.';
   }
+  const arithmeticIssues = fiscalArithmetic(fields);
+  for (const issue of arithmeticIssues) for (const path of issue.paths) {
+    if (Object.hasOwn(confidence, path)) confidence[path] = Math.min(confidence[path], 49);
+  }
+  if (arithmeticIssues.length) warning = [warning, 'A conferência matemática apontou divergências: ' + arithmeticIssues.map(issue => issue.message).join(' ')].filter(Boolean).join(' ');
   if (fields.accessKey && !validFiscalAccessKey(fields.accessKey)) confidence.accessKey = Math.min(39, score);
   if (fields.taxId && !validFiscalTaxId(fields.taxId)) confidence.taxId = Math.min(49, score);
   return { fields: { ...fields, confidence }, warning };
@@ -538,7 +544,7 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
               const tile = isolatedNumber(band.board, 29, index * band.lineHeight, 102, band.lineHeight);
               try {
                 const recognized = name === 'code'
-                  ? await scan(band.board, 'Conferindo o código do produto', 73, 3, '6', '0123456789',
+                  ? await scan(band.board, 'Conferindo o código do produto', 73, 3, '6', 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-',
                     { left: 30, top: index * band.lineHeight, width: 93, height: band.lineHeight - 13 })
                   : await scan(tile, 'Conferindo valores da tabela', 73 + index * 3, 3, '6', '0123456789,. ');
                 let value = recognized.text.trim();
@@ -548,7 +554,7 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
                   if (differing.length === 1 && printed[differing[0]] === '8' && /^[0-9]+,\d{2}$/.test(value)
                     && printedEight(tile, recognized.words[0], differing[0])) value = printed;
                 }
-                const accepted = name === 'code' ? /^\d{2,15}$/.test(value)
+                const accepted = name === 'code' ? /^[A-Z0-9][A-Z0-9._/-]{0,24}$/i.test(value)
                   : name === 'quantity' ? /^\d+(?:[,.]\d+)?$/.test(value) : /^\d+[,.]\d{2,10}$/.test(value);
                 if (accepted) {
                   line[name] = name === 'code' ? value : fiscalDecimal(value, 10);
@@ -638,11 +644,11 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
             }
           } finally { band.board.width = 0; band.board.height = 0; }
         }
-        if (fields.fiscal && (!fields.total || !fields.party || !fields.issueDate || (fields.kind === 'invoice' && !fields.fiscal.items.length))) {
+        if (fields.fiscal && (!fields.total || !fields.party || !fields.issueDate || (fields.kind === 'invoice' && !fields.fiscal.items.length) || fiscalArithmetic(fields).length)) {
           const flat = withoutDocumentRules(image);
           try {
             result = await scan(flat, 'Conferindo a estrutura da nota fiscal', 65, 29);
-            const second = readDanfeLayout(interpretDocumentText(result.text), result.words, image.width, image.height, codes);
+            const second = readDanfeLayout(interpretDocumentText(result.text), result.words, flat.width, flat.height, codes);
             if (second.fiscal) {
               const recovered = mergeFiscalReadings(fields, second);
               reviewed = recovered.fields;
@@ -676,7 +682,7 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
       const pageText = await readPdfPage(page, signal);
       let text = pageText.text;
       let fields = readDanfeLayout(interpretDocumentText(text), pageText.words, pageText.width, pageText.height, []);
-      const needsOcr = text.replace(/\s/g, '').length < 45 || !(fields.total || fields.taxId || fields.accessKey || fields.barcode || fields.dueDate);
+      const needsOcr = text.replace(/\s/g, '').length < 45 || !(fields.total || fields.taxId || fields.accessKey || fields.barcode || fields.dueDate) || Boolean(fields.fiscal && (!fields.total || !fields.party || !fields.issueDate || (fields.kind === 'invoice' && !fields.fiscal.items.length)));
       if (needsOcr && ocrPages >= maxOcrPages) incomplete = true;
       const runOcr = needsOcr && ocrPages < maxOcrPages;
       if (runOcr || fields.kind === 'boleto' && shouldReadBarcode(fields)) {
@@ -688,7 +694,12 @@ export async function readFinanceDocument(file: File, signal: AbortSignal, progr
             const recognized = await scan(canvas, 'Reconhecendo a ' + name.toLowerCase(), position, pass);
             if (recognized.text.trim().length > text.trim().length || interpretDocumentText(recognized.text).kind) {
               text = recognized.text;
-              fields = readDanfeLayout(interpretDocumentText(text), recognized.words, canvas.width, canvas.height, []);
+              const rescanned = readDanfeLayout(interpretDocumentText(text), recognized.words, canvas.width, canvas.height, []);
+              if (fields.fiscal && rescanned.fiscal) {
+                const recovered = mergeFiscalReadings(fields, rescanned);
+                fields = recovered.fields;
+                if (recovered.needsReview) uncertain = true;
+              } else if (!fields.fiscal) fields = rescanned;
             }
             if (recognized.confidence < 70) uncertain = true;
           }

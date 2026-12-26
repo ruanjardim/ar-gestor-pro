@@ -1,5 +1,13 @@
 # Histórico de atualizações
 
+## [0.12.1] - 2026-12-26
+
+### Corrigido
+
+- Mensagens temporárias desaparecem automaticamente após quatro segundos ou seis segundos para erros, preservando a central de notificações.
+- A leitura fiscal corrige inclinação residual, reconhece cabeçalhos fragmentados e códigos alfanuméricos, e preserva dados das leituras anteriores.
+- A conferência matemática sinaliza divergências entre itens, totais e parcelas sem inventar campos ou alterar lançamentos automaticamente.
+
 ## [0.12.0] - 2026-12-20
 
 ### Adicionado

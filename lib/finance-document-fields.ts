@@ -165,7 +165,7 @@ function taxIds(value: string) {
 }
 
 function textInstallments(rows: string[][]) {
-  const section = rows.findIndex(cells => cells.some(cell => /^(?:dados da fatura|fatura|duplicatas|parcelas)\b/.test(normalized(cell))));
+  const section = rows.findIndex(cells => cells.some(cell => /^(?:dados da fatura|fatura|duplicatas?|parcelas)\b/.test(normalized(cell))));
   if (section === -1) return [];
   const installments: DocumentInstallment[] = [];
   const candidates = rows.slice(section, section + 15);

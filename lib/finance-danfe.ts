@@ -83,7 +83,7 @@ export function danfeRegions(words: OcrWord[], width: number, height: number) {
 
 function fiscalTable(header: OcrWord[], rows: ReturnType<typeof spatialRows>): FiscalItem[] {
   const aliases: Record<string, keyof FiscalItem> = {
-    PROD: 'code', PRODUTO: 'code', DESCRICAO: 'description', NCM: 'ncm', CST: 'cst', CSOSN: 'cst', CFOP: 'cfop',
+    COD: 'code', CODIGO: 'code', PROD: 'code', PRODUTO: 'code', DESCRICAO: 'description', NCM: 'ncm', NCMSH: 'ncm', CST: 'cst', CSOSN: 'cst', CFOP: 'cfop',
     UN: 'unit', UNID: 'unit', QUANT: 'quantity', QTDE: 'quantity', UNITARIO: 'unitPrice', DESC: 'discount',
     TOTAL: 'total', BC: 'icmsBase', ICMS: 'icms',
   };
@@ -92,7 +92,7 @@ function fiscalTable(header: OcrWord[], rows: ReturnType<typeof spatialRows>): F
     if (token === 'PROD' && i && clean(header[i - 1].text).startsWith('DOS')) return [];
     const field = token.startsWith('DESCR') ? 'description' : aliases[token];
     return field ? [{ x: word.x + word.w / 2, field }] : [];
-  }).filter((column, i, all) => all.findIndex(first => first.field === column.field) === i);
+  }).sort((a, b) => a.x - b.x).filter((column, i, all) => all.findIndex(first => first.field === column.field) === i);
   if (columns.length < 5 || !columns.some(({ field }) => field === 'description')) return [];
   const byColumn = (word: OcrWord) => {
     const center = word.x + word.w / 2;
@@ -153,16 +153,16 @@ export function readDanfeLayout(fields: RecognizedDocumentFields, words: OcrWord
   if (accessKey) {
     result.accessKey = accessKey;
     result.taxId = accessKey.slice(6, 20);
-    result.number = String(Number(accessKey.slice(25, 34)));
+    result.number = accessKey.slice(25, 34).replace(/^0+(?=\d)/, '');
     fiscal.issuer.taxId = result.taxId;
     fiscal.identity.series = String(Number(accessKey.slice(22, 25)));
     ['accessKey', 'taxId', 'number', 'issuer.taxId', 'identity.series'].forEach(fromKey);
   }
-  const recipients = texts.findIndex(line => /DESTINATARIO\s*(?:[/|]|REMETENTE)|REMETENTE\s*(?:[/|]|DESTINATARIO)/.test(clean(line)));
+  const recipients = texts.findIndex(line => /DESTINATARIO\b|REMETENTE\s*(?:[/|]|DESTINATARIO)/.test(clean(line)));
   const taxes = texts.findIndex(line => /CALCULO D[OE] (?:IMPOS|[A-Z]{2,8}TO)|BASE DE CALCULO DO ICMS/.test(clean(line)));
   const scopeEnd = recipients > 0 ? rows[recipients].y : height * 0.33;
   const corporate = words.filter(word => word.y < scopeEnd && word.x < width * 0.48
-    && word.y > height * 0.074);
+    && word.y > height * 0.025);
   const nameRow = spatialRows(corporate).find(row => /\b(?:LTDA|LIMITADA|EIRELI|S\.A\.?|MEI)\b/.test(clean(joined(row.words))));
   if (!result.party && nameRow) {
     const nameWords = [...nameRow.words];
@@ -240,8 +240,19 @@ export function readDanfeLayout(fields: RecognizedDocumentFields, words: OcrWord
   }
   const total = nearby(/VALOR TOTAL (?:D[AO] NOTA|DA NF-E)|DA NOTA$/, Math.max(0, taxes - 1), rows.length, true);
   if (!result.total && total) { result.total = total.value; confidence.total = total.confidence; }
-  const productHeader = texts.findIndex(line => /NCM|CSOSN/.test(clean(line)) && /QUANT|CFOP|UNITARIO/.test(clean(line)));
-  if (productHeader >= 0) fiscal.items = fiscalTable(rows[productHeader].words, rows.slice(productHeader + 1));
+  const productHeader = rows.findIndex((row, index) => {
+    if (row.y < height * .32 || !/DESCRIC|NCM|CSOSN|CFOP/.test(clean(texts[index]))) return false;
+    const band = rows.slice(Math.max(0, index - 1), index + 4).filter(candidate => Math.abs(candidate.y - row.y) <= Math.max(row.h, candidate.h) * 1.8);
+    const label = clean(joined(band.flatMap(candidate => candidate.words)));
+    return /DESCRIC/.test(label) && /NCM|CSOSN|CFOP/.test(label) && /QUANT|QTDE|UNITARIO/.test(label);
+  });
+  if (productHeader >= 0) {
+    const row = rows[productHeader];
+    const band = rows.slice(Math.max(0, productHeader - 1), productHeader + 4).filter(candidate => Math.abs(candidate.y - row.y) <= Math.max(row.h, candidate.h) * 1.8);
+    const last = Math.max(...band.map(candidate => candidate.y));
+    const headers = band.flatMap(candidate => candidate.words).sort((a,b) => a.x - b.x);
+    fiscal.items = fiscalTable(headers, rows.filter(candidate => candidate.y > last));
+  }
   if (result.kind === 'coupon' && !fiscal.items.length) fiscal.items = readThermalItems(texts.join('\n'));
   if (taxes >= 0 && keyRegion) {
     const afterTax = rows.slice(taxes + 1, taxes + 11);

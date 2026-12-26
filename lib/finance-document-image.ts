@@ -1,3 +1,5 @@
+import { estimateDocumentSkew } from './finance-document-skew.ts';
+
 type Point = { x: number; y: number };
 type Edge = (value: number) => number;
 
@@ -119,8 +121,30 @@ export async function prepareDocumentPhoto(file: File, signal: AbortSignal) {
     } else context.drawImage(source, 0, 0, canvas.width, canvas.height);
     source.width = 0;
     enhanceDocumentContrast(canvas);
-    return canvas;
+    const aligned = straightenDocument(canvas, signal);
+    if (aligned !== canvas) { canvas.width = 0; canvas.height = 0; }
+    return aligned;
   } finally { URL.revokeObjectURL(url); }
+}
+
+function straightenDocument(canvas: HTMLCanvasElement, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const scale = Math.min(1, 760 / Math.max(canvas.width, canvas.height));
+  const sample = newDocumentCanvas(Math.max(1, Math.round(canvas.width * scale)), Math.max(1, Math.round(canvas.height * scale)));
+  const sampleContext = sample.getContext('2d', { willReadFrequently: true })!;
+  sampleContext.drawImage(canvas, 0, 0, sample.width, sample.height);
+  const angle = estimateDocumentSkew(sampleContext.getImageData(0, 0, sample.width, sample.height).data, sample.width, sample.height);
+  sample.width = 0; sample.height = 0;
+  if (!angle) return canvas;
+  const radians = -angle * Math.PI / 180;
+  const width = Math.ceil(canvas.width * Math.abs(Math.cos(radians)) + canvas.height * Math.abs(Math.sin(radians)));
+  const height = Math.ceil(canvas.height * Math.abs(Math.cos(radians)) + canvas.width * Math.abs(Math.sin(radians)));
+  const aligned = newDocumentCanvas(width, height);
+  const context = aligned.getContext('2d')!;
+  context.fillStyle = '#fff'; context.fillRect(0, 0, width, height);
+  context.translate(width / 2, height / 2); context.rotate(radians);
+  context.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+  return aligned;
 }
 
 export function withoutDocumentRules(canvas: HTMLCanvasElement) {
