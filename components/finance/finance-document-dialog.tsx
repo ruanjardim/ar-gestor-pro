@@ -424,7 +424,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
             })}
             {fiscalType && <FiscalEditor value={fiscal} confidence={confidence} change={setFiscal}/>}
             {fiscalType && !fields.description.includes(' · Parcela ') && fiscalArithmetic({ ...fields, fiscal, installments }).map(issue =>
-              <p key={issue.message} className="finance-form-full finance-document-warning" role="status">{issue.message}</p>)}
+              <output key={issue.message} className="finance-form-full finance-document-warning">{issue.message}</output>)}
             {onlyDocument && <>
               <FinanceField label="Categoria financeira"><select value={options.categoryId} onChange={event => configure('categoryId', event.target.value)}>
                 <option value="">Sem categoria</option>{categories.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
