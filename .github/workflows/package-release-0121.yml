@@ -1,0 +1,29 @@
+name: Empacotar homologacao v0.12.1
+on:
+  push:
+    branches:
+      - validation/package-v0.12.1-50b70df
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 50b70df6138fb03c5197b60ed835d229c9cbde14
+          persist-credentials: false
+      - name: Gerar ZIP do commit aprovado
+        run: |
+          test "$(git rev-parse HEAD)" = "50b70df6138fb03c5197b60ed835d229c9cbde14"
+          git archive --format=zip --output=ar-gestor-pro-homolog-0121-50b70df.zip HEAD
+          unzip -tq ar-gestor-pro-homolog-0121-50b70df.zip
+          unzip -p ar-gestor-pro-homolog-0121-50b70df.zip package.json | node -e 'let s=""; process.stdin.on("data",c=>s+=c).on("end",()=>{if(JSON.parse(s).version!=="0.12.1")process.exit(1)})'
+          sha256sum ar-gestor-pro-homolog-0121-50b70df.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ar-gestor-pro-homolog-0121-50b70df
+          path: ar-gestor-pro-homolog-0121-50b70df.zip
+          if-no-files-found: error
+          retention-days: 7
