@@ -1,0 +1,31 @@
+name: Validacao isolada v0.12.1
+on:
+  push:
+    branches:
+      - validation/v0.12.1-50b70df
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Instalar dependencias existentes
+        run: npm ci
+      - name: Conferir versao
+        run: npm run release:check
+      - name: Testes unitarios completos
+        run: npm test
+      - name: Compilar
+        if: success() || failure()
+        run: npm run build
