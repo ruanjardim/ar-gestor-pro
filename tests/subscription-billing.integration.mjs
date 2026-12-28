@@ -541,6 +541,28 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       assert.equal(restored.accounts.find(row => row.id === bank).archivedAt, null);
       assert.deepEqual(restored.entries, data.entries);
 
+      assert.equal((await send('deleteAccount', { id: 0 })).status, 400);
+      assert.equal((await send('deleteAccount', { id: foreign })).status, 400);
+      const protectedAccount = await send('deleteAccount', { id: bank });
+      assert.equal(protectedAccount.status, 409);
+      assert.match(protectedAccount.body.error, /lançamentos vinculados/);
+      for (const archiveFirst of [false, true]) {
+        const name = archiveFirst ? 'Conta arquivada sem lançamentos QA' : 'Conta ativa sem lançamentos QA';
+        await save('account', { name, kind: 'bank', transactionDate: today });
+        const id = (await read()).accounts.find(row => row.name === name).id;
+        if (archiveFirst) await save('archiveAccount', { id });
+        const requestId = randomUUID();
+        const deletion = await send('deleteAccount', { id }, owner, requestId);
+        assert.equal(deletion.status, 200);
+        assert.equal(deletion.body.replayed, false);
+        const retry = await send('deleteAccount', { id }, owner, requestId);
+        assert.equal(retry.status, 200);
+        assert.equal(retry.body.replayed, true);
+        const afterDeletion = await read();
+        assert.ok(!afterDeletion.accounts.some(row => row.id === id));
+        assert.deepEqual(afterDeletion.entries, data.entries);
+      }
+
       await save('classification', { kind: 'category', type: 'expense', name: 'Tecnologia' });
       await save('classification', { kind: 'cost_center', name: 'Operações' });
       await save('classification', { kind: 'supplier', name: 'Fornecedor QA', reference: 'financeiro@example.test' });

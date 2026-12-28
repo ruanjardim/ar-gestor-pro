@@ -39,7 +39,7 @@ const initialPeriod = (scope: FinanceScope, today: string) => scope === 'day' ? 
 const actionLabels: Record<string, string> = {
   schedule: 'Cadastro de título', revise: 'Edição do título', postMovement: 'Registro da movimentação',
   settle: 'Baixa', cancel: 'Cancelamento', reverse: 'Estorno', transfer: 'Transferência',
-  archiveAccount: 'Arquivamento de conta', restoreAccount: 'Reativação de conta',
+  archiveAccount: 'Arquivamento de conta', restoreAccount: 'Reativação de conta', deleteAccount: 'Exclusão de conta',
   reconcile: 'Conciliação', attach: 'Comprovante anexado', reclassify: 'Reclassificação',
   adjustBalance: 'Ajuste de saldo', account: 'Cadastro de conta',
   appLicense: 'Cobrança de aplicativo', linkAppExpense: 'Vínculo com a operação de aplicativos',
@@ -278,11 +278,14 @@ function AccountRegister({ data, model, accounts, edit, onLine }: ModelProps & {
   const [account, setAccount] = useState<number | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const balances = accountsBalances(model.cash, data.today);
+  const accountsWithMovements = new Set(data.entries.map(accountOf));
   const visible = accounts.filter(item => Boolean(item.archivedAt) === showArchived);
   const selected = visible.find(item => item.id === account);
-  const description = 'Posição em ' + dateLabel(data.today) + '. Os lançamentos anteriores à gestão por contas aparecem no Caixa geral.';
+  const deletionHelp = 'Contas sem movimentações podem ser excluídas definitivamente.';
+  const description = showArchived ? deletionHelp
+    : 'Posição em ' + dateLabel(data.today) + '. Os lançamentos anteriores à gestão por contas aparecem no Caixa geral. ' + deletionHelp;
   return <>
-    <FinanceCard title={showArchived ? 'Contas arquivadas' : 'Saldos por conta'} description={showArchived ? undefined : description}>
+    <FinanceCard title={showArchived ? 'Contas arquivadas' : 'Saldos por conta'} description={description}>
       {(showArchived || accounts.some(item => item.archivedAt)) && <div className="enterprise-finance-actions">
         <Button size="sm" variant="outline" aria-pressed={showArchived} onClick={() => {
           setShowArchived(value => !value);
@@ -302,6 +305,8 @@ function AccountRegister({ data, model, accounts, edit, onLine }: ModelProps & {
             <Button size="sm" variant="ghost" onClick={() => edit({ mode: item.archivedAt ? 'restoreAccount' : 'archiveAccount', account: item })}>
               {item.archivedAt ? 'Reativar' : 'Arquivar'}
             </Button>
+            {!accountsWithMovements.has(item.id) && <Button size="sm" variant="ghost"
+              onClick={() => edit({ mode: 'deleteAccount', account: item })}>Excluir definitivamente</Button>}
           </>}
         </div></TableCell>
       </TableRow>)}</TableBody></Table> : <EmptyFinance>Nenhuma conta arquivada.</EmptyFinance>}
@@ -522,8 +527,10 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
       }}/>}
       {editor && <FinanceDialog model={editor} data={shared.data} open={!scan} onScan={setScan} onClose={() => setEditor(null)} onSaved={() => {
         setEditor(null);
-        onNotice(editor.mode === 'archiveAccount' ? 'Conta arquivada.'
-          : editor.mode === 'restoreAccount' ? 'Conta reativada.' : 'Operação financeira registrada.');
+        const accountNotices: Partial<Record<FinanceEditor['mode'], string>> = {
+          archiveAccount: 'Conta arquivada.', restoreAccount: 'Conta reativada.', deleteAccount: 'Conta excluída.',
+        };
+        onNotice(accountNotices[editor.mode] ?? 'Operação financeira registrada.');
         void load();
       }}/>}
     </>}

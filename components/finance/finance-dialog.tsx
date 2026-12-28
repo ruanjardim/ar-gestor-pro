@@ -22,7 +22,7 @@ export type FinanceEditor =
   | EditorMode<'reverse' | 'reconcile' | 'attach' | 'reclassify', { entry: FinanceEntry }>
   | EditorMode<'transfer' | 'adjustBalance'>
   | { mode: 'account'; account?: FinanceAccount }
-  | EditorMode<'archiveAccount' | 'restoreAccount', { account: FinanceAccount }>
+  | EditorMode<'archiveAccount' | 'restoreAccount' | 'deleteAccount', { account: FinanceAccount }>
   | { mode: 'classification'; kind: ClassificationKind; classification?: FinanceClassification }
   | { mode: 'linkAppExpense'; candidates: FinanceEntry[] };
 
@@ -31,8 +31,13 @@ const editorNames = {
   schedule: 'Cadastrar título', postMovement: 'Registrar movimentação', revise: 'Editar título', settle: 'Registrar baixa',
   cancel: 'Cancelar título', reverse: 'Estornar movimentação', reconcile: 'Conciliar movimentação', attach: 'Anexar comprovante',
   transfer: 'Transferir entre contas', adjustBalance: 'Ajustar saldo pelo extrato', account: 'Conta bancária ou caixa',
-  archiveAccount: 'Arquivar conta', restoreAccount: 'Reativar conta',
+  archiveAccount: 'Arquivar conta', restoreAccount: 'Reativar conta', deleteAccount: 'Excluir conta definitivamente',
   classification: 'Manter classificação', reclassify: 'Editar classificação', linkAppExpense: 'Vincular lançamento existente',
+};
+const accountActionDescriptions = {
+  archiveAccount: 'O total financeiro inclui o saldo desta conta. Você poderá consultar o extrato em Contas arquivadas.',
+  restoreAccount: 'A conta voltará à lista ativa e poderá ser usada em novas movimentações.',
+  deleteAccount: 'Esta ação apaga definitivamente o cadastro da conta.',
 };
 
 export function AccountOptions({ accounts, includeArchived = false }: { accounts: FinanceAccount[]; includeArchived?: boolean }) {
@@ -182,8 +187,8 @@ export function FinanceDialog({ model, data, open = true, onClose, onSaved, onSc
   const item = 'entry' in model ? model.entry : 'title' in model ? model.title.entry : null;
   const undo = mode === 'reconcile' && Boolean(model.entry.details?.reconciledOn);
   const header = mode === 'classification' ? classificationHeaders[model.kind] : undo ? 'Reabrir conciliação' : editorNames[mode];
-  const accountStatus = mode === 'archiveAccount' || mode === 'restoreAccount' ? model.account : null;
-  const submitLabel = accountStatus ? header : mode === 'cancel' ? 'Confirmar cancelamento' : 'Salvar operação';
+  const accountAction = 'account' in model && model.mode !== 'account' ? model : null;
+  const submitLabel = accountAction ? header : mode === 'cancel' ? 'Confirmar cancelamento' : 'Salvar operação';
   const date = item ? cashDate(item) : data.today;
   const canScan = onScan && (mode === 'schedule' || mode === 'postMovement' || mode === 'settle' || mode === 'attach');
 
@@ -250,7 +255,7 @@ export function FinanceDialog({ model, data, open = true, onClose, onSaved, onSc
 
   return <Dialog open={open} onOpenChange={shown => { if (!shown && !pending.current) onClose(); }}>
     <DialogContent className="app-dialog enterprise-finance-dialog">
-      <DialogHeader><DialogTitle>{header}</DialogTitle><DialogDescription>{accountStatus?.name ?? item?.description ?? data.organizationName}</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>{header}</DialogTitle><DialogDescription>{accountAction?.account.name ?? item?.description ?? data.organizationName}</DialogDescription></DialogHeader>
       <form onSubmit={save}>
         {canScan && <div className="enterprise-finance-actions">
           <Button variant="outline" type="button" disabled={busy} onClick={event => scan(event.currentTarget.form)}><Camera/>Digitalizar documento</Button>
@@ -297,15 +302,13 @@ export function FinanceDialog({ model, data, open = true, onClose, onSaved, onSc
               <Day name="transactionDate" label="Data do saldo inicial" value={data.today} max={data.today}/>
             </>}
           </>}
-          {accountStatus && <p className="finance-form-full">{mode === 'archiveAccount'
-            ? 'O total financeiro inclui o saldo desta conta. Você poderá consultar o extrato em Contas arquivadas.'
-            : 'A conta voltará à lista ativa e poderá ser usada em novas movimentações.'}</p>}
+          {accountAction && <p className="finance-form-full">{accountActionDescriptions[accountAction.mode]}</p>}
           {mode === 'classification' && <ClassificationFields model={model} data={data}/>}
         </fieldset>
         {error && <p className="finance-error" role="alert">{error}</p>}
         <div className="enterprise-finance-actions">
           <Button variant="outline" type="button" onClick={onClose} disabled={busy}>Voltar</Button>
-          <Button variant={mode === 'cancel' ? 'destructive' : 'default'} type="submit" disabled={busy}>
+          <Button variant={mode === 'cancel' || mode === 'deleteAccount' ? 'destructive' : 'default'} type="submit" disabled={busy}>
             {busy ? 'Salvando…' : submitLabel}
           </Button>
         </div>

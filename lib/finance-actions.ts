@@ -349,6 +349,18 @@ async function setAccountArchived(ctx: Context, body: Form, archive: boolean) {
   return id;
 }
 
+const accountHasMovements = 'Esta conta tem lançamentos vinculados. Você pode arquivá-la para preservar o histórico.';
+
+async function deleteAccount(ctx: Context, body: Form) {
+  const id = validId(body.id)!;
+  await storedAccount(ctx, id);
+  const [movement] = await ctx.tx.select({ id: financeEntryDetails.transactionId }).from(financeEntryDetails)
+    .where(eq(financeEntryDetails.accountId, id)).limit(1);
+  if (movement) throw new FinanceError(accountHasMovements, 409);
+  await ctx.tx.delete(financeAccounts).where(accountScope(ctx.user.organizationId, id));
+  return id;
+}
+
 async function manageClassification(ctx: Context, body: Form) {
   const kind = str(body.kind);
   if (!['category', 'cost_center', 'supplier'].includes(kind)) throw new FinanceError('Cadastro inválido.');
@@ -512,8 +524,9 @@ const handlers: Record<string, (context: Context, body: Form) => Promise<number 
   reverse, account: manageAccount, classification: manageClassification, transfer, reconcile, adjustBalance, attach, reclassify, linkAppExpense,
   archiveAccount: (ctx, body) => setAccountArchived(ctx, body, true),
   restoreAccount: (ctx, body) => setAccountArchived(ctx, body, false),
+  deleteAccount,
 };
-const catalogActions = new Set(['account', 'classification', 'archiveAccount', 'restoreAccount']);
+const catalogActions = new Set(['account', 'classification', 'archiveAccount', 'restoreAccount', 'deleteAccount']);
 const actionsWithPayment = new Set(['postMovement', 'settle', 'document_postMovement', 'document_settle']);
 
 export async function lockFinanceOrganization(tx: FinanceTx, organizationId: number) {
@@ -577,9 +590,11 @@ export async function runFinanceAction(user: SessionUser, body: Form) {
     });
   } catch (error) {
     const cause = error && typeof error === 'object' && 'cause' in error ? error.cause : error;
-    if (cause && typeof cause === 'object' && 'code' in cause && cause.code === 'ER_DUP_ENTRY') {
+    const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : undefined;
+    if (code === 'ER_DUP_ENTRY') {
       throw new FinanceError('Já existe um registro com os mesmos dados nesta empresa.', 409);
     }
+    if (action === 'deleteAccount' && code === 'ER_ROW_IS_REFERENCED_2') throw new FinanceError(accountHasMovements, 409);
     throw error;
   }
 }
