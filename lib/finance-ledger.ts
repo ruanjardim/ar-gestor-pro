@@ -80,7 +80,7 @@ export async function financeSnapshot(user: SessionUser): Promise<FinanceSnapsho
   return getDb().transaction(async tx => {
     const [ledger, accounts, classifications, receipts, operations, audits, fiscalReceipts] = await Promise.all([
       loadFinanceLedger(organizationId, today, tx),
-      tx.select({ id: financeAccounts.id, name: financeAccounts.name, kind: financeAccounts.kind }).from(financeAccounts)
+      tx.select({ id: financeAccounts.id, name: financeAccounts.name, kind: financeAccounts.kind, archivedAt: financeAccounts.archivedAt }).from(financeAccounts)
         .where(eq(financeAccounts.organizationId, organizationId)).orderBy(asc(financeAccounts.name)),
       tx.select({
         id: financeClassifications.id, name: financeClassifications.name, kind: financeClassifications.kind,

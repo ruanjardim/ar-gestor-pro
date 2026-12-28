@@ -3,7 +3,7 @@ import { applyCustomerDuplicateSchema, schemaMigrationsLock as lockName } from '
 import { applyClientRegistrySchema, backfillAllClientRegistries, clientRegistryMigrationName } from './client-registry-schema.mjs';
 import { applySubscriptionBillingSchema, subscriptionMigrationName } from './subscription-billing-schema.mjs';
 import { applyBillingPushSchema, billingPushMigrationName } from './billing-push-schema.mjs';
-import { applyEnterpriseFinanceSchema, enterpriseFinanceMigrationName } from './enterprise-finance-schema.mjs';
+import { applyEnterpriseFinanceSchema, enterpriseFinanceMigrationName, financeAccountArchiveMigrationName } from './enterprise-finance-schema.mjs';
 import { applyAppLicenseSchema, appLicenseMigrationName } from './app-license-schema.mjs';
 import { applyNotificationReadSchema, notificationReadMigrationName } from './notification-read-schema.mjs';
 import { applyFinanceDocumentSchema, financeDocumentMigrationName, fiscalCatalogMigrationName } from './finance-document-schema.mjs';
@@ -240,11 +240,13 @@ async function run() {
     );
     console.log(`[migrations] ${billingPushMigrationName} disponível.`);
     await applyEnterpriseFinanceSchema(connection);
+    const financeSchemaAppliedAt = new Date().toISOString();
     await connection.query(
-      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',
-      [enterpriseFinanceMigrationName, new Date().toISOString()],
+      'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?), (?, ?)',
+      [enterpriseFinanceMigrationName, financeSchemaAppliedAt, financeAccountArchiveMigrationName, financeSchemaAppliedAt],
     );
     console.log(`[migrations] ${enterpriseFinanceMigrationName} disponível.`);
+    console.log(`[migrations] ${financeAccountArchiveMigrationName} disponível.`);
     await applyAppLicenseSchema(connection);
     await connection.query(
       'INSERT IGNORE INTO app_schema_migrations (name, applied_at) VALUES (?, ?)',

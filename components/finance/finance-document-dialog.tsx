@@ -87,6 +87,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
   const onlyDocument = ['pending', 'archive', 'edit'].includes(mode);
   const fiscalType = ['invoice', 'service', 'coupon'].includes(fields.kind);
   const movingMoney = isDocumentCashOperation(mode === 'edit' ? '' : mode);
+  const archivedAccountSelected = data.accounts.some(account => account.archivedAt && String(account.id) === options.accountId);
   const needsProof = Boolean(fields.barcode) || needsDocumentPaymentProof(fields.kind, Boolean(file && documentFileKind(file) === 'xml'))
     || needsDocumentPaymentProof(originalKind);
   const recordedPix = matches.find(match => match.recordedPix);
@@ -485,7 +486,9 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
                 <label className="finance-document-checkbox finance-form-full"><input type="checkbox" required checked={proofConfirmed}
                   onChange={event => setProofConfirmed(event.target.checked)}/>Conferi o comprovante separado com o valor e a data da operação.</label>
               </>}
-              <FinanceField label="Conta bancária ou caixa"><select value={options.accountId || '0'} onChange={event => configure('accountId', event.target.value)}>
+              <FinanceField label="Conta bancária ou caixa"><select required value={archivedAccountSelected ? '' : options.accountId || '0'}
+                onChange={event => configure('accountId', event.target.value)}>
+                <option value="" disabled>Selecione uma conta ativa</option>
                 <AccountOptions accounts={data.accounts}/>
               </select></FinanceField>
               {title && <div className="finance-form-full finance-muted">Principal aplicado à conta <strong>{centsMoney(principal)}</strong></div>}
@@ -501,7 +504,7 @@ export default function FinanceDocumentDialog({ seed, data, titles, open, onClos
             <strong>Sugestões com base no histórico</strong>
             {([
               ['supplierId', 'Fornecedor', suppliers], ['categoryId', 'Categoria', categories], ['costCenterId', 'Centro de custo', centers],
-              ['accountId', 'Conta', data.accounts], ['clientId', 'Cliente', data.clients],
+              ['accountId', 'Conta', data.accounts.filter(account => !account.archivedAt)], ['clientId', 'Cliente', data.clients],
             ] as const).map(([key, label, values]) => {
               const value = values.find(item => item.id === suggestions[key]);
               if (!value) return null;

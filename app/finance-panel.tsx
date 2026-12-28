@@ -39,6 +39,7 @@ const initialPeriod = (scope: FinanceScope, today: string) => scope === 'day' ? 
 const actionLabels: Record<string, string> = {
   schedule: 'Cadastro de título', revise: 'Edição do título', postMovement: 'Registro da movimentação',
   settle: 'Baixa', cancel: 'Cancelamento', reverse: 'Estorno', transfer: 'Transferência',
+  archiveAccount: 'Arquivamento de conta', restoreAccount: 'Reativação de conta',
   reconcile: 'Conciliação', attach: 'Comprovante anexado', reclassify: 'Reclassificação',
   adjustBalance: 'Ajuste de saldo', account: 'Cadastro de conta',
   appLicense: 'Cobrança de aplicativo', linkAppExpense: 'Vínculo com a operação de aplicativos',
@@ -236,7 +237,7 @@ function MovementsSection({ data, model, accounts, bounds, reconciliation, onOpe
   return <FinanceCard title={reconciliation ? 'Movimentações do extrato' : 'Livro financeiro'}>
     <div className="enterprise-finance-filters">
       <FinanceField label="Conta"><select value={account} onChange={event => setAccount(event.target.value)}>
-        <option value="">Todas</option><AccountOptions accounts={data.accounts}/>
+        <option value="">Todas</option><AccountOptions accounts={data.accounts} includeArchived/>
       </select></FinanceField>
       {reconciliation && <FinanceField label="Conciliação"><select value={status} onChange={event => setStatus(event.target.value)}>
         <option value="pending">Pendentes</option><option value="reconciled">Conciliadas</option><option value="all">Todas</option>
@@ -275,23 +276,38 @@ function AccountRegister({ data, model, accounts, edit, onLine }: ModelProps & {
   edit: (value: FinanceEditor) => void; onLine: (line: FinanceLine) => void;
 }) {
   const [account, setAccount] = useState<number | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
   const balances = accountsBalances(model.cash, data.today);
+  const visible = accounts.filter(item => Boolean(item.archivedAt) === showArchived);
+  const selected = visible.find(item => item.id === account);
+  const description = 'Posição em ' + dateLabel(data.today) + '. Os lançamentos anteriores à gestão por contas aparecem no Caixa geral.';
   return <>
-    <FinanceCard title="Saldos por conta" description={'Posição em ' + dateLabel(data.today) + '. Os lançamentos anteriores à gestão por contas aparecem no Caixa geral.'}>
-      <Table className="responsive-table enterprise-finance-table"><TableHeader><TableRow>
+    <FinanceCard title={showArchived ? 'Contas arquivadas' : 'Saldos por conta'} description={showArchived ? undefined : description}>
+      {(showArchived || accounts.some(item => item.archivedAt)) && <div className="enterprise-finance-actions">
+        <Button size="sm" variant="outline" aria-pressed={showArchived} onClick={() => {
+          setShowArchived(value => !value);
+          setAccount(null);
+        }}>Contas arquivadas</Button>
+      </div>}
+      {visible.length ? <Table className="responsive-table enterprise-finance-table"><TableHeader><TableRow>
         <TableHead>Conta</TableHead><TableHead>Tipo</TableHead><TableHead>Saldo</TableHead><TableHead>Ações</TableHead>
-      </TableRow></TableHeader><TableBody>{accounts.map(item => <TableRow key={item.id}>
+      </TableRow></TableHeader><TableBody>{visible.map(item => <TableRow key={item.id}>
         <TableCell data-label="Conta"><strong>{item.name}</strong></TableCell>
         <TableCell data-label="Tipo">{item.kind === 'bank' ? 'Conta bancária' : 'Caixa'}</TableCell>
         <TableCell data-label="Saldo" className="finance-value">{centsMoney(balances.get(item.id) ?? 0)}</TableCell>
         <TableCell data-label="Ações"><div className="enterprise-finance-actions">
           <Button size="sm" variant="outline" aria-pressed={account === item.id} onClick={() => setAccount(item.id)}>Ver extrato</Button>
-          {item.id !== 0 && <Button size="sm" variant="ghost" onClick={() => edit({ mode: 'account', account: item })}>Editar</Button>}
+          {item.id !== 0 && <>
+            {!item.archivedAt && <Button size="sm" variant="ghost" onClick={() => edit({ mode: 'account', account: item })}>Editar</Button>}
+            <Button size="sm" variant="ghost" onClick={() => edit({ mode: item.archivedAt ? 'restoreAccount' : 'archiveAccount', account: item })}>
+              {item.archivedAt ? 'Reativar' : 'Arquivar'}
+            </Button>
+          </>}
         </div></TableCell>
-      </TableRow>)}</TableBody></Table>
+      </TableRow>)}</TableBody></Table> : <EmptyFinance>Nenhuma conta arquivada.</EmptyFinance>}
     </FinanceCard>
-    {account !== null && <FinanceCard title={'Extrato · ' + accounts.find(item => item.id === account)?.name}>
-      <MovementsTable rows={model.cash.filter(line => accountOf(line.entry) === account)} accounts={accounts} names={model.names} onOpen={onLine}/>
+    {selected && <FinanceCard title={'Extrato · ' + selected.name}>
+      <MovementsTable rows={model.cash.filter(line => accountOf(line.entry) === selected.id)} accounts={accounts} names={model.names} onOpen={onLine}/>
     </FinanceCard>}
   </>;
 }
@@ -450,7 +466,7 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
               mode: 'schedule', fields: { direction: section === 'payable' ? 'expense' : 'income' },
             } : {})}><Camera/>Digitalizar documento</Button>}
           {section === 'accounts' && <>
-            {data.accounts.length > 0 && <Button variant="outline" onClick={() => edit({ mode: 'transfer' })}><ArrowLeftRight/>Transferir</Button>}
+            {data.accounts.some(account => !account.archivedAt) && <Button variant="outline" onClick={() => edit({ mode: 'transfer' })}><ArrowLeftRight/>Transferir</Button>}
             <Button onClick={() => edit({ mode: 'account' })}><Landmark/>Nova conta</Button>
           </>}
           {section === 'reconciliation' && <Button variant="outline" onClick={() => edit({ mode: 'adjustBalance' })}>Ajustar saldo</Button>}
@@ -506,7 +522,8 @@ export default function FinancePanel({ section, revision, onNotice, onSubscripti
       }}/>}
       {editor && <FinanceDialog model={editor} data={shared.data} open={!scan} onScan={setScan} onClose={() => setEditor(null)} onSaved={() => {
         setEditor(null);
-        onNotice('Operação financeira registrada.');
+        onNotice(editor.mode === 'archiveAccount' ? 'Conta arquivada.'
+          : editor.mode === 'restoreAccount' ? 'Conta reativada.' : 'Operação financeira registrada.');
         void load();
       }}/>}
     </>}

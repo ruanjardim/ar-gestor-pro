@@ -34,11 +34,11 @@ export const suggestedCategories: Record<FinancialType, string[]> = {
   withdrawal: ['Retirada de sócios'],
 };
 
-export const generalAccount = { id: 0, name: 'Caixa geral', kind: 'cash' };
+export const generalAccount: FinanceAccount = { id: 0, name: 'Caixa geral', kind: 'cash', archivedAt: null };
 export const maxFinanceCents = 999_999_999_999;
 export const maxReceiptBytes = 1_500_000;
 
-export type FinanceAccount = { id: number; name: string; kind: string };
+export type FinanceAccount = { id: number; name: string; kind: string; archivedAt: string | null };
 export type FinanceClassification = {
   id: number; kind: string; name: string; financialType: string; parentId: number; reference: string;
 };

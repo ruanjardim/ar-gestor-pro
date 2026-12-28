@@ -57,15 +57,22 @@ const transactionScope = (organizationId: number, id: number) =>
   and(eq(financialTransactions.id, id), eq(financialTransactions.organizationId, organizationId));
 const detailScope = (organizationId: number, id: number) =>
   and(eq(financeEntryDetails.transactionId, id), eq(financeEntryDetails.organizationId, organizationId));
+const accountScope = (organizationId: number, id: number) =>
+  and(eq(financeAccounts.id, id), eq(financeAccounts.organizationId, organizationId));
+
+async function storedAccount(ctx: Context, id: number) {
+  const [row] = await ctx.tx.select({ archivedAt: financeAccounts.archivedAt }).from(financeAccounts)
+    .where(accountScope(ctx.user.organizationId, id)).limit(1);
+  if (!row) throw new FinanceError('Conta bancária ou caixa inválido para esta empresa.');
+  return row;
+}
 
 async function account(ctx: Context, value: unknown) {
   const id = validId(value, true);
   if (id === null) return null;
-  const [row] = await ctx.tx.select({ id: financeAccounts.id }).from(financeAccounts).where(and(
-    eq(financeAccounts.organizationId, ctx.user.organizationId), eq(financeAccounts.id, id),
-  )).limit(1);
-  if (!row) throw new FinanceError('Conta bancária ou caixa inválido para esta empresa.');
-  return row.id;
+  const row = await storedAccount(ctx, id);
+  if (row.archivedAt) throw new FinanceError('Esta conta está arquivada. Selecione uma conta ativa.', 409);
+  return id;
 }
 
 async function classification(ctx: Context, value: unknown, kind: string, type?: string) {
@@ -316,9 +323,10 @@ async function manageAccount(ctx: Context, body: Form) {
   if (name.toLocaleLowerCase('pt-BR') === generalAccount.name.toLocaleLowerCase('pt-BR')) throw new FinanceError('Use outro nome para distinguir esta conta do caixa geral.');
   const kind = str(body.kind);
   if (kind !== 'bank' && kind !== 'cash') throw new FinanceError('Selecione banco ou caixa.');
-  const id = await account(ctx, body.id);
+  const id = validId(body.id, true);
   if (id) {
-    await ctx.tx.update(financeAccounts).set({ name, kind }).where(and(eq(financeAccounts.id, id), eq(financeAccounts.organizationId, ctx.user.organizationId)));
+    await storedAccount(ctx, id);
+    await ctx.tx.update(financeAccounts).set({ name, kind }).where(accountScope(ctx.user.organizationId, id));
     return id;
   }
   const cents = centsField(body.amount || '0', 'Saldo inicial', true, true);
@@ -329,6 +337,16 @@ async function manageAccount(ctx: Context, body: Form) {
     amount: Math.abs(cents) / 100, transactionDate: date, settledDate: date, status: 'realized', source: financeSources.opening,
   }, { accountId: created.id });
   return created.id;
+}
+
+async function setAccountArchived(ctx: Context, body: Form, archive: boolean) {
+  const id = validId(body.id)!;
+  const existing = await storedAccount(ctx, id);
+  const archivedAt = archive ? existing.archivedAt ?? ctx.at : null;
+  if (archivedAt !== existing.archivedAt) {
+    await ctx.tx.update(financeAccounts).set({ archivedAt }).where(accountScope(ctx.user.organizationId, id));
+  }
+  return id;
 }
 
 async function manageClassification(ctx: Context, body: Form) {
@@ -492,7 +510,10 @@ const handlers: Record<string, (context: Context, body: Form) => Promise<number 
   settle: (ctx, body) => settleOrCancel(ctx, body, false),
   cancel: (ctx, body) => settleOrCancel(ctx, body, true),
   reverse, account: manageAccount, classification: manageClassification, transfer, reconcile, adjustBalance, attach, reclassify, linkAppExpense,
+  archiveAccount: (ctx, body) => setAccountArchived(ctx, body, true),
+  restoreAccount: (ctx, body) => setAccountArchived(ctx, body, false),
 };
+const catalogActions = new Set(['account', 'classification', 'archiveAccount', 'restoreAccount']);
 const actionsWithPayment = new Set(['postMovement', 'settle', 'document_postMovement', 'document_settle']);
 
 export async function lockFinanceOrganization(tx: FinanceTx, organizationId: number) {
@@ -521,7 +542,7 @@ export async function saveFinanceOperation(
     organizationId: user.organizationId, requestId, requestHash, action, createdAt: at,
   }).$returningId();
   const target = await run({ tx, user, operationId: created.id, today: saoPauloDateKey(), at });
-  if (target && !['account', 'classification'].includes(action)) {
+  if (target && !catalogActions.has(action)) {
     await tx.update(financeOperations).set({ targetTransactionId: target }).where(eq(financeOperations.id, created.id));
   }
   const detail = str(body.reason) || str(body.reference) || str(body.description) || str(body.name);

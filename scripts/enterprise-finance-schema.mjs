@@ -1,6 +1,16 @@
 /** @typedef {Pick<import('mysql2/promise').Connection, 'query'>} Queryable */
 
 export const enterpriseFinanceMigrationName = '0011_enterprise_financial_management';
+export const financeAccountArchiveMigrationName = '0019_finance_account_archiving';
+
+/** @param {Queryable} executor */
+async function hasAccountArchiveColumn(executor) {
+  const [rows] = await executor.query(`
+    SELECT COLUMN_NAME FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'finance_accounts' AND COLUMN_NAME = 'archived_at'
+  `);
+  return Array.isArray(rows) && rows.length === 1;
+}
 
 /** @param {Queryable} executor */
 export async function hasEnterpriseFinanceSchema(executor) {
@@ -10,7 +20,7 @@ export async function hasEnterpriseFinanceSchema(executor) {
       'finance_accounts', 'finance_classifications', 'finance_operations', 'finance_entry_details', 'finance_receipts'
     )
   `);
-  return Array.isArray(rows) && rows.length === 5;
+  return Array.isArray(rows) && rows.length === 5 && await hasAccountArchiveColumn(executor);
 }
 
 /** @param {Queryable} executor */
@@ -22,9 +32,13 @@ export async function applyEnterpriseFinanceSchema(executor) {
       organization_id INT NOT NULL,
       name VARCHAR(100) NOT NULL,
       kind VARCHAR(12) NOT NULL,
+      archived_at VARCHAR(35) NULL,
       UNIQUE KEY idx_finance_account_name (organization_id, name)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+  if (!await hasAccountArchiveColumn(executor)) {
+    await executor.query('ALTER TABLE finance_accounts ADD COLUMN archived_at VARCHAR(35) NULL');
+  }
   await executor.query(`
     CREATE TABLE IF NOT EXISTS finance_classifications (
       id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,

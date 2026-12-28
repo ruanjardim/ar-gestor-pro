@@ -18,12 +18,14 @@ export default function AppLicenseFields({ app, license, draft, accounts, onChan
     const activatedOn = action === 'renew' ? license?.expiresOn ?? today : license?.activatedOn ?? today;
     const isExisting = action === 'revise' || action === 'receive';
     const mode = license?.status === 'exempt' ? 'exempt' : 'paid';
+    const previousAccountId = license?.accountId ?? generalAccount.id;
+    const previousAccount = accounts.find(account => account.id === previousAccountId);
     onChange({
       action, requestId: crypto.randomUUID(), expectedId: license?.id ?? null, mode, status: action === 'receive' ? 'paid' : 'pending',
       amount: license && license.amountCents > 0 ? ((action === 'receive' ? license.openCents : license.amountCents) / 100).toFixed(2) : '12,00',
       activatedOn, expiresOn: isExisting ? license?.expiresOn ?? licenseEnd(activatedOn) : licenseEnd(activatedOn),
       dueOn: isExisting ? license?.dueOn ?? activatedOn : activatedOn,
-      paidOn: today, paymentMethod: license?.paymentMethod ?? '', accountId: String(license?.accountId ?? 0),
+      paidOn: today, paymentMethod: license?.paymentMethod ?? '', accountId: previousAccount?.archivedAt ? '' : String(previousAccountId),
     });
   };
   const apply = (changes: Partial<AppLicenseDraft>) => { if (draft) onChange({ ...draft, ...changes }); };
@@ -83,7 +85,9 @@ export default function AppLicenseFields({ app, license, draft, accounts, onChan
           <FinanceField label="Data do pagamento"><Input type="date" required max={today} value={draft.paidOn}
             onChange={event => apply({ paidOn: event.target.value })}/></FinanceField>
           <FinanceField label="Conta bancária ou caixa de destino"><select value={draft.accountId} required
-            onChange={event => apply({ accountId: event.target.value })}><AccountOptions accounts={accounts}/></select></FinanceField>
+            onChange={event => apply({ accountId: event.target.value })}>
+            <option value="" disabled>Selecione uma conta ativa</option><AccountOptions accounts={accounts}/>
+          </select></FinanceField>
         </>}
       </div>
       <div className="enterprise-finance-actions"><Button type="button" size="sm" variant="ghost" onClick={() => onChange()}>Descartar alteração da licença</Button></div>

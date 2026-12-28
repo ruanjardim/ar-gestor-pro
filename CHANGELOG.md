@@ -1,5 +1,11 @@
 # Histórico de atualizações
 
+## [0.12.2] - 2026-12-27
+
+### Corrigido
+
+- Contas bancárias e caixas podem ser arquivados e reativados. O arquivamento retira a conta da lista ativa e das opções de novos lançamentos, com saldo e extrato disponíveis no histórico financeiro.
+
 ## [0.12.1] - 2026-12-26
 
 ### Alterado

@@ -527,6 +527,20 @@ void test('assinaturas, Financeiro, auditoria e WhatsApp com MariaDB descartáve
       assert.equal(accountsBalances(model.cash, today).get(cash), 20010);
       assert.deepEqual(financialResult(model.cash), financialResult(baseline.cash));
 
+      assert.equal((await send('archiveAccount', { id: foreign })).status, 400);
+      assert.equal((await send('archiveAccount', { id: 0 })).status, 400);
+      await save('archiveAccount', { id: bank });
+      const archived = await read();
+      assert.ok(archived.accounts.find(row => row.id === bank).archivedAt);
+      assert.deepEqual(archived.entries, data.entries);
+      assert.equal(accountsBalances(preparedFinance(archived).cash, today).get(bank), 79991);
+      assert.equal((await send('transfer', transfer)).status, 409);
+      assert.equal((await send('transfer', { ...transfer, fromAccountId: cash, toAccountId: bank })).status, 409);
+      await save('restoreAccount', { id: bank });
+      const restored = await read();
+      assert.equal(restored.accounts.find(row => row.id === bank).archivedAt, null);
+      assert.deepEqual(restored.entries, data.entries);
+
       await save('classification', { kind: 'category', type: 'expense', name: 'Tecnologia' });
       await save('classification', { kind: 'cost_center', name: 'Operações' });
       await save('classification', { kind: 'supplier', name: 'Fornecedor QA', reference: 'financeiro@example.test' });

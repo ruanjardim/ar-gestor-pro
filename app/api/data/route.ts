@@ -138,13 +138,13 @@ export async function GET(request: Request) {
         console.error('[data] Clientes carregados somente com o telefone principal:', error instanceof Error ? error.message : error);
       }
     }
-    let licenseAccounts: Array<{ id: number; name: string; kind: string }> | null = null;
+    let licenseAccounts: Array<{ id: number; name: string; kind: string; archivedAt: string | null }> | null = null;
     let licenses = new Map<number, AppLicense>();
     if (devicesReady && (user.financeAccess || user.platformAdmin) && await ensureAppLicenseBilling()) {
       try {
         const [licenseRows, accounts] = await Promise.all([
           readCurrentAppLicenses(user.organizationId),
-          db.select({ id: financeAccounts.id, name: financeAccounts.name, kind: financeAccounts.kind }).from(financeAccounts)
+          db.select({ id: financeAccounts.id, name: financeAccounts.name, kind: financeAccounts.kind, archivedAt: financeAccounts.archivedAt }).from(financeAccounts)
             .where(eq(financeAccounts.organizationId, user.organizationId)).orderBy(asc(financeAccounts.name)),
         ]);
         licenses = new Map(licenseRows.map(row => [row.deviceId, row]));

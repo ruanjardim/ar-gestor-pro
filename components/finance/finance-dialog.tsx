@@ -22,6 +22,7 @@ export type FinanceEditor =
   | EditorMode<'reverse' | 'reconcile' | 'attach' | 'reclassify', { entry: FinanceEntry }>
   | EditorMode<'transfer' | 'adjustBalance'>
   | { mode: 'account'; account?: FinanceAccount }
+  | EditorMode<'archiveAccount' | 'restoreAccount', { account: FinanceAccount }>
   | { mode: 'classification'; kind: ClassificationKind; classification?: FinanceClassification }
   | { mode: 'linkAppExpense'; candidates: FinanceEntry[] };
 
@@ -30,11 +31,13 @@ const editorNames = {
   schedule: 'Cadastrar título', postMovement: 'Registrar movimentação', revise: 'Editar título', settle: 'Registrar baixa',
   cancel: 'Cancelar título', reverse: 'Estornar movimentação', reconcile: 'Conciliar movimentação', attach: 'Anexar comprovante',
   transfer: 'Transferir entre contas', adjustBalance: 'Ajustar saldo pelo extrato', account: 'Conta bancária ou caixa',
+  archiveAccount: 'Arquivar conta', restoreAccount: 'Reativar conta',
   classification: 'Manter classificação', reclassify: 'Editar classificação', linkAppExpense: 'Vincular lançamento existente',
 };
 
-export function AccountOptions({ accounts }: { accounts: FinanceAccount[] }) {
-  return <>{[generalAccount, ...accounts].map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</>;
+export function AccountOptions({ accounts, includeArchived = false }: { accounts: FinanceAccount[]; includeArchived?: boolean }) {
+  const options = includeArchived ? accounts : accounts.filter(account => !account.archivedAt);
+  return <>{[generalAccount, ...options].map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</>;
 }
 
 function Currency({ name, label, value, required = true, onChange }: {
@@ -179,6 +182,8 @@ export function FinanceDialog({ model, data, open = true, onClose, onSaved, onSc
   const item = 'entry' in model ? model.entry : 'title' in model ? model.title.entry : null;
   const undo = mode === 'reconcile' && Boolean(model.entry.details?.reconciledOn);
   const header = mode === 'classification' ? classificationHeaders[model.kind] : undo ? 'Reabrir conciliação' : editorNames[mode];
+  const accountStatus = mode === 'archiveAccount' || mode === 'restoreAccount' ? model.account : null;
+  const submitLabel = accountStatus ? header : mode === 'cancel' ? 'Confirmar cancelamento' : 'Salvar operação';
   const date = item ? cashDate(item) : data.today;
   const canScan = onScan && (mode === 'schedule' || mode === 'postMovement' || mode === 'settle' || mode === 'attach');
 
@@ -216,7 +221,7 @@ export function FinanceDialog({ model, data, open = true, onClose, onSaved, onSc
       const form = new FormData(event.currentTarget);
       const body: Record<string, unknown> = { ...Object.fromEntries(form), action: mode };
       if (item) body.id = item.id;
-      if (mode === 'account') body.id = model.account?.id;
+      if ('account' in model) body.id = model.account?.id;
       if (mode === 'classification') { body.id = model.classification?.id; body.kind = model.kind; }
       if (mode === 'reconcile') body.undo = undo;
       if (mode === 'attach') {
@@ -245,7 +250,7 @@ export function FinanceDialog({ model, data, open = true, onClose, onSaved, onSc
 
   return <Dialog open={open} onOpenChange={shown => { if (!shown && !pending.current) onClose(); }}>
     <DialogContent className="app-dialog enterprise-finance-dialog">
-      <DialogHeader><DialogTitle>{header}</DialogTitle><DialogDescription>{item?.description ?? data.organizationName}</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>{header}</DialogTitle><DialogDescription>{accountStatus?.name ?? item?.description ?? data.organizationName}</DialogDescription></DialogHeader>
       <form onSubmit={save}>
         {canScan && <div className="enterprise-finance-actions">
           <Button variant="outline" type="button" disabled={busy} onClick={event => scan(event.currentTarget.form)}><Camera/>Digitalizar documento</Button>
@@ -278,7 +283,7 @@ export function FinanceDialog({ model, data, open = true, onClose, onSaved, onSc
               <AccountOptions accounts={data.accounts}/>
             </select></FinanceField>
             {mode === 'transfer' && <>
-              <FinanceField label="Conta de destino"><select name="toAccountId" defaultValue={data.accounts[0]?.id ?? 0}><AccountOptions accounts={data.accounts}/></select></FinanceField>
+              <FinanceField label="Conta de destino"><select name="toAccountId" defaultValue={data.accounts.find(account => !account.archivedAt)?.id ?? 0}><AccountOptions accounts={data.accounts}/></select></FinanceField>
               <FinanceField label="Descrição"><Input name="description" required maxLength={260} defaultValue="Transferência interna"/></FinanceField>
             </>}
             <Currency name="amount" label={mode === 'transfer' ? 'Valor (R$)' : 'Saldo no extrato (R$)'}/>
@@ -292,13 +297,16 @@ export function FinanceDialog({ model, data, open = true, onClose, onSaved, onSc
               <Day name="transactionDate" label="Data do saldo inicial" value={data.today} max={data.today}/>
             </>}
           </>}
+          {accountStatus && <p className="finance-form-full">{mode === 'archiveAccount'
+            ? 'O total financeiro inclui o saldo desta conta. Você poderá consultar o extrato em Contas arquivadas.'
+            : 'A conta voltará à lista ativa e poderá ser usada em novas movimentações.'}</p>}
           {mode === 'classification' && <ClassificationFields model={model} data={data}/>}
         </fieldset>
         {error && <p className="finance-error" role="alert">{error}</p>}
         <div className="enterprise-finance-actions">
           <Button variant="outline" type="button" onClick={onClose} disabled={busy}>Voltar</Button>
           <Button variant={mode === 'cancel' ? 'destructive' : 'default'} type="submit" disabled={busy}>
-            {busy ? 'Salvando…' : mode === 'cancel' ? 'Confirmar cancelamento' : 'Salvar operação'}
+            {busy ? 'Salvando…' : submitLabel}
           </Button>
         </div>
         {mode === 'revise' && item && <p className="finance-muted">Vencimento anterior {dateLabel(item.transactionDate)} · {centsMoney(ledgerCents(item.amount))}</p>}

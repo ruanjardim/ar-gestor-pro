@@ -408,6 +408,7 @@ export const financeAccounts = mysqlTable('finance_accounts', {
   organizationId: int('organization_id').notNull(),
   name: varchar('name', { length: 100 }).notNull(),
   kind: varchar('kind', { length: 12 }).notNull(),
+  archivedAt: varchar('archived_at', { length: 35 }),
 }, (table) => [uniqueIndex('idx_finance_account_name').on(table.organizationId, table.name)]);
 
 // Device and customer IDs are historical references even when the operational record is removed.
