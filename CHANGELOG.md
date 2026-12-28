@@ -1,5 +1,11 @@
 # Histórico de atualizações
 
+## [0.12.3] - 2026-12-28
+
+### Corrigido
+
+- Atualizar o navegador mantém a tela aberta, inclusive as subseções do Financeiro e a Central de Cobranças.
+
 ## [0.12.2] - 2026-12-27
 
 ### Corrigido

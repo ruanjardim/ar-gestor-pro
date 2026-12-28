@@ -42,6 +42,7 @@ import { saoPauloDateKey } from '@/lib/business-date';
 import { emptyClientDevice, parseLegacyClientDevices, type ClientDeviceInput } from '@/lib/client-device';
 import { emptyClientPhone, type ClientPhoneInput } from '@/lib/client-phone';
 import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
+import { canOpenDashboardView, dashboardPagePath, dashboardPath, parseDashboardPage, type DashboardView as View } from '@/lib/dashboard-navigation';
 import { dashboardBuckets, type DashboardFilter } from '@/lib/dashboard-metrics';
 import { billingAlertText, billingAlertType, summarizeBillingAlerts } from '@/lib/billing-alerts';
 import { parseNotificationPath, type NotificationDestination } from '@/lib/system-notifications';
@@ -53,7 +54,6 @@ import type {
   CustomerDuplicateReportItem,
 } from '@/lib/customer-duplicate-detection';
 
-type View = 'dashboard'|'clients'|'categories'|'search'|'due'|'notes'|'reports'|'charts'|'reminders'|'export'|'whatsapp'|'messages'|'pix'|'finance'|'billing'|'team'|'organizations'|'profile'|'about';
 export type CurrentUser = { id:number; organizationId:number; organizationName:string; name:string; email:string; role:'master'|'member'; platformAdmin:boolean; financeAccess:boolean };
 type TeamUser = { id:number; name:string; email:string; role:string; status:string; platformAdmin:boolean; financeAccess:boolean; createdAt:string; lastLoginAt:string|null };
 type AuditEntry = { id:number; action:string; entityType:string; details:string; createdAt:string; userName:string };
@@ -82,16 +82,16 @@ type WebMcpDocument = Document & {
   modelContext?: { registerTool:(tool:WebMcpTool,options?:{signal?:AbortSignal})=>Promise<void>|void };
 };
 
-const views: Array<{key:View; label:string; icon:typeof LayoutDashboard; masterOnly?:boolean; platformOnly?:boolean; financeOnly?:boolean}> = [
+const views: Array<{key:View; label:string; icon:typeof LayoutDashboard}> = [
   {key:'dashboard',label:'Dashboard',icon:LayoutDashboard},{key:'clients',label:'Meus Clientes',icon:Users},
   {key:'categories',label:'Categorias',icon:Tags},{key:'search',label:'Busca',icon:Search},
   {key:'due',label:'Vencimentos',icon:CalendarDays},{key:'notes',label:'Bloco de Notas',icon:StickyNote},
   {key:'reports',label:'Relatórios PDF',icon:FileText},{key:'charts',label:'Inteligência de Negócios',icon:BarChart3},
   {key:'reminders',label:'Dias de Cobrança',icon:AlarmClock},{key:'export',label:'Exportar',icon:FileUp},
   {key:'whatsapp',label:'Cobranças WhatsApp',icon:MessageCircle},{key:'messages',label:'Gerenciar Mensagens',icon:MessagesSquare},
-  {key:'pix',label:'PIX',icon:Gem},{key:'finance',label:'Financeiro',icon:Landmark,financeOnly:true},{key:'billing',label:'Assinatura',icon:CreditCard},
-  {key:'organizations',label:'Empresas',icon:Building2,platformOnly:true},
-  {key:'team',label:'Equipe',icon:UserPlus,masterOnly:true},{key:'profile',label:'Perfil',icon:Settings},
+  {key:'pix',label:'PIX',icon:Gem},{key:'finance',label:'Financeiro',icon:Landmark},{key:'billing',label:'Assinatura',icon:CreditCard},
+  {key:'organizations',label:'Empresas',icon:Building2},
+  {key:'team',label:'Equipe',icon:UserPlus},{key:'profile',label:'Perfil',icon:Settings},
   {key:'about',label:'Sobre o sistema',icon:Info},
 ];
 
@@ -195,7 +195,7 @@ function Navigation({view,onSelect,currentUser,financeSection,onFinance,financeE
     onSelect(key);
     if(isMobile) setOpenMobile(false);
   };
-  const allowed=views.filter(item=>(!item.masterOnly||currentUser.role==='master')&&(!item.platformOnly||currentUser.platformAdmin)&&(!item.financeOnly||currentUser.platformAdmin||currentUser.financeAccess));
+  const allowed=views.filter(item=>canOpenDashboardView(item.key,currentUser));
   const groups:Array<{label:string;keys:View[]}>= [
     {label:'Visão geral',keys:['dashboard']},
     {label:'Operação',keys:['clients','categories','search','due','notes']},
@@ -246,19 +246,41 @@ function Navigation({view,onSelect,currentUser,financeSection,onFinance,financeE
 export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUser;onLogout:()=>void}) {
   const {theme,setTheme}=useTheme();
   const router = useRouter();
-  const registeringClient = usePathname() === clientRegistrationPath;
+  const pathname = usePathname();
+  const registeringClient = pathname === clientRegistrationPath;
   const registrationRequestId = useRef('');
-  const financeAllowed=currentUser.platformAdmin||currentUser.financeAccess;
-  const [initialDestination] = useState(() => typeof window === 'undefined' ? null : parseNotificationPath(window.location.pathname + window.location.search));
+  const financeAllowed = canOpenDashboardView('finance', currentUser);
+  const [initialRoute] = useState(() => {
+    const path = typeof window === 'undefined' ? '' : window.location.pathname + window.location.search;
+    const page = parseDashboardPage(path);
+    return { path, page, destination: page ? null : parseNotificationPath(path) };
+  });
+  const initialPage = initialRoute.page && canOpenDashboardView(initialRoute.page.view, currentUser) ? initialRoute.page : null;
+  const initialDestination = initialRoute.destination;
   const fromBillingAlert = initialDestination?.page === 'pending-billing';
   const openedFinance = initialDestination?.page === 'finance' && financeAllowed ? initialDestination : null;
-  const [view,setView]=useState<View>(fromBillingAlert ? 'due' : openedFinance ? 'finance' : initialDestination?.page === 'client' ? 'clients' : 'dashboard');
-  const [showNotificationPreferences,setShowNotificationPreferences]=useState(false);
-  const [financeSection,setFinanceSection]=useState<FinanceSection>(openedFinance?.section ?? 'overview');
+  let startingView: View = 'dashboard';
+  if (initialPage) startingView = initialPage.view;
+  else if (fromBillingAlert) startingView = 'due';
+  else if (openedFinance) startingView = 'finance';
+  else if (registeringClient || initialDestination?.page === 'client') startingView = 'clients';
+  const [view,setView]=useState<View>(startingView);
+  const [showNotificationPreferences,setShowNotificationPreferences]=useState(initialPage?.showNotificationPreferences ?? false);
+  const [financeSection,setFinanceSection]=useState<FinanceSection>(initialPage?.financeSection ?? openedFinance?.section ?? 'overview');
   const [financeTarget,setFinanceTarget]=useState<number | null>(openedFinance?.transactionId ?? null);
   const [financeMenuOpen,setFinanceMenuOpen]=useState<boolean|null>(null);
   const [financeRevision,setFinanceRevision]=useState(0);
-  const [pendingOnly,setPendingOnly]=useState(fromBillingAlert);
+  const [pendingOnly,setPendingOnly]=useState(initialPage?.pendingOnly ?? fromBillingAlert);
+  const pagePath = dashboardPagePath({ view, financeSection, pendingOnly, showNotificationPreferences });
+  const firstPagePath = useRef(pagePath);
+  useEffect(() => {
+    if (pathname !== dashboardPath || window.location.pathname !== dashboardPath) return;
+    const currentPath = window.location.pathname + window.location.search;
+    if (currentPath === pagePath) return;
+    // Preserve links to a specific record until the user navigates to another screen.
+    if (initialDestination && initialRoute.path === currentPath && firstPagePath.current === pagePath) return;
+    window.history.replaceState(null, '', pagePath + window.location.hash);
+  }, [pathname, pagePath, initialDestination, initialRoute.path]);
   const [dueFilter, setDueFilter] = useState<DueClientFilter>('all');
   const [whatsappDraft,setWhatsappDraft]=useState<BillingWhatsAppDraft|null>(null);
   const [clientFilter, setClientFilter] = useState<DashboardFilter>('all');

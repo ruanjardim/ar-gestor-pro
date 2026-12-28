@@ -2,6 +2,7 @@
 
 import { type ReactNode, type SyntheticEvent, useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { dashboardPagePath, parseDashboardPage } from '@/lib/dashboard-navigation';
 import { notificationPath, parseNotificationPath } from '@/lib/system-notifications';
 import Link from 'next/link';
 import {
@@ -22,8 +23,11 @@ import GestorApp, { clientRegistrationPath, type CurrentUser } from './gestor-ap
 type AuthMode = 'login' | 'app';
 
 function safeAppPath(path: string | null) {
+  if (!path) return null;
   if (path === clientRegistrationPath) return path;
-  const target = path ? parseNotificationPath(path) : null;
+  const page = parseDashboardPage(path);
+  if (page) return dashboardPagePath(page);
+  const target = parseNotificationPath(path);
   return target ? notificationPath(target) : null;
 }
 
