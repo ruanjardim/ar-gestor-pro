@@ -1,6 +1,6 @@
 html { scroll-padding-top: calc(var(--header-height) + var(--safe-top) + 12px); }
 body { padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px); }
-::selection { background: var(--selected); color: var(--foreground); }
+::selection { background-color: var(--primary); color: var(--primary-foreground); }
 
 .skip-link { position:fixed; top:var(--safe-top); left:var(--space-4); z-index:110; padding:10px 16px; background:var(--card); color:var(--link); transform:translateY(-150%); }
 .skip-link:focus { transform:none; }
