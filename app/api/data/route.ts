@@ -21,6 +21,7 @@ import { reserveClientRegistryCode, saveClientRegistryCode } from '@/scripts/cli
 import { categories, clientDevices, clientPhones, clients, clientSubscriptions, financeAccounts, financialTransactions, notes, settings, subscriptionEvents } from '@/db/schema';
 import { authErrorResponse, ensureSameOrigin, requireUser, writeAudit, type SessionUser } from '@/lib/auth';
 import { addDaysToDateKey, isDateKey, saoPauloDateKey } from '@/lib/business-date';
+import { clientDueNoticeKey, isClientDueNoticeChoice } from '@/lib/client-due-list';
 import { parseClientDevices, type ParsedClientDevice } from '@/lib/client-device';
 import { parseAppLicenseDraft, type AppLicense } from '@/lib/app-license';
 import { applyAppLicense, ensureAppLicenseBilling, readCurrentAppLicenses } from '@/lib/app-license-service';
@@ -600,8 +601,10 @@ export async function POST(request: Request) {
         return json({ error: 'Configuração inválida.' }, 400);
       }
       const entries = Object.entries(body.values as Record<string, unknown>).slice(0, 40);
-      const billingSettings = new Set(['reminderDays', 'daysBefore', 'sendCount', 'sendTime1', 'sendTime2', 'sendTime3', 'weekdays', 'whatsappEnabled', 'sendLateMessages', 'lateFrequencyDays']);
+      const dueNotice = entries.find(([key]) => key === clientDueNoticeKey);
+      const billingSettings = new Set(['reminderDays', 'daysBefore', 'sendCount', 'sendTime1', 'sendTime2', 'sendTime3', 'weekdays', 'whatsappEnabled', 'sendLateMessages', 'lateFrequencyDays', clientDueNoticeKey]);
       if (entries.some(([key]) => billingSettings.has(key))) requireSubscriptionPermission(user);
+      if (dueNotice && !isClientDueNoticeChoice(dueNotice[1])) return json({ error: 'Selecione uma antecedência de 3 ou 5 dias.' }, 400);
       for (const [key, value] of entries) {
         if (!/^[a-zA-Z][a-zA-Z0-9]{0,49}$/.test(key)) continue;
         const scopedKey = `${user.organizationId}:${key}`;
@@ -610,6 +613,7 @@ export async function POST(request: Request) {
           .onDuplicateKeyUpdate({ set: { value: settingValue } });
       }
       await writeAudit(user, 'save_settings', 'settings', null, entries.map(([key]) => key).join(', '));
+      if (dueNotice && entries.length === 1) return json({ ok: true });
     } else {
       return json({ error: 'Ação desconhecida.' }, 400);
     }

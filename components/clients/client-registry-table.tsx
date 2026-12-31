@@ -22,10 +22,12 @@ const numberFormat = new Intl.NumberFormat('pt-BR');
 
 type RegistryBilling<Row> = {
   amountLabel: 'Valor do ciclo' | 'Valor pendente';
+  lastPayment?: (client: Row) => string | null;
   describe: (client: Row) => {
     amount: string;
     status: { key: string; label: string; title?: string };
     overdueDays?: number;
+    dueNotice?: string;
   };
 };
 
@@ -45,6 +47,7 @@ function RegistryViewport<Row extends ClientRegistryRecord>({
   rows, tableLabel, emptyMessage, billing, onOpen,
 }: RegistryViewportProps<Row>) {
   const [limit, setLimit] = useState(renderBatch);
+  const lastPayment = billing?.lastPayment;
 
   return <section
     className="client-registry-viewport"
@@ -56,7 +59,7 @@ function RegistryViewport<Row extends ClientRegistryRecord>({
       }
     }}
   >
-    <Table className={'client-registry-table' + (billing ? ' client-registry-billing-table' : '')} aria-label={tableLabel} aria-rowcount={rows.length + 1}>
+    <Table className={'client-registry-table' + (billing ? ' client-registry-billing-table' : '') + (lastPayment ? ' client-registry-payment-table' : '')} aria-label={tableLabel} aria-rowcount={rows.length + 1}>
       <TableCaption className="sr-only">Selecione o nome ou a linha de um cliente para abrir o cadastro completo.</TableCaption>
       <colgroup>
         <col className="client-registry-col-id" />
@@ -64,6 +67,7 @@ function RegistryViewport<Row extends ClientRegistryRecord>({
         <col className="client-registry-col-phone" />
         {!billing && <col className="client-registry-col-email" />}
         <col className="client-registry-col-due" />
+        {lastPayment && <col className="client-registry-col-payment" />}
         {billing && <><col className="client-registry-col-amount" /><col className="client-registry-col-status" /></>}
       </colgroup>
       <TableHeader>
@@ -73,6 +77,7 @@ function RegistryViewport<Row extends ClientRegistryRecord>({
           <TableHead scope="col">{billing ? 'Telefone' : 'Telefone principal'}</TableHead>
           {!billing && <TableHead scope="col">E-mail</TableHead>}
           <TableHead scope="col">Vencimento</TableHead>
+          {lastPayment && <TableHead scope="col">Último pagamento</TableHead>}
           {billing && <><TableHead scope="col">{billing.amountLabel}</TableHead><TableHead scope="col">Status</TableHead></>}
         </TableRow>
       </TableHeader>
@@ -81,6 +86,7 @@ function RegistryViewport<Row extends ClientRegistryRecord>({
         const phone = formatBrazilianPhone(clientRegistryPrimaryPhone(client));
         const email = client.email?.trim();
         const due = formatClientRegistryDueDate(client.dueDate);
+        const paidOn = lastPayment?.(client);
         const financial = billing?.describe(client);
         const overdue = financial?.overdueDays ?? 0;
         return <TableRow key={client.id} className="client-registry-row" onClick={() => onOpen(client)}>
@@ -104,7 +110,9 @@ function RegistryViewport<Row extends ClientRegistryRecord>({
           <TableCell>
             {due ? <time dateTime={client.dueDate}>{due}</time> : <MissingValue />}
             {overdue > 0 && <small className="client-registry-overdue"> · {overdue} {overdue === 1 ? 'dia' : 'dias'} em atraso</small>}
+            {financial?.dueNotice && <small className="client-registry-date-note">{financial.dueNotice}</small>}
           </TableCell>
+          {lastPayment && <TableCell>{paidOn ? <time dateTime={paidOn}>{formatClientRegistryDueDate(paidOn)}</time> : <MissingValue />}</TableCell>}
           {financial && <>
             <TableCell className="client-registry-amount">{financial.amount}</TableCell>
             <TableCell>

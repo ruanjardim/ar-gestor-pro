@@ -228,6 +228,8 @@ body { padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right,
 .client-registry-action-short { display:none; }
 .client-registry-due-toolbar { display:grid; gap:var(--space-1); }
 .client-registry-due-actions { display:flex; flex-wrap:wrap; gap:var(--space-2); }
+.client-registry-due-settings { display:flex; align-items:center; gap:var(--space-2); margin-inline-start:auto; font-size:.8125rem; font-weight:600; }
+.client-registry-due-settings select { min-height:var(--touch-height); width:auto; }
 .client-registry-due-toolbar > p { margin:0; color:var(--muted-foreground); font-size:.8125rem; }
 .client-registry-panel {
   display:flex;
@@ -286,12 +288,14 @@ body { padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right,
   font-size:.8125rem;
 }
 .client-registry-billing-table { min-width:59.5rem; }
+.client-registry-payment-table { min-width:67rem; }
 .client-registry-table .client-registry-col-id { width:var(--registry-id-width); }
 .client-registry-table .client-registry-col-name { width:14.5rem; }
 .client-registry-table .client-registry-col-phone { width:10.5rem; }
 .client-registry-table .client-registry-col-email { width:15rem; }
 .client-registry-table .client-registry-col-due { width:8rem; }
 .client-registry-billing-table .client-registry-col-due { width:12rem; }
+.client-registry-table .client-registry-col-payment { width:8rem; }
 .client-registry-table .client-registry-col-amount { width:7.5rem; }
 .client-registry-table .client-registry-col-status { width:9.5rem; }
 .client-registry-table [data-slot='table-head'] {
@@ -361,6 +365,7 @@ body { padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right,
 }
 .client-registry-name:hover { color:var(--link); text-decoration:underline; text-underline-offset:3px; }
 .client-registry-table td .client-registry-overdue { display:inline; font-size:.6875rem; }
+.client-registry-date-note { display:block; color:var(--muted-foreground); font-size:.6875rem; }
 .client-registry-table .status {
   display:inline-block;
   max-width:100%;

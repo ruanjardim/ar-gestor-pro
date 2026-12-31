@@ -41,6 +41,7 @@ import { useTheme } from '@/components/theme/theme-provider';
 import { saoPauloDateKey } from '@/lib/business-date';
 import { emptyClientDevice, parseLegacyClientDevices, type ClientDeviceInput } from '@/lib/client-device';
 import { emptyClientPhone, type ClientPhoneInput } from '@/lib/client-phone';
+import { clientDueNoticeChoices, clientDueNoticeDays, clientDueNoticeKey, clientDueTiming, clientLastPaymentDate, listClientsByDueDate, type ClientDueFilter } from '@/lib/client-due-list';
 import { clientDisplayStatus, dateKey, daysUntil, isBillingReliefActive, overdueDays, PAYMENT_GRACE_DAYS, type ClientBillingStatus, type ClientBlockStatus } from '@/lib/client-status';
 import { canOpenDashboardView, dashboardPagePath, dashboardPath, parseDashboardPage, type DashboardView as View } from '@/lib/dashboard-navigation';
 import { dashboardBuckets, type DashboardFilter } from '@/lib/dashboard-metrics';
@@ -99,8 +100,7 @@ const clientBillingOrdering: TableOrdering<Client>[] = [
   { key: 'due', label: 'Vencimento mais antigo', compare: (a, b) => compareTableText(a.dueDate, b.dueDate) },
   { key: 'amount', label: 'Maior valor', compare: (a, b) => (b.cycleAmount ?? b.amount) - (a.cycleAmount ?? a.amount) },
 ];
-const dueClientFilters = ['late', 'today', 'next'] as const;
-type DueClientFilter = 'all' | (typeof dueClientFilters)[number];
+const dueBillingOrdering = clientBillingOrdering.filter(order => order.key !== 'due');
 const registryFilters: Record<DashboardFilter, string> = {
   all: 'Todos', late: 'Vencidos', today: 'Vencendo hoje', next: 'Próximos 7 dias',
   ok: 'Em dia', relief: 'Cortesias e isentos',
@@ -281,7 +281,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     if (initialDestination && initialRoute.path === currentPath && firstPagePath.current === pagePath) return;
     window.history.replaceState(null, '', pagePath + window.location.hash);
   }, [pathname, pagePath, initialDestination, initialRoute.path]);
-  const [dueFilter, setDueFilter] = useState<DueClientFilter>('all');
+  const [dueFilter, setDueFilter] = useState<ClientDueFilter>('all');
+  const [savingDueNotice, setSavingDueNotice] = useState(false);
   const [whatsappDraft,setWhatsappDraft]=useState<BillingWhatsAppDraft|null>(null);
   const [clientFilter, setClientFilter] = useState<DashboardFilter>('all');
   const focusClientResults = useRef(false);
@@ -714,6 +715,7 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
     hasAccessBenefit,
   ),[data.clients]);
   const billingToday = dateKey();
+  const noticeDays = clientDueNoticeDays(data.settings[clientDueNoticeKey]);
   const pendingClients = useMemo(() => data.clients.filter(client =>
     billingAlertType(client.dueDate, billingToday, client.canSendCharge === true, client.cycleAmount ?? client.amount),
   ).sort((left, right) => left.dueDate.localeCompare(right.dueDate)), [data.clients, billingToday]);
@@ -722,16 +724,22 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
   })), billingToday);
   const advancedClients = useMemo(() => filterStatus === 'Todos' ? data.clients
     : data.clients.filter(client => clientDisplayStatus(client).label === filterStatus), [data.clients, filterStatus]);
-  const allDueClients = useMemo(() => [...counts.late].sort((a, b) => a.dueDate.localeCompare(b.dueDate))
-    .concat(counts.today, counts.next), [counts]);
   const dueResults = useMemo(() => {
-    const eligible = pendingOnly ? pendingClients : allDueClients;
-    if (dueFilter === 'all') return eligible;
+    if (!pendingOnly) return listClientsByDueDate(data.clients, billingToday, dueFilter, noticeDays);
+    if (dueFilter === 'all') return pendingClients;
     const allowed = new Set(counts[dueFilter].map(client => client.id));
-    return eligible.filter(client => allowed.has(client.id));
-  }, [allDueClients, counts, dueFilter, pendingClients, pendingOnly]);
+    return pendingClients.filter(client => allowed.has(client.id));
+  }, [billingToday, counts, data.clients, dueFilter, noticeDays, pendingClients, pendingOnly]);
   const filteredAudit=team.audit.filter(entry=>activityFilter==='all'||(activityFilter==='clients'&&entry.entityType==='client')||(activityFilter==='team'&&(entry.entityType==='user'||entry.entityType==='session')));
   const saveSettings=async(values:Record<string,string|boolean>)=>{try{await mutate('saveSettings',{values});setNotice('Configurações salvas.')}catch(e){setNotice((e as Error).message,'error')}};
+  const saveDueNotice = async (value: string) => {
+    setSavingDueNotice(true);
+    try {
+      await saveSettings({ [clientDueNoticeKey]: value });
+    } finally {
+      setSavingDueNotice(false);
+    }
+  };
   const openAssistedWhatsapp=async(client:BillingClient)=>{
     try {
       const response=await fetch(`/api/whatsapp?action=prepareClient&clientId=${client.id}`,{cache:'no-store'});
@@ -867,12 +875,18 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
 
   const due = <>
     <Heading icon={CalendarDays} title={pendingOnly ? 'Cobranças pendentes' : 'Vencimentos'}
-      subtitle={pendingOnly ? 'Vencidos e cobranças de hoje ou amanhã, em ordem de vencimento' : 'Clientes vencidos, vencendo hoje e nos próximos 7 dias'} />
+      subtitle={pendingOnly ? 'Vencidos e cobranças de hoje ou amanhã, em ordem de vencimento' : 'Todos os clientes, do vencimento mais antigo ao mais recente'} />
     <div className="client-registry-due-toolbar">
       <div className="client-registry-due-actions">
         <Button variant={pendingOnly ? 'outline' : 'default'} aria-pressed={!pendingOnly} onClick={() => setPendingOnly(false)}>Todos os vencimentos</Button>
         <Button variant={pendingOnly ? 'default' : 'outline'} aria-pressed={pendingOnly} onClick={() => setPendingOnly(true)}>Cobranças pendentes</Button>
         {pendingOnly && <Button variant="ghost" onClick={() => selectView('messages')}>Editar modelo de cobrança</Button>}
+        {!pendingOnly && manageSubscriptions && <label className="client-registry-due-settings">
+          <span>Antecedência na lista</span>
+          <select value={noticeDays} disabled={savingDueNotice} onChange={event => void saveDueNotice(event.target.value)}>
+            {clientDueNoticeChoices.map(days => <option key={days} value={days}>{days} dias</option>)}
+          </select>
+        </label>}
       </div>
       {pendingOnly && pendingClients.length > 0 && <p>{billingAlertText(pendingSummary)} · Em atraso {money(pendingSummary.overdueCents / 100)}</p>}
     </div>
@@ -882,19 +896,25 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
         tableLabel={pendingOnly ? 'Cobranças pendentes de clientes' : 'Vencimentos de clientes'}
         rows={dueResults}
         defaultOrderLabel="Por vencimento"
-        extraOrdering={clientBillingOrdering}
+        extraOrdering={dueBillingOrdering}
         filterKey={String(pendingOnly) + dueFilter}
         filters={<Field label="Filtrar por situação">
-          <select value={dueFilter} onChange={event => setDueFilter(event.target.value as DueClientFilter)}>
+          <select value={dueFilter} onChange={event => setDueFilter(event.target.value as ClientDueFilter)}>
             <option value="all">Todas</option>
-            {dueClientFilters.map(filter => <option key={filter} value={filter}>{registryFilters[filter]}</option>)}
+            <option value="late">Vencidos</option>
+            <option value="today">Vencendo hoje</option>
+            <option value="next">{pendingOnly ? 'Vencendo amanhã' : `Próximos ${noticeDays} dias`}</option>
           </select>
         </Field>}
         emptyMessage={pendingOnly ? 'Nenhuma cobrança pendente até amanhã.' : 'Nenhum vencimento nesta situação.'}
         billing={{
           amountLabel: pendingOnly ? 'Valor pendente' : 'Valor do ciclo',
+          lastPayment: pendingOnly ? undefined : client => clientLastPaymentDate(client.lastPaidAt),
           describe: client => {
-            const status = clientDisplayStatus(client);
+            const timing = clientDueTiming(client, billingToday, noticeDays);
+            const status = pendingOnly ? clientDisplayStatus(client)
+              : clientDisplayStatus(client, undefined, timing.filter === 'next' ? noticeDays : 0);
+            const remaining = timing.filter === 'next' && !pendingOnly ? timing.remaining : null;
             return {
               amount: money(client.cycleAmount ?? client.amount),
               status: {
@@ -903,6 +923,8 @@ export default function GestorApp({currentUser,onLogout}:{currentUser:CurrentUse
                 title: status.isAutomaticBlock ? 'Bloqueio automático após o período de carência' : client.billingReason || undefined,
               },
               overdueDays: pendingOnly ? status.overdueDays : undefined,
+              dueNotice: remaining === null ? undefined
+                : `${status.key === 'next' ? 'Em' : 'Próximo · em'} ${remaining} ${remaining === 1 ? 'dia' : 'dias'}`,
             };
           },
         }}

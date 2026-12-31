@@ -46,7 +46,7 @@ export function isBillingReliefActive(client: ClientStatusInput, now = new Date(
   return daysUntil(client.billingEndsAt, now) >= 0;
 }
 
-export function clientDisplayStatus(client: ClientStatusInput, now = new Date()): ClientDisplayStatus {
+export function clientDisplayStatus(client: ClientStatusInput, now = new Date(), upcomingDays = 7): ClientDisplayStatus {
   const overdue = overdueDays(client.dueDate, now);
   if (client.blockStatus === 'cancelled') return { key: 'cancelled', label: 'Cancelada', overdueDays: overdue, isAutomaticBlock: false };
   if (client.coverage?.kind && client.coverage.accessUntil && client.coverage.accessUntil >= dateKey(now)) {
@@ -78,6 +78,6 @@ export function clientDisplayStatus(client: ClientStatusInput, now = new Date())
 
   const remaining = daysUntil(client.dueDate, now);
   if (remaining === 0) return { key: 'today', label: 'Hoje', overdueDays: 0, isAutomaticBlock: false };
-  if (remaining <= 7) return { key: 'next', label: 'Próximo', overdueDays: 0, isAutomaticBlock: false };
+  if (remaining <= upcomingDays) return { key: 'next', label: 'Próximo', overdueDays: 0, isAutomaticBlock: false };
   return { key: 'current', label: 'Em dia', overdueDays: 0, isAutomaticBlock: false };
 }
