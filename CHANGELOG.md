@@ -1,5 +1,11 @@
 # Histórico de atualizações
 
+## [0.12.4] - 2026-12-31
+
+### Corrigido
+
+- Vencimentos lista toda a carteira em ordem de data, mostra o último pagamento e destaca a próxima cobrança com antecedência de três ou cinco dias.
+
 ## [0.12.3] - 2026-12-28
 
 ### Corrigido
