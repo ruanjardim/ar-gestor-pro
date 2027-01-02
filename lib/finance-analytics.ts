@@ -84,6 +84,36 @@ export function financeFilters(data: FinanceSnapshot, category: string, center: 
       : (entry?.category ?? 'Mensalidade de cliente') === category.slice(6)));
 }
 
+export function financeClassificationOptions(data: FinanceSnapshot, titles?: readonly FinanceTitle[]) {
+  const categories = data.classifications.filter(row => row.kind === 'category');
+  const entries = titles ? titles.map(row => row.entry) : data.entries;
+  const categoryIds = new Set<number>();
+  const centerIds = new Set<number>();
+  const legacy = new Set<string>();
+  const parents = new Map(categories.map(row => [row.id, row.parentId]));
+
+  for (const entry of entries) {
+    const categoryId = entry?.details?.categoryId;
+    const centerId = entry?.details?.costCenterId;
+    if (categoryId && (!titles || parents.has(categoryId))) categoryIds.add(categoryId);
+    else legacy.add(entry?.category ?? 'Mensalidade de cliente');
+    if (centerId) centerIds.add(centerId);
+  }
+  if (!titles && data.subscriptionDues.length) legacy.add('Mensalidade de cliente');
+  for (const id of categoryIds) {
+    const parentId = parents.get(id);
+    if (parentId) categoryIds.add(parentId);
+  }
+
+  return {
+    categories: categories.filter(row => !titles || categoryIds.has(row.id))
+      .map(row => ({ value: 'id:' + row.id, label: row.name }))
+      .concat([...legacy].sort((a, b) => a.localeCompare(b, 'pt-BR')).map(label => ({ value: 'label:' + label, label }))),
+    centers: data.classifications.filter(row => row.kind === 'cost_center' && (!titles || centerIds.has(row.id)))
+      .map(row => ({ value: String(row.id), label: row.name })),
+  };
+}
+
 export function cashProjection(cash: FinanceLine[], titles: FinanceTitle[], start: string, next: string, today: string) {
   const known = cash.filter(line => line.date <= today && line.type !== 'transfer');
   let balance = known.filter(line => line.date < start).reduce((total, line) => total + line.cashDelta, 0);

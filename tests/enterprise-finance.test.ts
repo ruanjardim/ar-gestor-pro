@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { accountsBalances, businessIntelligence, cashProjection, financeFilters, financePeriod, preparedFinance } from '../lib/finance-analytics.ts';
+import { accountsBalances, businessIntelligence, cashProjection, financeClassificationOptions, financeFilters, financePeriod, preparedFinance } from '../lib/finance-analytics.ts';
 import {
-  buildSchedule, financialResult, financeSources, readCents, type FinanceDetail, type FinanceEntry, type FinanceSnapshot,
+  buildSchedule, financialResult, financeSources, isReceivable, readCents, type FinanceDetail, type FinanceEntry, type FinanceSnapshot,
 } from '../lib/enterprise-finance.ts';
 
 const today = '2027-03-15';
@@ -24,6 +24,38 @@ function entry(id: number, input: Partial<Omit<FinanceEntry, 'details'>> & { det
 const snapshot = (entries: FinanceEntry[]): FinanceSnapshot => ({
   entries, today, organizationName: 'Empresa de teste',
   subscriptionDues: [], accounts: [], classifications: [], receipts: [], clients: [], history: [],
+});
+
+void test('filtros dos títulos mostram apenas classificações do recorte que correspondem a lançamentos', () => {
+  const data = snapshot([
+    entry(1, { amount: 60, type: 'expense', status: 'planned', category: 'Telefonia', details: { categoryId: 2, costCenterId: 6 } }),
+    entry(2, { amount: 50, type: 'expense', status: 'planned', category: 'Compra de créditos' }),
+    entry(3, { amount: 80, status: 'planned', category: 'Licenças', details: { categoryId: 3, costCenterId: 7 } }),
+    entry(4, { amount: 100, type: 'expense', category: 'Hospedagem paga', details: { categoryId: 4, costCenterId: 7 } }),
+  ]);
+  data.classifications = [
+    { id: 1, kind: 'category', name: 'Operação', parentId: 0, financialType: 'expense', reference: '' },
+    { id: 2, kind: 'category', name: 'Telefonia', parentId: 1, financialType: 'expense', reference: '' },
+    { id: 3, kind: 'category', name: 'Licenças', parentId: 0, financialType: 'income', reference: '' },
+    { id: 4, kind: 'category', name: 'Hospedagem paga', parentId: 0, financialType: 'expense', reference: '' },
+    { id: 5, kind: 'category', name: 'Categoria sem lançamento', parentId: 0, financialType: 'expense', reference: '' },
+    { id: 6, kind: 'cost_center', name: 'Suporte', parentId: 0, financialType: '', reference: '' },
+    { id: 7, kind: 'cost_center', name: 'Comercial', parentId: 0, financialType: '', reference: '' },
+  ];
+  data.subscriptionDues = [{ id: 'due:12', clientId: 12, clientName: 'Cliente fictício', description: 'Mensalidade', dueDate: today, amount: 40 }];
+  const { titles } = preparedFinance(data);
+  const payables = titles.filter(row => !isReceivable(row));
+  const options = financeClassificationOptions(data, payables);
+  assert.deepEqual(options.categories.map(option => option.value), ['id:1', 'id:2', 'label:Compra de créditos']);
+  assert.deepEqual(options.centers, [{ value: '6', label: 'Suporte' }]);
+  for (const option of options.categories) {
+    const match = financeFilters(data, option.value, '');
+    assert.ok(payables.some(row => match(row.entry)), option.label);
+  }
+  assert.deepEqual(financeClassificationOptions(data, payables.slice(1)).categories, [{ value: 'label:Compra de créditos', label: 'Compra de créditos' }]);
+  assert.deepEqual(financeClassificationOptions(data, titles.filter(isReceivable)).categories.map(option => option.value),
+    ['id:3', 'label:Mensalidade de cliente']);
+  assert.ok(financeClassificationOptions(data).categories.some(option => option.value === 'id:4'));
 });
 
 void test('valida centavos e preserva o total e o dia de referência das parcelas', () => {

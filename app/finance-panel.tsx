@@ -18,7 +18,7 @@ import {
 } from '@/components/finance/finance-ui';
 import { addDaysToDateKey, saoPauloDateKey } from '@/lib/business-date';
 import {
-  accountsBalances, cashProjection, executiveFinance, financeCategory, financeFilters, financePeriod, preparedFinance,
+  accountsBalances, cashProjection, executiveFinance, financeCategory, financeClassificationOptions, financeFilters, financePeriod, preparedFinance,
   type PreparedFinance,
 } from '@/lib/finance-analytics';
 import {
@@ -185,19 +185,17 @@ function Executive({ data, model, accounts, bounds, onTitle, onLine }: ModelProp
   </>;
 }
 
-function ClassificationFilters({ data, category, center, setCategory, setCenter }: {
-  data: FinanceSnapshot; category: string; center: string; setCategory: (value: string) => void; setCenter: (value: string) => void;
+function ClassificationFilters({ options, category, center, setCategory, setCenter }: {
+  options: ReturnType<typeof financeClassificationOptions>;
+  category: string; center: string; setCategory: (value: string) => void; setCenter: (value: string) => void;
 }) {
-  const legacy = [...new Set(data.entries.filter(row => !row.details?.categoryId).map(row => row.category))];
-  if (data.subscriptionDues.length && !legacy.includes('Mensalidade de cliente')) legacy.push('Mensalidade de cliente');
   return <>
     <FinanceField label="Categoria"><select value={category} onChange={event => setCategory(event.target.value)}>
       <option value="">Todas</option>
-      {data.classifications.filter(row => row.kind === 'category').map(row => <option key={row.id} value={'id:' + row.id}>{row.name}</option>)}
-      {legacy.sort(compareTableText).map(name => <option key={name} value={'label:' + name}>{name}</option>)}
+      {options.categories.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
     </select></FinanceField>
     <FinanceField label="Centro de custo"><select value={center} onChange={event => setCenter(event.target.value)}>
-      <option value="">Todos</option>{data.classifications.filter(row => row.kind === 'cost_center').map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+      <option value="">Todos</option>{options.centers.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
     </select></FinanceField>
   </>;
 }
@@ -208,10 +206,14 @@ function TitlesSection({ data, model, payable, onOpen }: ModelProps & { payable:
   const [until, setUntil] = useState('');
   const [category, setCategory] = useState('');
   const [center, setCenter] = useState('');
-  const matches = financeFilters(data, category, center);
-  const rows = model.titles.filter(row => isReceivable(row) !== payable && matches(row.entry)
+  const scope = model.titles.filter(row => isReceivable(row) !== payable
     && (!from || row.dueDate >= from) && (!until || row.dueDate <= until)
     && (status === 'all' || (status === 'open' ? row.openCents > 0 : status === 'overdue' ? row.overdue : row.status === status)));
+  const options = financeClassificationOptions(data, scope);
+  const selectedCategory = options.categories.some(option => option.value === category) ? category : '';
+  const selectedCenter = options.centers.some(option => option.value === center) ? center : '';
+  const matches = financeFilters(data, selectedCategory, selectedCenter);
+  const rows = scope.filter(row => matches(row.entry));
   return <FinanceCard title={payable ? 'Obrigações e pagamentos' : 'Recebíveis e mensalidades'}>
     <div className="enterprise-finance-filters">
       <FinanceField label="Situação"><select value={status} onChange={event => setStatus(event.target.value)}>
@@ -220,7 +222,7 @@ function TitlesSection({ data, model, payable, onOpen }: ModelProps & { payable:
       </select></FinanceField>
       <FinanceField label={payable ? 'Vencimento a partir de' : 'Data a partir de'}><Input type="date" value={from} onChange={event => setFrom(event.target.value)}/></FinanceField>
       <FinanceField label={payable ? 'Vencimento até' : 'Data até'}><Input type="date" value={until} min={from || undefined} onChange={event => setUntil(event.target.value)}/></FinanceField>
-      <ClassificationFilters data={data} category={category} center={center} setCategory={setCategory} setCenter={setCenter}/>
+      <ClassificationFilters options={options} category={selectedCategory} center={selectedCenter} setCategory={setCategory} setCenter={setCenter}/>
     </div>
     <TitlesTable rows={rows} names={model.names} onOpen={onOpen}/>
   </FinanceCard>;
@@ -361,7 +363,7 @@ function Reports({ data, model, accounts, bounds, isDre }: ModelProps & { bounds
       <FinanceField label="Regime da DRE"><select value={regime} onChange={event => setRegime(event.target.value === 'cash' ? 'cash' : 'accrual')}>
         <option value="accrual">Competência</option><option value="cash">Caixa</option>
       </select></FinanceField>
-      <ClassificationFilters data={data} category={category} center={center} setCategory={setCategory} setCenter={setCenter}/>
+      <ClassificationFilters options={financeClassificationOptions(data)} category={category} center={center} setCategory={setCategory} setCenter={setCenter}/>
     </div>
     <FinanceCard title={isDre ? 'Demonstração do resultado' : 'Exportações do período'} description={isDre
       ? 'Demonstração para acompanhamento gerencial. A escrituração oficial é feita pela contabilidade.' : 'Use os filtros para selecionar os dados de cada relatório.'}>
