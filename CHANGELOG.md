@@ -1,5 +1,11 @@
 # Histórico de atualizações
 
+## [0.12.5] - 2027-01-02
+
+### Corrigido
+
+- Os filtros de categoria e centro de custo em Contas a pagar e Contas a receber mostram as opções vinculadas aos títulos da situação e do período selecionados.
+
 ## [0.12.4] - 2026-12-31
 
 ### Corrigido
